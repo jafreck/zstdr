@@ -3,6 +3,10 @@ name = "zstd"
 version = "0.1.0"
 edition.workspace = true
 
+[[bin]]
+name = "zstd"
+path = "src/main.rs"
+
 [dependencies]
 zstd-codec = { path = "../zstd-codec" }
 zstd-core = { path = "../zstd-core" }
