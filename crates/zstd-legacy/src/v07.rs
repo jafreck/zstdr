@@ -2,7 +2,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use zstd_core::fse::NormalizedCounts;
+use zstd_core::wire::{FrameHeader, HeaderProbe, SKIPPABLE_MAGIC_MASK};
 use zstd_core::{CodecError, Result};
+
+use crate::FrameSizeInfo;
 
 const MAGIC_SKIPPABLE_START: u32 = zstd_core::wire::SKIPPABLE_MAGIC_START;
 const WINDOW_LOG_MAX_32: u32 = 25;
@@ -1389,7 +1392,7 @@ pub(super) struct DecodeContext {
     ml_table: FseDecodeTable,
     huf_table: HufDTable,
     // Two logical history ranges replace the C decoder's rebased pointers.
-    dictionary: Arc<[u8]>,
+    dictionary: Option<Arc<Vec<u8>>>,
     prefix: Vec<u8>,
     expected: usize,
     repeat_offsets: [u32; REP_NUM],
@@ -1405,12 +1408,1915 @@ pub(super) struct DecodeContext {
     literal_size: usize,
     literal_buffer: Vec<u8>,
     header_buffer: [u8; FRAME_HEADER_SIZE_MAX],
+    release_allocation: Option<FreeFunction>,
+}
+
+impl DecodeContext {
+    fn dictionary_history(&self) -> &[u8] {
+        self.dictionary.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+// Lay out the fixed workspace in the single Vec<u8> supplied by CustomMem.
+const LITERAL_WORKSPACE_LEN: usize = BLOCK_SIZE_ABSOLUTE_MAX + WILDCOPY_OVERLENGTH;
+const TABLE_HEADER_LEN: usize = 4;
+const TABLE_ENTRY_LEN: usize = 4;
+
+const fn table_workspace_len(log: u8) -> usize {
+    TABLE_HEADER_LEN + (1 << log) * TABLE_ENTRY_LEN
+}
+
+const HUF_TABLE_START: usize = LITERAL_WORKSPACE_LEN;
+const LL_TABLE_START: usize = HUF_TABLE_START + table_workspace_len(HUF_DTABLE_CAPACITY_LOG);
+const OFF_TABLE_START: usize = LL_TABLE_START + table_workspace_len(LL_FSE_LOG);
+const ML_TABLE_START: usize = OFF_TABLE_START + table_workspace_len(OFF_FSE_LOG);
+const HISTORY_START: usize = ML_TABLE_START + table_workspace_len(ML_FSE_LOG);
+const WORKSPACE_LEN: usize = HISTORY_START + 3 * size_of::<usize>();
+
+fn sizeof_dctx(_context: &DecodeContext) -> usize {
+    estimate_dctx_size()
+}
+
+const fn estimate_dctx_size() -> usize {
+    size_of::<DecodeContext>() + WORKSPACE_LEN
+}
+
+fn decompress_begin(context: &mut DecodeContext) {
+    context.expected = FRAME_HEADER_SIZE_MIN;
+    context.stage = DecodeStage::GetFrameHeaderSize;
+    context.dictionary = None;
+    context.prefix.clear();
+    set_history_state(context, HistoryState::default());
+    context.literal_buffer[HUF_TABLE_START..HUF_TABLE_START + TABLE_HEADER_LEN].fill(0);
+    context.lit_entropy = false;
+    context.fse_entropy = false;
+    context.dictionary_id = 0;
+    context.repeat_offsets = REP_START_VALUE;
+}
+
+fn create_dctx_advanced(custom_mem: CustomMem) -> Result<DecodeContext> {
+    let mut allocation = custom_mem.allocate(WORKSPACE_LEN)?;
+    let empty_table = || FseDecodeTable {
+        table_log: 0,
+        fast_mode: false,
+        entries: Vec::new(),
+    };
+    let mut context = DecodeContext {
+        ll_table: empty_table(),
+        off_table: empty_table(),
+        ml_table: empty_table(),
+        huf_table: HufDTable::new(HUF_DTABLE_CAPACITY_LOG),
+        dictionary: None,
+        prefix: Vec::new(),
+        expected: 0,
+        repeat_offsets: [0; REP_NUM],
+        frame_params: FrameParams::default(),
+        block_type: BlockType::End,
+        stage: DecodeStage::GetFrameHeaderSize,
+        lit_entropy: false,
+        fse_entropy: false,
+        checksum_state: zstd_core::xxhash::Xxh64::new(0),
+        header_size: 0,
+        dictionary_id: 0,
+        custom_mem,
+        literal_size: 0,
+        literal_buffer: std::mem::take(&mut allocation.bytes),
+        header_buffer: [0; FRAME_HEADER_SIZE_MAX],
+        release_allocation: allocation.release.take(),
+    };
+    decompress_begin(&mut context);
+    Ok(context)
+}
+
+pub(super) fn create_dctx() -> Result<DecodeContext> {
+    create_dctx_advanced(DEFAULT_CUSTOM_MEM)
+}
+
+fn free_dctx(context: Option<DecodeContext>) {
+    drop(context);
+}
+
+impl Drop for DecodeContext {
+    fn drop(&mut self) {
+        if let Some(release) = &self.release_allocation {
+            release(std::mem::take(&mut self.literal_buffer));
+        }
+    }
+}
+
+fn copy_dctx(dst: &mut DecodeContext, src: &DecodeContext) {
+    dst.literal_buffer[HUF_TABLE_START..WORKSPACE_LEN]
+        .copy_from_slice(&src.literal_buffer[HUF_TABLE_START..WORKSPACE_LEN]);
+    dst.dictionary = src.dictionary.clone();
+    dst.prefix.clone_from(&src.prefix);
+    dst.expected = src.expected;
+    dst.repeat_offsets = src.repeat_offsets;
+    dst.frame_params = src.frame_params;
+    dst.block_type = src.block_type;
+    dst.stage = src.stage;
+    dst.lit_entropy = src.lit_entropy;
+    dst.fse_entropy = src.fse_entropy;
+    dst.checksum_state = src.checksum_state.clone();
+    dst.header_size = src.header_size;
+    dst.dictionary_id = src.dictionary_id;
+    dst.custom_mem = src.custom_mem.clone();
+    dst.release_allocation = src.release_allocation.clone();
+    dst.literal_size = src.literal_size;
+}
+
+fn frame_header_size(src: &[u8]) -> Result<usize> {
+    let &descriptor = src
+        .get(FRAME_HEADER_SIZE_MIN - 1)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let single_segment = descriptor & 0x20 != 0;
+    let dictionary_width = DID_FIELD_SIZE[usize::from(descriptor & 3)];
+    let size_width = FCS_FIELD_SIZE[usize::from(descriptor >> 6)];
+    Ok(FRAME_HEADER_SIZE_MIN
+        + usize::from(!single_segment)
+        + dictionary_width
+        + size_width
+        + usize::from(single_segment && size_width == 0))
+}
+
+pub(super) fn get_frame_params(src: &[u8]) -> Result<HeaderProbe> {
+    if src.len() < FRAME_HEADER_SIZE_MIN {
+        return Ok(HeaderProbe::NeedMore {
+            required: FRAME_HEADER_SIZE_MIN,
+        });
+    }
+    let magic = u32::from_le_bytes(src[..4].try_into().expect("frame magic"));
+    if magic != MAGIC {
+        if magic & SKIPPABLE_MAGIC_MASK != MAGIC_SKIPPABLE_START {
+            return Err(CodecError::UnknownPrefix);
+        }
+        let Some(length) = src.get(4..SKIPPABLE_HEADER_SIZE) else {
+            return Ok(HeaderProbe::NeedMore {
+                required: SKIPPABLE_HEADER_SIZE,
+            });
+        };
+        return Ok(HeaderProbe::Complete(FrameHeader::Skippable {
+            variant: (magic & 0xF) as u8,
+            payload_size: u32::from_le_bytes(length.try_into().expect("skippable length")),
+        }));
+    }
+
+    let header_size = frame_header_size(src)?;
+    if src.len() < header_size {
+        return Ok(HeaderProbe::NeedMore {
+            required: header_size,
+        });
+    }
+    let descriptor = src[4];
+    if descriptor & 0x08 != 0 {
+        return Err(CodecError::UnsupportedFrameParameter);
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    let mut pos = FRAME_HEADER_SIZE_MIN;
+    let window = if single_segment {
+        None
+    } else {
+        let byte = src[pos];
+        pos += 1;
+        let log = u32::from(byte >> 3) + WINDOW_LOG_ABSOLUTE_MIN;
+        if log > WINDOW_LOG_MAX {
+            return Err(CodecError::UnsupportedFrameParameter);
+        }
+        let base = 1u32 << log;
+        Some(base + (base >> 3) * u32::from(byte & 7))
+    };
+
+    let dictionary_width = DID_FIELD_SIZE[usize::from(descriptor & 3)];
+    let mut id = [0; 4];
+    id[..dictionary_width].copy_from_slice(&src[pos..pos + dictionary_width]);
+    pos += dictionary_width;
+    let size_width = header_size - pos;
+    let content_size = if size_width == 0 {
+        None
+    } else {
+        let mut size = [0; 8];
+        size[..size_width].copy_from_slice(&src[pos..header_size]);
+        Some(u64::from_le_bytes(size) + if size_width == 2 { 256 } else { 0 })
+    };
+    // v0.7 narrows the single-segment window to 32 bits before checking its limit.
+    let window_size = window.unwrap_or_else(|| content_size.unwrap_or(0) as u32);
+    if window_size > 1u32 << WINDOW_LOG_MAX {
+        return Err(CodecError::UnsupportedFrameParameter);
+    }
+    Ok(HeaderProbe::Complete(FrameHeader::Standard {
+        content_size,
+        window_size: u64::from(window_size),
+        block_size_max: BLOCK_SIZE_ABSOLUTE_MAX,
+        header_size,
+        dictionary_id: u32::from_le_bytes(id),
+        checksum: descriptor & 4 != 0,
+    }))
+}
+
+pub(super) fn get_decompressed_size(src: &[u8]) -> u64 {
+    match get_frame_params(src) {
+        Ok(HeaderProbe::Complete(FrameHeader::Standard { content_size, .. })) => {
+            content_size.unwrap_or(0)
+        }
+        Ok(HeaderProbe::Complete(FrameHeader::Skippable { payload_size, .. })) => {
+            u64::from(payload_size)
+        }
+        Ok(HeaderProbe::NeedMore { .. }) | Err(_) => 0,
+    }
+}
+
+fn decode_frame_header(context: &mut DecodeContext, src: &[u8]) -> Result<()> {
+    if src.len() >= FRAME_HEADER_SIZE_MIN {
+        context.frame_params = FrameParams::default();
+    }
+    context.frame_params = match get_frame_params(src)? {
+        HeaderProbe::Complete(FrameHeader::Standard {
+            content_size,
+            window_size,
+            dictionary_id,
+            checksum,
+            ..
+        }) => FrameParams {
+            content_size,
+            window_size: window_size as u32,
+            dictionary_id,
+            checksum,
+        },
+        HeaderProbe::Complete(FrameHeader::Skippable { payload_size, .. }) => FrameParams {
+            content_size: Some(u64::from(payload_size)),
+            ..FrameParams::default()
+        },
+        HeaderProbe::NeedMore { .. } => return Err(CodecError::WrongSourceSize),
+    };
+    if context.frame_params.dictionary_id != 0
+        && context.frame_params.dictionary_id != context.dictionary_id
+    {
+        return Err(CodecError::WrongDictionary);
+    }
+    if context.frame_params.checksum {
+        context.checksum_state.reset(0);
+    }
+    Ok(())
+}
+
+struct BlockProperties {
+    block_type: BlockType,
+    original_size: usize,
+}
+
+fn get_c_block_size(src: &[u8]) -> Result<(usize, BlockProperties)> {
+    let &[first, middle, last, ..] = src else {
+        return Err(CodecError::WrongSourceSize);
+    };
+    let size = usize::from(first & 7) << 16 | usize::from(middle) << 8 | usize::from(last);
+    let (payload_size, block_type, original_size) = match first >> 6 {
+        0 => (size, BlockType::Compressed, 0),
+        1 => (size, BlockType::Raw, 0),
+        2 => (1, BlockType::Rle, size),
+        _ => (0, BlockType::End, 0),
+    };
+    Ok((
+        payload_size,
+        BlockProperties {
+            block_type,
+            original_size,
+        },
+    ))
+}
+
+fn copy_raw_block(dst: &mut [u8], src: &[u8]) -> Result<usize> {
+    dst.get_mut(..src.len())
+        .ok_or(CodecError::DestinationTooSmall)?
+        .copy_from_slice(src);
+    Ok(src.len())
+}
+
+fn read_context_huf_stats(src: &[u8]) -> Result<(HufStats, usize)> {
+    let (&tag, payload) = src.split_first().ok_or(CodecError::WrongSourceSize)?;
+    if tag >= 128 {
+        return huf_read_stats(src);
+    }
+
+    let size = usize::from(tag);
+    let payload = payload.get(..size).ok_or(CodecError::WrongSourceSize)?;
+    let mut counts = [0; FSE_MAX_SYMBOL_VALUE as usize + 1];
+    let (counts, log, header_size) =
+        read_context_fse_counts(payload, &mut counts, FSE_MAX_TABLE_LOG)?;
+    if header_size >= payload.len() {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let mut table = [0; table_workspace_len(FSE_MAX_TABLE_LOG)];
+    build_context_fse_table(&mut table, counts, log)?;
+    let mut bits = BitStream::new(&payload[header_size..])?;
+    let mut states = [
+        SequenceFseState::start(&table, &mut bits),
+        SequenceFseState::start(&table, &mut bits),
+    ];
+    let mut weights = [0; HUF_MAX_SYMBOL_VALUE as usize + 1];
+    let mut explicit = 0;
+    loop {
+        // Leave space for the other state's final symbol and the implied weight.
+        if weights.len() - explicit < 3 {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        let current = explicit % 2;
+        weights[explicit] = states[current].symbol();
+        states[current].advance(&mut bits);
+        explicit += 1;
+        if bits.reload() == BitStreamStatus::Overflow {
+            weights[explicit] = states[1 - current].symbol();
+            explicit += 1;
+            break;
+        }
+    }
+
+    let corruption = CodecError::CorruptionDetected;
+    let mut ranks = [0; HUF_ABSOLUTE_MAX_TABLE_LOG as usize + 1];
+    let mut total = 0u32;
+    for &weight in &weights[..explicit] {
+        if weight >= HUF_ABSOLUTE_MAX_TABLE_LOG {
+            return Err(corruption);
+        }
+        ranks[usize::from(weight)] += 1;
+        total += (1 << weight) >> 1;
+    }
+    let table_log = total.checked_ilog2().ok_or(corruption)? as u8 + 1;
+    if table_log > HUF_ABSOLUTE_MAX_TABLE_LOG {
+        return Err(corruption);
+    }
+    let missing = (1 << table_log) - total;
+    if !missing.is_power_of_two() {
+        return Err(corruption);
+    }
+    let last = missing.ilog2() as u8 + 1;
+    weights[explicit] = last;
+    ranks[usize::from(last)] += 1;
+    if ranks[1] < 2 || ranks[1] % 2 != 0 {
+        return Err(corruption);
+    }
+    Ok((
+        HufStats {
+            weights,
+            symbol_count: explicit + 1,
+            ranks,
+            table_log,
+        },
+        size + 1,
+    ))
+}
+
+// The custom allocation backs both Huffman layouts. X2 uses half-width entries.
+fn build_context_huf_table(table: &mut [u8], src: &[u8], layout: HufLayout) -> Result<usize> {
+    let (stats, consumed) = read_context_huf_stats(src)?;
+    let double = layout == HufLayout::X4;
+    let max_log = HUF_DTABLE_CAPACITY_LOG + u8::from(!double);
+    if stats.table_log > max_log {
+        return Err(CodecError::TableLogTooLarge);
+    }
+
+    let log = if double { max_log } else { stats.table_log };
+    let mut starts = stats.rank_offsets(log);
+    let (header, payload) = table.split_at_mut(TABLE_HEADER_LEN);
+    header[..2].copy_from_slice(&[log, u8::from(double)]);
+    let baseline = stats.table_log + 1;
+    let width = if double { 4 } else { 2 };
+    for (symbol, &weight) in stats.weights().iter().enumerate() {
+        if weight == 0 {
+            continue;
+        }
+        let start = &mut starts[usize::from(weight)];
+        let end = *start + (1 << (log + weight - baseline));
+        let entry = if double {
+            [symbol as u8, 0, baseline - weight, 1]
+        } else {
+            [symbol as u8, baseline - weight, 0, 0]
+        };
+        for slot in payload[*start * width..end * width].chunks_exact_mut(width) {
+            slot.copy_from_slice(&entry[..width]);
+        }
+        *start = end;
+    }
+    if double {
+        let (entries, _) = payload.as_chunks_mut::<4>();
+        let mask = entries.len() - 1;
+        for index in 0..entries.len() {
+            let [symbol, _, first_bits, _] = entries[index];
+            // Combining entries leaves each slot's first symbol unchanged.
+            let second = entries[(index << first_bits) & mask][0];
+            let combined_bits = first_bits + baseline - stats.weights[usize::from(second)];
+            if combined_bits <= log {
+                entries[index] = [symbol, second, combined_bits, 2];
+            }
+        }
+    }
+    Ok(consumed)
+}
+
+fn decode_context_huf_literals(
+    table: &[u8],
+    src: &[u8],
+    dst: &mut [u8],
+    single_stream: bool,
+) -> Result<usize> {
+    let (header, entries) = table.split_at(TABLE_HEADER_LEN);
+    let log = u32::from(header[0]);
+    let double = header[1] != 0;
+    let decode = |bits: &mut BitStream<'_>, mut dst: &mut [u8]| {
+        while !dst.is_empty() {
+            if bits.reload() == BitStreamStatus::Overflow {
+                return Err(CodecError::CorruptionDetected);
+            }
+            let index = bits.look_bits_fast(log);
+            if double {
+                let [first, second, width, length] = entries.as_chunks::<4>().0[index];
+                let count = usize::from(length).min(dst.len());
+                let width = if count < usize::from(length) {
+                    u32::from(width).min(usize::BITS.saturating_sub(bits.consumed))
+                } else {
+                    u32::from(width)
+                };
+                dst[..count].copy_from_slice(&[first, second][..count]);
+                bits.skip_bits(width);
+                dst = &mut dst[count..];
+            } else {
+                let [byte, width] = entries.as_chunks::<2>().0[index];
+                dst[0] = byte;
+                bits.skip_bits(u32::from(width));
+                dst = &mut dst[1..];
+            }
+        }
+        Ok(())
+    };
+    if single_stream {
+        huf_decompress_one(src, dst, decode)
+    } else {
+        huf_decompress_four(src, dst, decode)
+    }
+}
+
+fn decode_literals_block(context: &mut DecodeContext, src: &[u8]) -> Result<usize> {
+    let corruption = CodecError::CorruptionDetected;
+    if src.len() < MIN_CBLOCK_SIZE {
+        return Err(corruption);
+    }
+    let [first, second, third] = [src[0], src[1], src[2]].map(usize::from);
+    let kind = [
+        LiteralBlockType::Huffman,
+        LiteralBlockType::Repeat,
+        LiteralBlockType::Raw,
+        LiteralBlockType::Rle,
+    ][first >> 6];
+    let size_code = (first >> 4) & 3;
+    let (size, consumed) = match kind {
+        LiteralBlockType::Huffman | LiteralBlockType::Repeat => {
+            let repeat = kind == LiteralBlockType::Repeat;
+            if repeat {
+                if size_code != 1 {
+                    return Err(corruption);
+                }
+                if !context.lit_entropy {
+                    return Err(CodecError::CorruptedDictionary);
+                }
+            } else if src.len() < 5 {
+                return Err(corruption);
+            }
+            let (header, size, compressed) = match size_code {
+                0 | 1 => (
+                    3,
+                    ((first & 15) << 6) | (second >> 2),
+                    ((second & 3) << 8) | third,
+                ),
+                2 => (
+                    4,
+                    ((first & 15) << 10) | (second << 2) | (third >> 6),
+                    ((third & 63) << 8) | usize::from(src[3]),
+                ),
+                _ => (
+                    5,
+                    ((first & 15) << 14) | (second << 6) | (third >> 2),
+                    ((third & 3) << 16) | (usize::from(src[3]) << 8) | usize::from(src[4]),
+                ),
+            };
+            if size > BLOCK_SIZE_ABSOLUTE_MAX {
+                return Err(corruption);
+            }
+            let consumed = header + compressed;
+            let payload = src.get(header..consumed).ok_or(corruption)?;
+            let (literals, tables) = context.literal_buffer.split_at_mut(HUF_TABLE_START);
+            let table = &mut tables[..LL_TABLE_START - HUF_TABLE_START];
+            let single_stream = size_code == 1;
+            let data = if repeat {
+                if table[1] == 0 {
+                    return Err(corruption);
+                }
+                payload
+            } else {
+                let layout = if single_stream {
+                    HufLayout::X2
+                } else {
+                    if compressed >= size || compressed <= 1 {
+                        return Err(corruption);
+                    }
+                    huf_select_decoder(size, compressed)
+                };
+                let tree_size =
+                    build_context_huf_table(table, payload, layout).map_err(|_| corruption)?;
+                huf_payload(payload, tree_size).map_err(|_| corruption)?
+            };
+            decode_context_huf_literals(table, data, &mut literals[..size], single_stream)
+                .map_err(|_| corruption)?;
+            context.lit_entropy = true;
+            (size, consumed)
+        }
+        LiteralBlockType::Raw | LiteralBlockType::Rle => {
+            let (header, size) = match size_code {
+                0 | 1 => (1, first & 31),
+                2 => (2, ((first & 15) << 8) | second),
+                _ => (3, ((first & 15) << 16) | (second << 8) | third),
+            };
+            if size > BLOCK_SIZE_ABSOLUTE_MAX {
+                return Err(corruption);
+            }
+            let consumed = if kind == LiteralBlockType::Rle {
+                let byte = *src.get(header).ok_or(corruption)?;
+                context.literal_buffer[..size].fill(byte);
+                header + 1
+            } else {
+                let end = header + size;
+                let literals = src.get(header..end).ok_or(corruption)?;
+                context.literal_buffer[..size].copy_from_slice(literals);
+                end
+            };
+            (size, consumed)
+        }
+    };
+    context.literal_size = size;
+    Ok(consumed)
+}
+
+fn sequence_table_workspaces(workspace: &mut [u8]) -> [&mut [u8]; 3] {
+    let (ll, rest) =
+        workspace[LL_TABLE_START..HISTORY_START].split_at_mut(OFF_TABLE_START - LL_TABLE_START);
+    let (off, ml) = rest.split_at_mut(ML_TABLE_START - OFF_TABLE_START);
+    [ll, off, ml]
+}
+
+fn read_context_fse_counts<'a>(
+    src: &[u8],
+    counts: &'a mut [i16],
+    max_log: u8,
+) -> Result<(&'a [i16], u8, usize)> {
+    if src.len() < 4 {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let log = (src[0] & 15) + FSE_MIN_TABLE_LOG;
+    if log > max_log {
+        return Err(CodecError::TableLogTooLarge);
+    }
+    let peek = |position: usize| {
+        let mut word = [0; 4];
+        for (byte, &input) in word.iter_mut().zip(src.iter().skip(position / 8)) {
+            *byte = input;
+        }
+        u32::from_le_bytes(word) >> (position % 8)
+    };
+    let mut position = 4usize;
+    let mut threshold = 1u32 << log;
+    let mut remaining = threshold + 1;
+    let mut symbols = 0;
+    while remaining > 1 {
+        if symbols > 0 && counts[symbols - 1] == 0 {
+            loop {
+                let run = peek(position) & 3;
+                position += 2;
+                let end = symbols + run as usize;
+                counts
+                    .get_mut(symbols..end)
+                    .ok_or(CodecError::MaxSymbolValueTooSmall)?
+                    .fill(0);
+                symbols = end;
+                if run != 3 {
+                    break;
+                }
+            }
+        }
+        let count = counts
+            .get_mut(symbols)
+            .ok_or(CodecError::MaxSymbolValueTooSmall)?;
+        let cutoff = 2 * threshold - 1 - remaining;
+        let bits = peek(position);
+        let low = bits & (threshold - 1);
+        let width = threshold.ilog2() as usize;
+        let encoded = if low < cutoff {
+            position += width;
+            low
+        } else {
+            position += width + 1;
+            let wide = bits & (2 * threshold - 1);
+            if wide >= threshold {
+                wide - cutoff
+            } else {
+                wide
+            }
+        };
+        if position.div_ceil(8) > src.len() {
+            return Err(CodecError::WrongSourceSize);
+        }
+        *count = encoded as i16 - 1;
+        symbols += 1;
+        remaining -= encoded.abs_diff(1);
+        threshold = 1 << remaining.ilog2();
+    }
+    Ok((&counts[..symbols], log, position.div_ceil(8)))
+}
+
+fn build_context_fse_table(table: &mut [u8], counts: &[i16], log: u8) -> Result<()> {
+    let table_size = 1 << log;
+    let mut next = [0; FSE_MAX_SYMBOL_VALUE as usize + 1];
+    let mut total = 0;
+    for (symbol, &count) in counts.iter().enumerate() {
+        if count < -1 {
+            return Err(CodecError::CorruptionDetected);
+        }
+        next[symbol] = usize::from(count.unsigned_abs());
+        total += next[symbol];
+    }
+    if total != table_size {
+        return Err(CodecError::CorruptionDetected);
+    }
+
+    let (header, entries) = table.split_at_mut(TABLE_HEADER_LEN);
+    let entries = &mut entries.as_chunks_mut::<4>().0[..table_size];
+    let mut positive_end = table_size;
+    for (symbol, &count) in counts.iter().enumerate() {
+        if count == -1 {
+            positive_end -= 1;
+            entries[positive_end][2] = symbol as u8;
+        }
+    }
+    let step = fse_table_step(table_size);
+    let mask = table_size - 1;
+    let mut index = 0;
+    for (symbol, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            entries[index][2] = symbol as u8;
+            loop {
+                index = (index + step) & mask;
+                if index < positive_end {
+                    break;
+                }
+            }
+        }
+    }
+    for entry in entries {
+        let state = &mut next[usize::from(entry[2])];
+        let bits = log - state.ilog2() as u8;
+        let base = ((*state << bits) - table_size) as u16;
+        entry[..2].copy_from_slice(&base.to_le_bytes());
+        entry[3] = bits;
+        *state += 1;
+    }
+    header[0] = log;
+    Ok(())
+}
+
+fn build_seq_table(
+    table: &mut [u8],
+    encoding: FseEncoding,
+    src: &[u8],
+    default_norm: &[i16],
+    default_log: u8,
+    max_log: u8,
+    repeat_allowed: bool,
+) -> Result<usize> {
+    let max_symbol = (default_norm.len() - 1) as u8;
+    match encoding {
+        FseEncoding::Rle => {
+            let &symbol = src.first().ok_or(CodecError::WrongSourceSize)?;
+            if symbol > max_symbol {
+                return Err(CodecError::CorruptionDetected);
+            }
+            table[0] = 0;
+            table[TABLE_HEADER_LEN..TABLE_HEADER_LEN + TABLE_ENTRY_LEN]
+                .copy_from_slice(&[0, 0, symbol, 0]);
+            Ok(1)
+        }
+        FseEncoding::Raw => {
+            build_context_fse_table(table, default_norm, default_log)?;
+            Ok(0)
+        }
+        FseEncoding::Repeat => {
+            if !repeat_allowed {
+                return Err(CodecError::CorruptionDetected);
+            }
+            Ok(0)
+        }
+        FseEncoding::Dynamic => {
+            let mut counts = [0; MAX_SEQ + 1];
+            let (counts, log, size) =
+                read_context_fse_counts(src, &mut counts[..=usize::from(max_symbol)], max_log)?;
+            build_context_fse_table(table, counts, log)?;
+            Ok(size)
+        }
+    }
+}
+
+fn decode_seq_headers(context: &mut DecodeContext, src: &[u8]) -> Result<(usize, usize)> {
+    let short = CodecError::WrongSourceSize;
+    let first = usize::from(*src.first().ok_or(short)?);
+    let (count, mut pos) = match first {
+        0 => return Ok((0, MIN_SEQUENCES_SIZE)),
+        1..=0x7F => (first, 1),
+        0xFF => {
+            let bytes = src.get(1..3).ok_or(short)?;
+            (
+                LONG_NB_SEQ + usize::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                3,
+            )
+        }
+        _ => (
+            ((first - 0x80) << 8) | usize::from(*src.get(1).ok_or(short)?),
+            2,
+        ),
+    };
+    if src.len() - pos < 4 {
+        return Err(short);
+    }
+    let descriptor = src[pos];
+    pos += 1;
+    let modes = [
+        FseEncoding::Raw,
+        FseEncoding::Rle,
+        FseEncoding::Repeat,
+        FseEncoding::Dynamic,
+    ];
+    let modes_by_table = [
+        (
+            6,
+            LL_DEFAULT_NORM.as_slice(),
+            LL_DEFAULT_NORM_LOG,
+            LL_FSE_LOG,
+        ),
+        (
+            4,
+            OF_DEFAULT_NORM.as_slice(),
+            OF_DEFAULT_NORM_LOG,
+            OFF_FSE_LOG,
+        ),
+        (
+            2,
+            ML_DEFAULT_NORM.as_slice(),
+            ML_DEFAULT_NORM_LOG,
+            ML_FSE_LOG,
+        ),
+    ];
+    let tables = sequence_table_workspaces(&mut context.literal_buffer);
+    for (table, (shift, default_norm, default_log, max_log)) in
+        tables.into_iter().zip(modes_by_table)
+    {
+        let encoding = modes[usize::from((descriptor >> shift) & 3)];
+        pos += build_seq_table(
+            table,
+            encoding,
+            &src[pos..],
+            default_norm,
+            default_log,
+            max_log,
+            context.fse_entropy,
+        )
+        .map_err(|_| CodecError::CorruptionDetected)?;
+    }
+    Ok((count, pos))
+}
+
+struct Seq {
+    literal_length: usize,
+    match_length: usize,
+    offset: usize,
+}
+
+struct SequenceFseState<'a> {
+    entries: &'a [[u8; TABLE_ENTRY_LEN]],
+    index: usize,
+}
+
+impl<'a> SequenceFseState<'a> {
+    fn start(table: &'a [u8], bits: &mut BitStream<'_>) -> Self {
+        let index = bits.read_bits(u32::from(table[0]));
+        bits.reload();
+        Self {
+            entries: table[TABLE_HEADER_LEN..].as_chunks().0,
+            index,
+        }
+    }
+
+    fn symbol(&self) -> u8 {
+        self.entries[self.index][2]
+    }
+
+    fn advance(&mut self, bits: &mut BitStream<'_>) {
+        let [lo, hi, _, width] = self.entries[self.index];
+        self.index = usize::from(u16::from_le_bytes([lo, hi])) + bits.read_bits(u32::from(width));
+    }
+}
+
+struct SeqState<'a> {
+    bits: BitStream<'a>,
+    ll: SequenceFseState<'a>,
+    offset: SequenceFseState<'a>,
+    ml: SequenceFseState<'a>,
+    previous_offsets: [usize; REP_INIT],
+}
+
+impl<'a> SeqState<'a> {
+    fn new(context: &'a DecodeContext, src: &'a [u8]) -> Result<Self> {
+        let mut bits = BitStream::new(src).map_err(|_| CodecError::CorruptionDetected)?;
+        let workspace = &context.literal_buffer;
+        let ll = SequenceFseState::start(&workspace[LL_TABLE_START..OFF_TABLE_START], &mut bits);
+        let offset =
+            SequenceFseState::start(&workspace[OFF_TABLE_START..ML_TABLE_START], &mut bits);
+        let ml = SequenceFseState::start(&workspace[ML_TABLE_START..HISTORY_START], &mut bits);
+        Ok(Self {
+            bits,
+            ll,
+            offset,
+            ml,
+            previous_offsets: context.repeat_offsets.map(|offset| offset as usize),
+        })
+    }
+
+    fn next_sequence(&mut self) -> Result<Seq> {
+        if self.bits.reload() == BitStreamStatus::Overflow {
+            return Err(CodecError::CorruptionDetected);
+        }
+        Ok(decode_sequence(self))
+    }
+}
+
+fn decode_sequence(state: &mut SeqState<'_>) -> Seq {
+    const LL_BASE: [usize; MAX_LL + 1] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48,
+        64, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000,
+    ];
+    const ML_BASE: [usize; MAX_ML + 1] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+        27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 0x83, 0x103,
+        0x203, 0x403, 0x803, 0x1003, 0x2003, 0x4003, 0x8003, 0x10003,
+    ];
+    let ll_code = usize::from(state.ll.symbol());
+    let ml_code = usize::from(state.ml.symbol());
+    let offset_bits = u32::from(state.offset.symbol());
+    let ll_bits = u32::from(LL_BITS[ll_code]);
+    let ml_bits = u32::from(ML_BITS[ml_code]);
+    let bits = &mut state.bits;
+
+    let offset_base = match offset_bits {
+        0 => 0,
+        1 => 1,
+        _ => (1usize << offset_bits) - 3,
+    };
+    let mut offset = offset_base + bits.read_bits(offset_bits);
+    if offset_bits != 0 && usize::BITS == 32 {
+        bits.reload();
+    }
+    let previous = &mut state.previous_offsets;
+    if offset_bits <= 1 {
+        if ll_code == 0 && offset <= 1 {
+            offset = 1 - offset;
+        }
+        let distance = previous[offset];
+        previous[..=offset].rotate_right(1);
+        offset = distance;
+    } else {
+        previous.rotate_right(1);
+        previous[0] = offset;
+    }
+
+    let match_length = ML_BASE[ml_code] + bits.read_bits(ml_bits);
+    if usize::BITS == 32 && ml_bits + ll_bits > 24 {
+        bits.reload();
+    }
+    let literal_length = LL_BASE[ll_code] + bits.read_bits(ll_bits);
+    let state_bits = u32::from(LL_FSE_LOG + ML_FSE_LOG + OFF_FSE_LOG);
+    if usize::BITS == 32 || ll_bits + ml_bits + offset_bits > 64 - 7 - state_bits {
+        bits.reload();
+    }
+    state.ll.advance(bits);
+    state.ml.advance(bits);
+    if usize::BITS == 32 {
+        bits.reload();
+    }
+    state.offset.advance(bits);
+    Seq {
+        literal_length,
+        match_length,
+        offset,
+    }
+}
+
+fn sequence_output_end(position: usize, capacity: usize, sequence: &Seq) -> Result<usize> {
+    let length = sequence.literal_length + sequence.match_length;
+    let remaining = capacity - position;
+    if sequence.literal_length + WILDCOPY_OVERLENGTH > remaining || length > remaining {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    Ok(position + length)
+}
+
+fn sequence_match_index(history_end: usize, offset: usize) -> Result<usize> {
+    if offset == 0 {
+        return Err(CodecError::CorruptionDetected);
+    }
+    history_end
+        .checked_sub(offset)
+        .ok_or(CodecError::CorruptionDetected)
+}
+
+fn exec_sequence(
+    dst: &mut [u8],
+    position: usize,
+    sequence: Seq,
+    literals: &mut &[u8],
+    dictionary: &[u8],
+    [prefix, wrapped]: [&[u8]; 2],
+) -> Result<usize> {
+    let end = sequence_output_end(position, dst.len(), &sequence)?;
+    let (sequence_literals, remaining) = literals
+        .split_at_checked(sequence.literal_length)
+        .ok_or(CodecError::CorruptionDetected)?;
+    let match_start = position + sequence.literal_length;
+    dst[position..match_start].copy_from_slice(sequence_literals);
+    *literals = remaining;
+
+    // History is dictionary, then the retained prefix, then this call's output.
+    let wrap_start = dictionary.len() + prefix.len();
+    let prefix_end = wrap_start + wrapped.len();
+    let mut read = sequence_match_index(prefix_end + match_start, sequence.offset)?;
+    for write in match_start..end {
+        dst[write] = if read < dictionary.len() {
+            dictionary[read]
+        } else if read < wrap_start {
+            prefix[read - dictionary.len()]
+        } else if read < prefix_end {
+            wrapped[read - wrap_start]
+        } else {
+            dst[read - prefix_end]
+        };
+        read += 1;
+    }
+    Ok(end - position)
+}
+
+fn measure_sequence_output(
+    context: &DecodeContext,
+    capacity: usize,
+    start: usize,
+    count: usize,
+    src: &[u8],
+) -> Result<(usize, usize)> {
+    let mut literals = context.literal_size;
+    let mut position = start;
+    let mut offsets = context.repeat_offsets.map(|offset| offset as usize);
+    if count != 0 {
+        let history_len = context.dictionary_history().len() + history_state(context).len;
+        let mut state = SeqState::new(context, src)?;
+        for _ in 0..count {
+            let sequence = state.next_sequence()?;
+            let end = sequence_output_end(position, capacity, &sequence)?;
+            literals = literals
+                .checked_sub(sequence.literal_length)
+                .ok_or(CodecError::CorruptionDetected)?;
+            sequence_match_index(
+                history_len + position + sequence.literal_length,
+                sequence.offset,
+            )?;
+            position = end;
+        }
+        offsets = state.previous_offsets;
+    }
+    if literals > capacity - position {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    Ok((position - start + literals, match_history_limit(offsets)))
+}
+
+fn decompress_sequences(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    start: usize,
+    src: &[u8],
+    retain_history: bool,
+) -> Result<usize> {
+    let (count, header_size) = decode_seq_headers(context, src)?;
+    let src = &src[header_size..];
+    if count != 0 {
+        context.fse_entropy = true;
+    }
+    if retain_history {
+        // Validate and size the block before reserving history or writing output.
+        let (size, limit) = measure_sequence_output(context, dst.len(), start, count, src)?;
+        reserve_history(context, size, limit)?;
+    }
+    let mut literals = &context.literal_buffer[..context.literal_size];
+    let mut position = start;
+    if count != 0 {
+        let mut state = SeqState::new(context, src)?;
+        let dictionary = context.dictionary_history();
+        let prefix = history_slices(context);
+        for _ in 0..count {
+            position += exec_sequence(
+                dst,
+                position,
+                state.next_sequence()?,
+                &mut literals,
+                dictionary,
+                prefix,
+            )?;
+        }
+        context.repeat_offsets = state.previous_offsets.map(|offset| offset as u32);
+    }
+    position += copy_raw_block(&mut dst[position..], literals)?;
+    Ok(position - start)
+}
+
+#[derive(Default)]
+struct HistoryState {
+    head: usize,
+    len: usize,
+    // The active prefix is the tail of the ring; older bytes are the prior segment.
+    prefix_len: usize,
+}
+
+fn history_state(context: &DecodeContext) -> HistoryState {
+    let (words, _) = context.literal_buffer[HISTORY_START..WORKSPACE_LEN].as_chunks();
+    let [head, len, prefix_len] = std::array::from_fn(|i| usize::from_ne_bytes(words[i]));
+    HistoryState {
+        head,
+        len,
+        prefix_len,
+    }
+}
+
+fn set_history_state(context: &mut DecodeContext, history: HistoryState) {
+    let (words, _) = context.literal_buffer[HISTORY_START..WORKSPACE_LEN].as_chunks_mut();
+    for (word, value) in words
+        .iter_mut()
+        .zip([history.head, history.len, history.prefix_len])
+    {
+        *word = value.to_ne_bytes();
+    }
+}
+
+fn history_slices(context: &DecodeContext) -> [&[u8]; 2] {
+    let history = history_state(context);
+    let (before, after) = context.prefix.split_at(history.head);
+    let first = history.len.min(after.len());
+    [&after[..first], &before[..history.len - first]]
+}
+
+fn check_continuity(context: &mut DecodeContext, contiguous: bool) {
+    if !contiguous {
+        // Drop the previous segment and relabel the active prefix in place.
+        let mut history = history_state(context);
+        let discard = history.len - history.prefix_len;
+        if discard != 0 {
+            history.head = (history.head + discard) % context.prefix.len();
+        }
+        history.len = history.prefix_len;
+        history.prefix_len = 0;
+        set_history_state(context, history);
+    }
+}
+
+fn match_history_limit(offsets: [usize; REP_NUM]) -> usize {
+    // Formatted dictionaries can seed repeat distances beyond the offset alphabet.
+    let largest_offset = (1 << (MAX_OFF + 1)) - 4;
+    offsets.into_iter().fold(largest_offset, usize::max)
+}
+
+fn reserve_history(context: &mut DecodeContext, incoming: usize, limit: usize) -> Result<()> {
+    let mut history = history_state(context);
+    let required = history.len.saturating_add(incoming).min(limit);
+    let prefix = &mut context.prefix;
+    if required > prefix.capacity() {
+        let capacity = required.max(prefix.capacity().saturating_mul(2).min(limit));
+        prefix.try_reserve_exact(capacity - prefix.len())?;
+    }
+    if required > prefix.len() {
+        if history.head + history.len > prefix.len() {
+            prefix.rotate_left(history.head);
+            history.head = 0;
+        }
+        prefix.resize(required, 0);
+        set_history_state(context, history);
+    }
+    Ok(())
+}
+
+fn append_history(context: &mut DecodeContext, incoming: &[u8], limit: usize) {
+    let mut history = history_state(context);
+    let prefix = &mut context.prefix;
+    if prefix.is_empty() {
+        return;
+    }
+
+    let incoming = &incoming[incoming.len().saturating_sub(limit)..];
+    let tail = (history.head + history.len) % prefix.len();
+    let first = incoming.len().min(prefix.len() - tail);
+    prefix[tail..tail + first].copy_from_slice(&incoming[..first]);
+    prefix[..incoming.len() - first].copy_from_slice(&incoming[first..]);
+    let combined = history.len + incoming.len();
+    history.len = combined.min(limit);
+    history.head = (history.head + (combined - history.len)) % prefix.len();
+    history.prefix_len = (history.prefix_len + incoming.len()).min(history.len);
+    set_history_state(context, history);
+}
+
+fn decompress_block_internal(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    start: usize,
+    src: &[u8],
+    retain_history: bool,
+) -> Result<usize> {
+    if src.len() >= BLOCK_SIZE_ABSOLUTE_MAX {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let literals_size = decode_literals_block(context, src)?;
+    decompress_sequences(context, dst, start, &src[literals_size..], retain_history)
+}
+
+fn decompress_block(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+    contiguous: bool,
+) -> Result<usize> {
+    check_continuity(context, contiguous);
+    let written = decompress_block_internal(context, dst, 0, src, true)?;
+    let limit = match_history_limit(context.repeat_offsets.map(|offset| offset as usize));
+    append_history(context, &dst[..written], limit);
+    Ok(written)
+}
+
+fn insert_block(context: &mut DecodeContext, block: &[u8], contiguous: bool) -> Result<usize> {
+    check_continuity(context, contiguous);
+    let limit = match_history_limit(context.repeat_offsets.map(|offset| offset as usize));
+    reserve_history(context, block.len(), limit)?;
+    append_history(context, block, limit);
+    Ok(block.len())
+}
+
+fn generate_n_bytes(dst: &mut [u8], byte: u8, length: usize) -> Result<usize> {
+    dst.get_mut(..length)
+        .ok_or(CodecError::DestinationTooSmall)?
+        .fill(byte);
+    Ok(length)
+}
+
+pub(super) fn decompress_frame(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<usize> {
+    let short = CodecError::WrongSourceSize;
+    if src.len() < FRAME_HEADER_SIZE_MIN + BLOCK_HEADER_SIZE {
+        return Err(short);
+    }
+    let header_size = frame_header_size(src)?;
+    if src.len() < header_size + BLOCK_HEADER_SIZE {
+        return Err(short);
+    }
+    decode_frame_header(context, &src[..header_size])
+        .map_err(|_| CodecError::CorruptionDetected)?;
+    let mut remaining = &src[header_size..];
+    let mut written = 0;
+    loop {
+        let (size, properties) = get_c_block_size(remaining)?;
+        remaining = &remaining[BLOCK_HEADER_SIZE..];
+        let (payload, rest) = remaining.split_at_checked(size).ok_or(short)?;
+        let decoded = match properties.block_type {
+            BlockType::Compressed => {
+                decompress_block_internal(context, dst, written, payload, false)?
+            }
+            BlockType::Raw => copy_raw_block(&mut dst[written..], payload)?,
+            BlockType::Rle => {
+                generate_n_bytes(&mut dst[written..], payload[0], properties.original_size)?
+            }
+            BlockType::End => {
+                // Unlike the streaming decoder, v0.7 one-shot decoding does not compare the checksum.
+                return if rest.is_empty() {
+                    Ok(written)
+                } else {
+                    Err(short)
+                };
+            }
+        };
+        if context.frame_params.checksum {
+            context
+                .checksum_state
+                .update(&dst[written..written + decoded]);
+        }
+        written += decoded;
+        remaining = rest;
+    }
+}
+
+fn decompress_using_prepared_dctx(
+    context: &mut DecodeContext,
+    prepared: &DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<usize> {
+    copy_dctx(context, prepared);
+    check_continuity(context, false);
+    decompress_frame(context, dst, src)
+}
+
+fn ref_dict_content(context: &mut DecodeContext, dictionary: &[u8]) -> Result<()> {
+    insert_block(context, dictionary, false)?;
+    Ok(())
+}
+
+fn load_entropy(context: &mut DecodeContext, dictionary: &[u8]) -> Result<usize> {
+    let corrupted = CodecError::CorruptedDictionary;
+    let workspace = &mut context.literal_buffer;
+    let mut pos = build_context_huf_table(
+        &mut workspace[HUF_TABLE_START..LL_TABLE_START],
+        dictionary,
+        HufLayout::X4,
+    )
+    .map_err(|_| corrupted)?;
+    let [ll, off, ml] = sequence_table_workspaces(workspace);
+    let mut counts = [0; MAX_SEQ + 1];
+    for (table, max_symbol, max_log) in [
+        (off, MAX_OFF, OFF_FSE_LOG),
+        (ml, MAX_ML, ML_FSE_LOG),
+        (ll, MAX_LL, LL_FSE_LOG),
+    ] {
+        let (counts, log, size) =
+            read_context_fse_counts(&dictionary[pos..], &mut counts[..=max_symbol], max_log)
+                .map_err(|_| corrupted)?;
+        build_context_fse_table(table, counts, log).map_err(|_| corrupted)?;
+        pos += size;
+    }
+    let repeat_end = pos + REP_INIT * size_of::<u32>();
+    let offsets = dictionary.get(pos..repeat_end).ok_or(corrupted)?;
+    for (offset, bytes) in context
+        .repeat_offsets
+        .iter_mut()
+        .zip(offsets.as_chunks::<4>().0)
+    {
+        *offset = u32::from_le_bytes(*bytes);
+        if *offset == 0 || u64::from(*offset) >= dictionary.len() as u64 {
+            return Err(corrupted);
+        }
+    }
+    context.lit_entropy = true;
+    context.fse_entropy = true;
+    Ok(repeat_end)
+}
+
+pub(super) fn decompress_insert_dictionary(
+    context: &mut DecodeContext,
+    dictionary: &[u8],
+) -> Result<()> {
+    let [magic, id, ..] = dictionary.as_chunks::<4>().0 else {
+        return ref_dict_content(context, dictionary);
+    };
+    if u32::from_le_bytes(*magic) != DICTIONARY_MAGIC {
+        return ref_dict_content(context, dictionary);
+    }
+    context.dictionary_id = u32::from_le_bytes(*id);
+    let entropy = &dictionary[8..];
+    let size = load_entropy(context, entropy)?;
+    ref_dict_content(context, &entropy[size..])
+}
+
+pub(super) fn decompress_begin_using_dict(
+    context: &mut DecodeContext,
+    dictionary: &[u8],
+) -> Result<()> {
+    decompress_begin(context);
+    if !dictionary.is_empty() {
+        decompress_insert_dictionary(context, dictionary)?;
+    }
+    Ok(())
+}
+
+pub(super) fn decompress_using_dict(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+    dictionary: &[u8],
+) -> Result<usize> {
+    match decompress_begin_using_dict(context, dictionary) {
+        // v0.7 one-shot decoding uses the state left by a failed dictionary load.
+        Ok(()) | Err(CodecError::CorruptedDictionary) => {}
+        Err(error) => return Err(error),
+    }
+    check_continuity(context, false);
+    decompress_frame(context, dst, src)
+}
+
+pub(super) fn decompress_dctx(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<usize> {
+    decompress_using_dict(context, dst, src, &[])
+}
+
+pub(super) fn decompress(dst: &mut [u8], src: &[u8]) -> Result<usize> {
+    decompress_dctx(&mut create_dctx()?, dst, src)
+}
+
+pub(super) fn find_frame_size_info_legacy(src: &[u8]) -> Result<FrameSizeInfo> {
+    if src.len() < FRAME_HEADER_SIZE_MIN + BLOCK_HEADER_SIZE {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let header_size = frame_header_size(src)?;
+    if src[..4] != MAGIC.to_le_bytes() {
+        return Err(CodecError::UnknownPrefix);
+    }
+    let mut remaining = src.get(header_size..).ok_or(CodecError::WrongSourceSize)?;
+    let mut block_count = 0;
+    loop {
+        let (payload_size, properties) = get_c_block_size(remaining)?;
+        remaining = &remaining[BLOCK_HEADER_SIZE..];
+        if properties.block_type == BlockType::End {
+            return Ok(FrameSizeInfo {
+                compressed_size: src.len() - remaining.len(),
+                decompressed_bound: (block_count as u64)
+                    .checked_mul(BLOCK_SIZE_ABSOLUTE_MAX as u64)
+                    .ok_or(CodecError::WrongSourceSize)?,
+                block_count,
+            });
+        }
+        remaining = remaining
+            .get(payload_size..)
+            .ok_or(CodecError::WrongSourceSize)?;
+        block_count += 1;
+    }
+}
+
+pub(super) fn next_src_size_to_decompress(context: &DecodeContext) -> usize {
+    context.expected
+}
+
+pub(super) fn is_skip_frame(context: &DecodeContext) -> bool {
+    context.stage == DecodeStage::SkipFrame
+}
+
+pub(super) fn decompress_continue(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+    contiguous: bool,
+) -> Result<usize> {
+    if src.len() != context.expected {
+        return Err(CodecError::WrongSourceSize);
+    }
+    if !dst.is_empty() {
+        check_continuity(context, contiguous);
+    }
+
+    match context.stage {
+        DecodeStage::GetFrameHeaderSize => {
+            if src.len() != FRAME_HEADER_SIZE_MIN {
+                return Err(CodecError::WrongSourceSize);
+            }
+            context.header_buffer[..FRAME_HEADER_SIZE_MIN].copy_from_slice(src);
+            let magic = u32::from_le_bytes(src[..4].try_into().expect("frame magic"));
+            if magic & SKIPPABLE_MAGIC_MASK == MAGIC_SKIPPABLE_START {
+                context.expected = SKIPPABLE_HEADER_SIZE - FRAME_HEADER_SIZE_MIN;
+                context.stage = DecodeStage::DecodeSkippableHeader;
+            } else {
+                context.header_size = frame_header_size(src)?;
+                context.expected = context.header_size - FRAME_HEADER_SIZE_MIN;
+                context.stage = DecodeStage::DecodeFrameHeader;
+            }
+            Ok(0)
+        }
+        DecodeStage::DecodeFrameHeader => {
+            context.header_buffer[FRAME_HEADER_SIZE_MIN..context.header_size].copy_from_slice(src);
+            let header = context.header_buffer;
+            decode_frame_header(context, &header[..context.header_size])?;
+            context.expected = BLOCK_HEADER_SIZE;
+            context.stage = DecodeStage::DecodeBlockHeader;
+            Ok(0)
+        }
+        DecodeStage::DecodeBlockHeader => {
+            let (size, properties) = get_c_block_size(src)?;
+            if properties.block_type == BlockType::End {
+                if context.frame_params.checksum {
+                    let checksum = u32::from_be_bytes([0, src[0] & 0x3f, src[1], src[2]]);
+                    let actual = ((context.checksum_state.digest() >> 11) & 0x3f_ffff) as u32;
+                    if checksum != actual {
+                        return Err(CodecError::ChecksumMismatch);
+                    }
+                }
+                context.expected = 0;
+                context.stage = DecodeStage::GetFrameHeaderSize;
+            } else {
+                context.expected = size;
+                context.block_type = properties.block_type;
+                context.stage = DecodeStage::DecompressBlock;
+            }
+            Ok(0)
+        }
+        DecodeStage::DecompressBlock => {
+            let decoded = match context.block_type {
+                BlockType::Compressed => decompress_block_internal(context, dst, 0, src, true),
+                BlockType::Raw if src.len() > dst.len() => Err(CodecError::DestinationTooSmall),
+                BlockType::Raw => {
+                    let limit =
+                        match_history_limit(context.repeat_offsets.map(|offset| offset as usize));
+                    reserve_history(context, src.len(), limit)
+                        .and_then(|()| copy_raw_block(dst, src))
+                }
+                BlockType::Rle => return Err(CodecError::Generic),
+                BlockType::End => Ok(0),
+            };
+            context.stage = DecodeStage::DecodeBlockHeader;
+            context.expected = BLOCK_HEADER_SIZE;
+            let written = decoded?;
+            let output = &dst[..written];
+            let limit = match_history_limit(context.repeat_offsets.map(|offset| offset as usize));
+            append_history(context, output, limit);
+            if context.frame_params.checksum {
+                context.checksum_state.update(output);
+            }
+            Ok(written)
+        }
+        DecodeStage::DecodeSkippableHeader => {
+            context.header_buffer[FRAME_HEADER_SIZE_MIN..SKIPPABLE_HEADER_SIZE]
+                .copy_from_slice(src);
+            let size = context.header_buffer[4..SKIPPABLE_HEADER_SIZE]
+                .try_into()
+                .expect("skippable payload length");
+            context.expected = u32::from_le_bytes(size) as usize;
+            context.stage = DecodeStage::SkipFrame;
+            Ok(0)
+        }
+        DecodeStage::SkipFrame => {
+            context.expected = 0;
+            context.stage = DecodeStage::GetFrameHeaderSize;
+            Ok(0)
+        }
+    }
+}
+
+pub(super) struct DDict {
+    // The prepared context owns the dictionary history; the source bytes can be dropped.
+    reference_context: DecodeContext,
+}
+
+pub(super) fn create_ddict(dictionary: &[u8]) -> Result<DDict> {
+    let mut reference_context = create_dctx()?;
+    decompress_begin_using_dict(&mut reference_context, dictionary)?;
+    if !reference_context.prefix.is_empty() {
+        // At initialization the ring is linear and contains only dictionary bytes.
+        let history = std::mem::take(&mut reference_context.prefix);
+        reference_context.dictionary = Some(Arc::new(history));
+        set_history_state(&mut reference_context, HistoryState::default());
+    }
+    Ok(DDict { reference_context })
+}
+
+pub(super) fn free_ddict(dictionary: DDict) {
+    drop(dictionary);
+}
+
+pub(super) fn decompress_using_ddict(
+    context: &mut DecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+    dictionary: &DDict,
+) -> Result<usize> {
+    decompress_using_prepared_dctx(context, &dictionary.reference_context, dst, src)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn v07_frame_extent_counts_rle_as_one_input_byte_and_stops_at_end() {
+        let frame = b"\x27\xb5\x2f\xfd\x20\x03\x80\0\x03!\xc0\0\0trailing";
+        assert_eq!(
+            find_frame_size_info_legacy(frame),
+            Ok(crate::FrameSizeInfo {
+                compressed_size: 13,
+                decompressed_bound: 128 * 1024,
+                block_count: 1,
+            })
+        );
+        assert_eq!(
+            find_frame_size_info_legacy(&frame[..9]),
+            Err(CodecError::WrongSourceSize)
+        );
+        let mut dst = [0; 3];
+        assert_eq!(decompress(&mut dst, &frame[..13]), Ok(3));
+        assert_eq!(&dst, b"!!!");
+        assert_eq!(
+            decompress(&mut dst, frame),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+
+    #[test]
+    fn v07_stream_retains_raw_history_and_checks_the_end_checksum() {
+        let frame_start = [
+            b"\x27\xb5\x2f\xfd\x24".as_slice(),
+            &[12],
+            b"\x40\0\x04",
+            b"abcd",
+            &[0, 0, 8],
+            &[0x81, b'!', 1, 0x54, 0, 0, 4, 1],
+        ];
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 12];
+        assert_eq!(
+            decompress_continue(&mut context, &mut [], &frame_start[0][..4], true),
+            Err(CodecError::WrongSourceSize)
+        );
+        let mut written = 0;
+        for src in frame_start {
+            assert_eq!(next_src_size_to_decompress(&context), src.len());
+            written += decompress_continue(&mut context, &mut dst[written..], src, true).unwrap();
+        }
+        assert_eq!(&dst, b"abcdabcdabc!");
+        let hash = zstd_core::xxhash::xxh64(&dst, 0);
+        let [_, high, middle, low] = (((hash >> 11) as u32) & 0x3f_ffff).to_be_bytes();
+        let end = [0xc0 | high, middle, low];
+        assert_eq!(
+            decompress_continue(&mut context, &mut [], &[end[0], end[1], end[2] ^ 1], true),
+            Err(CodecError::ChecksumMismatch)
+        );
+        assert_eq!(
+            decompress_continue(&mut context, &mut [], &end, true),
+            Ok(0)
+        );
+        assert_eq!(next_src_size_to_decompress(&context), 0);
+    }
+
+    #[test]
+    fn v07_stream_consumes_skippable_payload_and_rejects_rle_blocks() {
+        let mut context = create_dctx().unwrap();
+        for (src, next, skipping) in [
+            (b"\x5f\x2a\x4d\x18\x02".as_slice(), 3, false),
+            (b"\0\0\0", 2, true),
+            (b"xx", 0, false),
+        ] {
+            assert_eq!(
+                decompress_continue(&mut context, &mut [], src, false),
+                Ok(0)
+            );
+            assert_eq!(next_src_size_to_decompress(&context), next);
+            assert_eq!(is_skip_frame(&context), skipping);
+        }
+        decompress_begin_using_dict(&mut context, &[]).unwrap();
+        for src in [b"\x27\xb5\x2f\xfd\x20".as_slice(), b"\x03", b"\x80\0\x03"] {
+            assert_eq!(decompress_continue(&mut context, &mut [], src, true), Ok(0));
+        }
+        assert_eq!(
+            decompress_continue(&mut context, &mut [0; 3], b"!", true),
+            Err(CodecError::Generic)
+        );
+    }
+
+    #[test]
+    fn v07_prepared_dictionary_owns_history_and_can_be_reused() {
+        let prepared = create_ddict(&Vec::from(b"abcd")).unwrap();
+        let frame = [
+            0x27, 0xb5, 0x2f, 0xfd, 0x20, 8, 0, 0, 8, 0x81, b'!', 1, 0x54, 0, 0, 4, 1, 0xc0, 0, 0,
+        ];
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 8];
+        for _ in 0..2 {
+            assert_eq!(
+                decompress_using_ddict(&mut context, &mut dst, &frame, &prepared),
+                Ok(8)
+            );
+            assert_eq!(&dst, b"abcdabc!");
+            assert_eq!(context.prefix.capacity(), 0);
+        }
+        free_ddict(prepared);
+        assert_eq!(
+            decompress_using_dict(&mut context, &mut dst, &frame, b"abcd"),
+            Ok(8)
+        );
+        assert_eq!(&dst, b"abcdabc!");
+        assert_eq!(
+            decompress_dctx(&mut context, &mut dst, &frame),
+            Err(CodecError::CorruptionDetected)
+        );
+        let mut malformed = [0; 8];
+        malformed[..4].copy_from_slice(&DICTIONARY_MAGIC.to_le_bytes());
+        assert_eq!(
+            decompress_using_dict(&mut context, &mut dst, &frame, &malformed),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn v07_only_one_shot_decoding_continues_past_malformed_dictionary() {
+        let mut malformed = [0; 8];
+        malformed[..4].copy_from_slice(&DICTIONARY_MAGIC.to_le_bytes());
+        malformed[4] = 55;
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 3];
+        let raw_frame = b"\x27\xb5\x2f\xfd\x20\x03\x40\0\x03abc\xc0\0\0";
+
+        assert_eq!(
+            decompress_begin_using_dict(&mut context, &malformed),
+            Err(CodecError::CorruptedDictionary)
+        );
+        assert!(matches!(
+            create_ddict(&malformed),
+            Err(CodecError::CorruptedDictionary)
+        ));
+        assert_eq!(
+            decompress_using_dict(&mut context, &mut dst, raw_frame, &malformed),
+            Ok(3)
+        );
+        assert_eq!(&dst, b"abc");
+
+        let mut frame_with_id = *b"\x27\xb5\x2f\xfd\x21\x37\x03\x40\0\x03abc\xc0\0\0";
+        assert_eq!(
+            decompress_using_dict(&mut context, &mut dst, &frame_with_id, &malformed),
+            Ok(3)
+        );
+        frame_with_id[5] = 54;
+        assert_eq!(
+            decompress_using_dict(&mut context, &mut dst, &frame_with_id, &malformed),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn v07_header_probes_distinguish_incomplete_empty_and_skippable() {
+        let frame = [0x27, 0xb5, 0x2f, 0xfd, 0x67, 0x78, 0x56, 0x34, 0x12, 5, 0];
+        assert!(matches!(
+            get_frame_params(&frame[..4]),
+            Ok(HeaderProbe::NeedMore { required: 5 })
+        ));
+        assert!(matches!(
+            get_frame_params(&frame[..10]),
+            Ok(HeaderProbe::NeedMore { required: 11 })
+        ));
+        assert!(matches!(
+            get_frame_params(&frame),
+            Ok(HeaderProbe::Complete(FrameHeader::Standard {
+                content_size: Some(261),
+                window_size: 261,
+                dictionary_id: 0x1234_5678,
+                checksum: true,
+                ..
+            }))
+        ));
+        let empty = [0x27, 0xb5, 0x2f, 0xfd, 0x20, 0];
+        assert!(matches!(
+            get_frame_params(&empty),
+            Ok(HeaderProbe::Complete(FrameHeader::Standard {
+                content_size: Some(0),
+                ..
+            }))
+        ));
+        let skippable = [0x5a, 0x2a, 0x4d, 0x18, 8, 0, 0, 0];
+        assert!(matches!(
+            get_frame_params(&skippable),
+            Ok(HeaderProbe::Complete(FrameHeader::Skippable {
+                variant: 10,
+                payload_size: 8,
+            }))
+        ));
+        assert_eq!(get_decompressed_size(&skippable), 8);
+        assert_eq!(get_decompressed_size(&frame[..10]), 0);
+    }
+
+    #[test]
+    fn v07_frame_decodes_mixed_blocks_with_repeated_tables_and_offsets() {
+        let mut frame = vec![0x27, 0xb5, 0x2f, 0xfd, 0x24, 23];
+        frame.extend_from_slice(b"\x40\0\x04abcd");
+        frame.extend_from_slice(&[0, 0, 8, 0x81, b'!', 1, 0x54, 0, 0, 4, 1]);
+        frame.extend_from_slice(&[0, 0, 7, 0x81, b'?', 1, 0xa8, 0, 0, 1]);
+        frame.extend_from_slice(b"\x80\0\x03+\xc0\0\0");
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 23];
+
+        assert_eq!(decompress_frame(&mut context, &mut dst, &frame), Ok(23));
+        assert_eq!(&dst, b"abcdabcdabc!!!!!!!!?+++");
+        assert_eq!(
+            context.checksum_state.digest(),
+            zstd_core::xxhash::xxh64(&dst, 0)
+        );
+        decompress_begin(&mut context);
+        assert_eq!(
+            decompress_frame(&mut context, &mut dst[..22], &frame),
+            Err(CodecError::DestinationTooSmall)
+        );
+        decompress_begin(&mut context);
+        frame.push(0);
+        assert_eq!(
+            decompress_frame(&mut context, &mut dst, &frame),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+
+    #[test]
+    fn v07_sequence_tables_decode_default_and_dynamic_wire_modes() {
+        let default_tables = [0x81, b'!', 1, 0, 0, 0, 2];
+        let dynamic_tables = [
+            0x81, b'!', 1, 0xfc, 0x10, 0x3f, 0x10, 0x3f, 0x10, 0x3f, 0, 0x1f, 0x80,
+        ];
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 8];
+        for (src, expected) in [
+            (default_tables.as_slice(), b"abc!".as_slice()),
+            (dynamic_tables.as_slice(), b"abcd!".as_slice()),
+        ] {
+            decompress_begin(&mut context);
+            insert_block(&mut context, b"abcd", false).unwrap();
+            let written = decompress_block(&mut context, &mut dst, src, false).unwrap();
+            assert_eq!(&dst[..written], expected);
+        }
+    }
+
+    #[test]
+    fn v07_prepared_dictionary_seeds_repeat_huffman_fse_and_history() {
+        let mut dictionary = DICTIONARY_MAGIC.to_le_bytes().to_vec();
+        dictionary.extend_from_slice(&55u32.to_le_bytes());
+        dictionary.extend_from_slice(&[4, 0x10, 0x3f, 0x10, 0x06]);
+        dictionary.extend_from_slice(&[0x10, 0x3f, 0x10, 0x3f, 0x10, 0x3f]);
+        let repeat_start = dictionary.len();
+        for offset in [1u32, 2, 8] {
+            dictionary.extend_from_slice(&offset.to_le_bytes());
+        }
+        dictionary.extend_from_slice(b"abcd");
+        let prepared = create_ddict(&dictionary).unwrap();
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 8];
+        let mut frame = vec![0x27, 0xb5, 0x2f, 0xfd, 0x21, 55, 7, 0, 0, 9];
+        frame.extend_from_slice(&[0x50, 0x0c, 1, 0x1b, 1, 0xa8, 0, 0x1f, 0x80, 0xc0, 0, 0]);
+
+        assert_eq!(
+            decompress_using_ddict(&mut context, &mut dst, &frame, &prepared),
+            Ok(7)
+        );
+        assert_eq!(&dst[..7], b"cdcd\x02\x01\x02");
+        assert_eq!(prepared.reference_context.repeat_offsets, [1, 2, 8]);
+        frame[5] = 54;
+        assert_eq!(
+            decompress_using_ddict(&mut context, &mut dst, &frame, &prepared),
+            Err(CodecError::CorruptionDetected)
+        );
+        dictionary[repeat_start..repeat_start + 4].fill(0);
+        assert_eq!(
+            decompress_begin_using_dict(&mut context, &dictionary),
+            Err(CodecError::CorruptedDictionary)
+        );
+    }
+
+    #[test]
+    fn v07_copied_context_releases_its_workspace_with_the_source_hook() {
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let destination_releases = Arc::clone(&released);
+        let destination_memory = CustomMem::new(
+            Some(Arc::new(|size| Ok(vec![0x5a; size]))),
+            Some(Arc::new(move |bytes| {
+                destination_releases.lock().unwrap().push((0, bytes));
+            })),
+        )
+        .unwrap();
+        let source_releases = Arc::clone(&released);
+        let source_memory = CustomMem::new(
+            Some(Arc::new(|size| Ok(vec![0x7a; size]))),
+            Some(Arc::new(move |bytes| {
+                source_releases.lock().unwrap().push((1, bytes));
+            })),
+        )
+        .unwrap();
+        let mut context = create_dctx_advanced(destination_memory).unwrap();
+        let mut prepared = create_dctx_advanced(source_memory).unwrap();
+        insert_block(&mut prepared, b"abcd", false).unwrap();
+        copy_dctx(&mut context, &prepared);
+        let mut dst = [0; 8];
+        let block = [0x81, b'!', 1, 0x54, 0, 0, 4, 1];
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &block, false),
+            Ok(8)
+        );
+        assert_eq!(&dst, b"abcdabc!");
+        let size = sizeof_dctx(&context);
+        assert!(released.lock().unwrap().is_empty());
+        free_dctx(Some(context));
+        drop(prepared);
+        let release_calls = released.lock().unwrap();
+        let [(1, bytes), (1, original)] = release_calls.as_slice() else {
+            panic!("the source hook should release each workspace once");
+        };
+        assert_eq!(size, size_of::<DecodeContext>() + bytes.len());
+        assert_eq!(bytes.len(), WORKSPACE_LEN);
+        assert_eq!(&bytes[..2], b"!Z");
+        assert_eq!(
+            &bytes[ML_TABLE_START + TABLE_HEADER_LEN..ML_TABLE_START + 2 * TABLE_ENTRY_LEN],
+            &[0, 0, 4, 0]
+        );
+        assert_eq!(original[0], b'z');
+    }
+
+    #[test]
+    fn v07_history_keeps_only_the_matchable_suffix_on_segment_changes() {
+        let mut context = create_dctx().unwrap();
+        let limit = 5;
+        for bytes in [b"abc".as_slice(), b"def", b"ghi"] {
+            reserve_history(&mut context, bytes.len(), limit).unwrap();
+            append_history(&mut context, bytes, limit);
+        }
+        let mut dst = [0; 8];
+        assert_eq!(
+            exec_sequence(
+                &mut dst,
+                0,
+                Seq {
+                    literal_length: 0,
+                    match_length: 7,
+                    offset: 5,
+                },
+                &mut b"".as_slice(),
+                context.dictionary_history(),
+                history_slices(&context),
+            ),
+            Ok(7)
+        );
+        assert_eq!(&dst[..7], b"efghief");
+        let storage = context.prefix.clone();
+        check_continuity(&mut context, false);
+        assert_eq!(context.prefix, storage);
+        assert_eq!(history_slices(&context).concat(), b"efghi");
+        reserve_history(&mut context, 2, limit).unwrap();
+        append_history(&mut context, b"jk", limit);
+        assert_eq!(history_slices(&context).concat(), b"ghijk");
+        check_continuity(&mut context, false);
+        assert_eq!(history_slices(&context).concat(), b"jk");
+        reserve_history(&mut context, 8, limit).unwrap();
+        append_history(&mut context, b"jklmnopq", limit);
+        assert_eq!(history_slices(&context).concat(), b"mnopq");
+    }
+
+    #[test]
+    fn v07_history_reserves_only_validated_block_output() {
+        let mut context = create_dctx().unwrap();
+        let mut dst = vec![0x5a; 1024 * 1024];
+        let block = [0x81, b'!', 1, 0x54, 0, 0, 4, 1];
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &block, false),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert_eq!(dst[0], 0x5a);
+        assert_eq!(context.prefix.capacity(), 0);
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &[0x80, 0, 0], true),
+            Ok(0)
+        );
+        assert_eq!(context.prefix.capacity(), 0);
+        insert_block(&mut context, b"abcd", true).unwrap();
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &block, false),
+            Ok(8)
+        );
+        assert_eq!(&dst[..8], b"abcdabc!");
+        assert_eq!(history_slices(&context).concat(), b"abcdabcdabc!");
+        assert!(context.prefix.capacity() < dst.len());
+    }
+
+    #[test]
+    fn v07_workspace_decodes_huffman_literals_in_one_and_four_streams() {
+        let single = [0x10, 0x0c, 2, 243, 0x1b, 0];
+        let fse_weights = [0x10, 0x0c, 6, 4, 0x10, 0x3f, 0x10, 0x06, 0x1b, 0];
+        let four = [
+            0, 0x30, 11, 243, 1, 0, 1, 0, 1, 0, 0x34, 0x1b, 0x23, 0x40, 0,
+        ];
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 12];
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &single, false),
+            Ok(3)
+        );
+        assert_eq!(dst[..3], [2, 1, 2]);
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &fse_weights, false),
+            Ok(3)
+        );
+        assert_eq!(dst[..3], [2, 1, 2]);
+        assert_eq!(
+            decompress_block(&mut context, &mut dst, &four, true),
+            Ok(12)
+        );
+        assert_eq!(dst, [2, 1, 0, 2, 1, 2, 0, 1, 2, 0, 0, 0]);
+    }
 
     #[test]
     fn legacy_fse_decodes_counts_and_alternating_tail() {

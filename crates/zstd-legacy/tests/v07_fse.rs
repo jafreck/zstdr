@@ -1,9 +1,42 @@
 #![forbid(unsafe_code)]
 
+use zstd_legacy::FrameSizeInfo;
+
 // Keep the v0.7 entropy helpers private, as in the v0.6 tests.
 #[allow(dead_code)]
 mod v07 {
     include!("../src/v07.rs");
+
+    #[test]
+    fn non_single_segment_header_keeps_window_and_wide_content_size_independent() {
+        let size = 0x1_0000_0123u64;
+        let mut header = vec![0x27, 0xb5, 0x2f, 0xfd, 0xc2, 0x13, 0x34, 0x12];
+        header.extend(size.to_le_bytes());
+
+        assert!(matches!(
+            get_frame_params(&header[..15]),
+            Ok(HeaderProbe::NeedMore { required: 16 })
+        ));
+        assert!(matches!(
+            get_frame_params(&header),
+            Ok(HeaderProbe::Complete(FrameHeader::Standard {
+                content_size: Some(0x1_0000_0123),
+                window_size: 5632,
+                dictionary_id: 0x1234,
+                header_size: 16,
+                checksum: false,
+                ..
+            }))
+        ));
+        assert_eq!(get_decompressed_size(&header), size);
+
+        header[4] |= 0x08; // Reserved descriptor bit.
+        assert!(matches!(
+            get_frame_params(&header),
+            Err(CodecError::UnsupportedFrameParameter)
+        ));
+        assert_eq!(get_decompressed_size(&header), 0);
+    }
 
     #[test]
     fn normalized_counts_read_zero_runs_without_consuming_the_payload() {

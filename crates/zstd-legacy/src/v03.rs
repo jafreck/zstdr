@@ -1,9 +1,11 @@
+use crate::FrameSizeInfo;
 use zstd_core::bitstream::ReverseBitReader;
+use zstd_core::bytes::ByteReader;
 use zstd_core::fse::{DecodeState, DecodeTable};
-use zstd_core::wire::BlockType;
 use zstd_core::{CodecError, Result};
 
-struct DecodeContext {
+/// Version-local context for v0.3 frames; not used by default legacy dispatch.
+pub struct DecodeContext {
     ll_table: Option<SequenceTable>,
     offset_table: Option<SequenceTable>,
     ml_table: Option<SequenceTable>,
@@ -937,16 +939,751 @@ fn huf_decode_stream_x4(
     Ok(written)
 }
 
+fn huf_decompress4x4_using_dtable(
+    dst: &mut [u8],
+    src: &[u8],
+    table: &HuffmanTable<HuffEntryX4>,
+) -> Result<usize> {
+    let mut streams = huf_split_streams(src)?;
+    let len = dst.len();
+    let segment = len.div_ceil(4);
+    if 3 * segment > len {
+        return Err(CodecError::CorruptionDetected);
+    }
+
+    let (first, rest) = dst.split_at_mut(segment);
+    let (second, rest) = rest.split_at_mut(segment);
+    let (third, fourth) = rest.split_at_mut(segment);
+    for (output, stream) in [first, second, third, fourth].into_iter().zip(&mut streams) {
+        huf_decode_stream_x4(output, stream, table)?;
+    }
+
+    if streams.iter().all(LegacyBitStream::is_finished) {
+        Ok(len)
+    } else {
+        Err(CodecError::CorruptionDetected)
+    }
+}
+
+fn huf_decompress4x4(dst: &mut [u8], src: &[u8]) -> Result<usize> {
+    let (table, header) = huf_read_dtable_x4(src, HUF_MAX_TABLE_LOG)?;
+    let payload = src
+        .get(header..)
+        .filter(|payload| !payload.is_empty())
+        .ok_or(CodecError::WrongSourceSize)?;
+    huf_decompress4x4_using_dtable(dst, payload, &table)
+}
+
+#[derive(Clone, Copy)]
+struct AlgoTime {
+    table_time: u32,
+    decode_256_time: u32,
+}
+
+impl AlgoTime {
+    const fn new(table_time: u32, decode_256_time: u32) -> Self {
+        Self {
+            table_time,
+            decode_256_time,
+        }
+    }
+}
+
+const ALGO_TIME: [[AlgoTime; 3]; 16] = {
+    use AlgoTime as T;
+    [
+        [T::new(0, 0), T::new(1, 1), T::new(2, 2)],
+        [T::new(0, 0), T::new(1, 1), T::new(2, 2)],
+        [T::new(38, 130), T::new(1313, 74), T::new(2151, 38)],
+        [T::new(448, 128), T::new(1353, 74), T::new(2238, 41)],
+        [T::new(556, 128), T::new(1353, 74), T::new(2238, 47)],
+        [T::new(714, 128), T::new(1418, 74), T::new(2436, 53)],
+        [T::new(883, 128), T::new(1437, 74), T::new(2464, 61)],
+        [T::new(897, 128), T::new(1515, 75), T::new(2622, 68)],
+        [T::new(926, 128), T::new(1613, 75), T::new(2730, 75)],
+        [T::new(947, 128), T::new(1729, 77), T::new(3359, 77)],
+        [T::new(1107, 128), T::new(2083, 81), T::new(4006, 84)],
+        [T::new(1177, 128), T::new(2379, 87), T::new(4785, 88)],
+        [T::new(1242, 128), T::new(2415, 93), T::new(5155, 84)],
+        [T::new(1349, 128), T::new(2644, 106), T::new(5260, 106)],
+        [T::new(1455, 128), T::new(2422, 124), T::new(4174, 124)],
+        [T::new(722, 128), T::new(1891, 145), T::new(1936, 146)],
+    ]
+};
+
+type DecompressionAlgo = fn(&mut [u8], &[u8]) -> Result<usize>;
+
+fn huf_decompress(dst: &mut [u8], src: &[u8]) -> Result<usize> {
+    if dst.is_empty() {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    if src.len() > dst.len() {
+        return Err(CodecError::CorruptionDetected);
+    }
+    if src.len() == dst.len() {
+        dst.copy_from_slice(src);
+        return Ok(dst.len());
+    }
+    if let [byte] = src {
+        dst.fill(*byte);
+        return Ok(dst.len());
+    }
+
+    let ratio = (src.len() * 16) / dst.len();
+    let units = (dst.len() >> 8) as u32;
+    let [single, double, _quad] = ALGO_TIME[ratio].map(|time| {
+        time.table_time
+            .wrapping_add(time.decode_256_time.wrapping_mul(units))
+    });
+    // The quad-symbol estimate has no corresponding decoder in this version.
+    let decode: DecompressionAlgo = if double.wrapping_add(double >> 4) < single {
+        huf_decompress4x4
+    } else {
+        huf_decompress4x2
+    };
+    decode(dst, src)
+}
+
+// Legacy encoder setting; the v0.3 decoder has no hash workspace.
+#[allow(dead_code)]
+const ZSTD_MEMORY_USAGE: u8 = 17;
+const BLOCK_SIZE: usize = 128 * 1024;
+const FRAME_HEADER_SIZE: usize = 4;
+const BLOCK_HEADER_SIZE: usize = 3;
+const MIN_SEQUENCES_SIZE: usize = 2 + 2 + 3 + 1;
+const MIN_COMPRESSED_BLOCK_SIZE: usize = 3 + MIN_SEQUENCES_SIZE;
+const MIN_MATCH: usize = 4;
+const LL_BITS: u8 = 6;
+const OFFSET_BITS: u8 = 5;
+const ML_BITS: u8 = 7;
+const MAX_LL: u8 = (1 << LL_BITS) - 1;
+const MAX_OFFSET: u8 = (1 << OFFSET_BITS) - 1;
+const MAX_ML: u8 = (1 << ML_BITS) - 1;
+const LL_FSE_LOG: u8 = 10;
+const OFFSET_FSE_LOG: u8 = 9;
+const ML_FSE_LOG: u8 = 10;
+
+#[derive(Clone, Copy)]
+enum BlockType {
+    Compressed,
+    Raw,
+    Rle,
+    End,
+}
+
+impl BlockType {
+    fn from_tag(tag: u8) -> Self {
+        match tag {
+            0 => Self::Compressed,
+            1 => Self::Raw,
+            2 => Self::Rle,
+            _ => Self::End,
+        }
+    }
+}
+
+struct BlockProperties {
+    block_type: BlockType,
+    // This is the original size for RLE blocks and the stored size otherwise.
+    size: usize,
+}
+
+impl BlockProperties {
+    fn payload_size(&self) -> usize {
+        match self.block_type {
+            BlockType::End => 0,
+            BlockType::Rle => 1,
+            BlockType::Compressed | BlockType::Raw => self.size,
+        }
+    }
+}
+
+fn get_block_properties(src: &[u8]) -> Result<BlockProperties> {
+    let &[flags, high, low] = src
+        .first_chunk::<BLOCK_HEADER_SIZE>()
+        .ok_or(CodecError::WrongSourceSize)?;
+    Ok(BlockProperties {
+        block_type: BlockType::from_tag(flags >> 6),
+        size: (usize::from(flags & 7) << 16) | usize::from(u16::from_be_bytes([high, low])),
+    })
+}
+
+fn decompress_literals(dst: &mut [u8], src: &[u8]) -> Result<(usize, usize)> {
+    let lit_size = ((mem_read_le32(src)? & 0x1f_ffff) >> 2) as usize;
+    let compressed_size = ((mem_read_le32(&src[2..])? & 0xff_ffff) >> 5) as usize;
+    let consumed = 5 + compressed_size;
+    let literals = dst
+        .get_mut(..lit_size)
+        .ok_or(CodecError::CorruptionDetected)?;
+    let payload = src.get(5..consumed).ok_or(CodecError::CorruptionDetected)?;
+    huf_decompress(literals, payload).map_err(|_| CodecError::CorruptionDetected)?;
+    Ok((consumed, lit_size))
+}
+
+fn decode_literals_block(ctx: &mut DecodeContext, src: &[u8]) -> Result<usize> {
+    if src.len() < MIN_COMPRESSED_BLOCK_SIZE {
+        return Err(CodecError::CorruptionDetected);
+    }
+    match src[0] & 3 {
+        1 => {
+            let size = ((mem_read_le32(src)? & 0xff_ffff) >> 2) as usize;
+            if size > src.len() - MIN_COMPRESSED_BLOCK_SIZE {
+                if size > BLOCK_SIZE || size > src.len() - 3 {
+                    return Err(CodecError::CorruptionDetected);
+                }
+                // In v0.3 the scratch path copies from the header, not the payload.
+                ctx.lit_buffer[..size].copy_from_slice(&src[..size]);
+                ctx.lit_input_start = None;
+            } else {
+                ctx.lit_input_start = Some(3);
+            }
+            ctx.lit_size = size;
+            Ok(size + 3)
+        }
+        2 => {
+            let size = ((mem_read_le32(src)? & 0xff_ffff) >> 2) as usize;
+            ctx.lit_buffer
+                .get_mut(..size)
+                .ok_or(CodecError::CorruptionDetected)?
+                .fill(src[3]);
+            ctx.lit_input_start = None;
+            ctx.lit_size = size;
+            Ok(4)
+        }
+        _ => {
+            let (consumed, size) = decompress_literals(&mut ctx.lit_buffer, src)?;
+            ctx.lit_input_start = None;
+            ctx.lit_size = size;
+            Ok(consumed)
+        }
+    }
+}
+
+fn decode_seq_headers<'a>(
+    ctx: &mut DecodeContext,
+    src: &'a [u8],
+) -> Result<(u16, &'a [u8], &'a [u8])> {
+    fn read_table(
+        input: &mut ByteReader<'_>,
+        mode: BlockType,
+        bits: u8,
+        max_symbol: u8,
+        max_log: u8,
+        rle_mask: u8,
+    ) -> Result<SequenceTable> {
+        match mode {
+            BlockType::Raw => Ok(SequenceTable::Raw { bits }),
+            BlockType::Rle => {
+                if input.remaining().len() < 2 {
+                    return Err(CodecError::WrongSourceSize);
+                }
+                let [symbol] = input.read_array()?;
+                Ok(SequenceTable::Fse(DecodeTable::rle(symbol & rle_mask)))
+            }
+            BlockType::Compressed | BlockType::End => {
+                let (counts, len) = fse_read_ncount(input.remaining(), max_symbol)
+                    .map_err(|_| CodecError::Generic)?;
+                if counts.table_log > max_log {
+                    return Err(CodecError::CorruptionDetected);
+                }
+                input.take(len)?;
+                Ok(SequenceTable::Fse(DecodeTable::from_counts(&counts)?))
+            }
+        }
+    }
+
+    if src.len() < 5 {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let count = mem_read_le16(src)?;
+    let flags = src[2];
+    let (dumps_start, dumps_len) = if flags & 2 != 0 {
+        (5, u16::from_be_bytes([src[3], src[4]]))
+    } else {
+        (4, u16::from_be_bytes([flags & 1, src[3]]))
+    };
+    let mut input = ByteReader::new(&src[dumps_start..]);
+    let dumps = input.take(usize::from(dumps_len))?;
+    if input.remaining().len() < 3 {
+        return Err(CodecError::WrongSourceSize);
+    }
+
+    ctx.ll_table = Some(read_table(
+        &mut input,
+        BlockType::from_tag(flags >> 6),
+        LL_BITS,
+        MAX_LL,
+        LL_FSE_LOG,
+        u8::MAX,
+    )?);
+    ctx.offset_table = Some(read_table(
+        &mut input,
+        BlockType::from_tag((flags >> 4) & 3),
+        OFFSET_BITS,
+        MAX_OFFSET,
+        OFFSET_FSE_LOG,
+        MAX_OFFSET,
+    )?);
+    ctx.ml_table = Some(read_table(
+        &mut input,
+        BlockType::from_tag((flags >> 2) & 3),
+        ML_BITS,
+        MAX_ML,
+        ML_FSE_LOG,
+        u8::MAX,
+    )?);
+    Ok((count, dumps, input.remaining()))
+}
+
+impl SequenceTable {
+    fn start(&self, stream: &mut ReverseBitReader<'_>) -> Result<SequenceSymbolState<'_>> {
+        match self {
+            Self::Raw { bits } => Ok(SequenceSymbolState::Raw {
+                symbol: stream.read_bits(*bits)? as u8,
+                bits: *bits,
+            }),
+            Self::Fse(table) => Ok(SequenceSymbolState::Fse(table.start(stream)?)),
+        }
+    }
+}
+
+impl SequenceSymbolState<'_> {
+    fn decode(&mut self, stream: &mut ReverseBitReader<'_>) -> Result<u8> {
+        match self {
+            Self::Raw { symbol, bits } => {
+                let next = stream.read_bits(*bits)? as u8;
+                Ok(std::mem::replace(symbol, next))
+            }
+            Self::Fse(state) => {
+                let value = state.symbol();
+                state.advance(stream)?;
+                Ok(value)
+            }
+        }
+    }
+}
+
+fn decode_sequence(state: &mut SequenceState<'_, '_>, last_offset: usize) -> Result<Sequence> {
+    fn extend_length(length: u8, max: u8, dumps: &[u8], pos: &mut usize) -> Result<usize> {
+        if length != max {
+            return Ok(usize::from(length));
+        }
+
+        let mut length = usize::from(length);
+        if let Some(&add) = dumps.get(*pos) {
+            *pos += 1;
+            if add != u8::MAX {
+                length += usize::from(add);
+            } else if let Some(bytes) = dumps.get(*pos..*pos + 3) {
+                length = mem_read_le24(bytes)? as usize;
+                *pos += 3;
+            }
+            // Legacy decoding keeps using the final dumps byte once exhausted.
+            *pos = (*pos).min(dumps.len() - 1);
+        }
+        Ok(length)
+    }
+
+    let lit_code = state.state_ll.decode(&mut state.bits)?;
+    let previous_offset = std::mem::replace(&mut state.prev_offset, last_offset);
+    let repeat_offset = if lit_code == 0 {
+        previous_offset
+    } else {
+        last_offset
+    };
+    let lit_length = extend_length(lit_code, MAX_LL, state.dumps, &mut state.dumps_pos)?;
+    let offset_code = state.state_offset.decode(&mut state.bits)?;
+    let offset = if offset_code == 0 {
+        repeat_offset
+    } else {
+        let bits = offset_code - 1;
+        // The last five slots in the reference prefix table are all 1.
+        let prefix = if offset_code <= 26 { 1 << bits } else { 1 };
+        prefix + state.bits.read_bits(bits)? as usize
+    };
+    let match_code = state.state_ml.decode(&mut state.bits)?;
+    let match_length = extend_length(match_code, MAX_ML, state.dumps, &mut state.dumps_pos)?;
+    Ok(Sequence {
+        lit_length,
+        offset,
+        match_length: match_length + MIN_MATCH,
+    })
+}
+
+fn exec_sequence(
+    dst: &mut [u8],
+    start: usize,
+    base: usize,
+    sequence: Sequence,
+    literals: &mut &[u8],
+) -> Result<usize> {
+    let literal_end = start + sequence.lit_length;
+    let match_end = literal_end + sequence.match_length;
+    if match_end > dst.len() {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let (prefix, rest) = literals
+        .split_at_checked(sequence.lit_length)
+        .ok_or(CodecError::CorruptionDetected)?;
+    // Keep the v0.3 capacity rule without writing the wild-copy padding.
+    if dst.len() - literal_end < 8 {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let history = literal_end
+        .checked_sub(base)
+        .ok_or(CodecError::CorruptionDetected)?;
+    if sequence.offset == 0 || sequence.offset > history as u32 as usize {
+        return Err(CodecError::CorruptionDetected);
+    }
+
+    dst[start..literal_end].copy_from_slice(prefix);
+    for pos in literal_end..match_end {
+        dst[pos] = dst[pos - sequence.offset];
+    }
+    *literals = rest;
+    Ok(match_end - start)
+}
+
+fn decompress_sequences(
+    ctx: &mut DecodeContext,
+    dst: &mut [u8],
+    start: usize,
+    base: usize,
+    src: &[u8],
+    literals_src: &[u8],
+) -> Result<usize> {
+    let (count, dumps, payload) = decode_seq_headers(ctx, src)?;
+    let mut bits = ReverseBitReader::new(payload).map_err(|_| CodecError::CorruptionDetected)?;
+    let mut state = SequenceState {
+        state_ll: ctx
+            .ll_table
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?
+            .start(&mut bits)?,
+        state_offset: ctx
+            .offset_table
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?
+            .start(&mut bits)?,
+        state_ml: ctx
+            .ml_table
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?
+            .start(&mut bits)?,
+        bits,
+        prev_offset: 4,
+        dumps,
+        dumps_pos: 0,
+    };
+    let mut literals = if let Some(offset) = ctx.lit_input_start {
+        &literals_src[offset..offset + ctx.lit_size]
+    } else {
+        &ctx.lit_buffer[..ctx.lit_size]
+    };
+    let mut last_offset = state.prev_offset;
+    let mut written = start;
+    for _ in 0..count {
+        let sequence = decode_sequence(&mut state, last_offset)?;
+        last_offset = sequence.offset;
+        written += exec_sequence(dst, written, base, sequence, &mut literals)?;
+    }
+    if state.bits.remaining_bits() != 0 {
+        return Err(CodecError::CorruptionDetected);
+    }
+    written += copy_uncompressed_block(&mut dst[written..], literals)?;
+    Ok(written - start)
+}
+
+fn decompress_block(
+    ctx: &mut DecodeContext,
+    dst: &mut [u8],
+    start: usize,
+    base: usize,
+    src: &[u8],
+) -> Result<usize> {
+    let literal_size = decode_literals_block(ctx, src)?;
+    let (literals_src, sequence_src) = src.split_at(literal_size);
+    decompress_sequences(ctx, dst, start, base, sequence_src, literals_src)
+}
+
+/// Little-endian magic for v0.3 frames.
+pub const MAGIC: u32 = ZSTD_MAGIC_NUMBER;
+
+fn frame_payload(src: &[u8]) -> Result<&[u8]> {
+    if src.len() < FRAME_HEADER_SIZE + BLOCK_HEADER_SIZE {
+        return Err(CodecError::WrongSourceSize);
+    }
+    if mem_read_le32(src)? != MAGIC {
+        return Err(CodecError::UnknownPrefix);
+    }
+    Ok(&src[FRAME_HEADER_SIZE..])
+}
+
+/// Finds the first frame's compressed extent and its size bound without decoding blocks.
+pub fn frame_size_info(src: &[u8]) -> Result<FrameSizeInfo> {
+    let mut input = frame_payload(src)?;
+    let mut block_count = 0;
+    loop {
+        let payload_size = get_block_properties(input)?.payload_size();
+        input = &input[BLOCK_HEADER_SIZE..];
+        if payload_size == 0 {
+            return Ok(FrameSizeInfo {
+                compressed_size: src.len() - input.len(),
+                decompressed_bound: (block_count as u64)
+                    .checked_mul(BLOCK_SIZE as u64)
+                    .ok_or(CodecError::WrongSourceSize)?,
+                block_count,
+            });
+        }
+        input = input
+            .get(payload_size..)
+            .ok_or(CodecError::WrongSourceSize)?;
+        block_count += 1;
+    }
+}
+
+/// Decodes a single v0.3 frame into `dst`.
+pub fn decompress_frame(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    DecodeContext::new()?.decompress_frame(src, dst)
+}
+
+impl DecodeContext {
+    pub fn new() -> Result<Self> {
+        let mut lit_buffer = Vec::new();
+        lit_buffer.try_reserve_exact(BLOCK_SIZE)?;
+        lit_buffer.resize(BLOCK_SIZE, 0);
+        Ok(Self {
+            ll_table: None,
+            offset_table: None,
+            ml_table: None,
+            previous_dst_end: None,
+            base: None,
+            expected: FRAME_HEADER_SIZE,
+            phase: DecodePhase::FrameHeader,
+            lit_input_start: None,
+            lit_size: 0,
+            lit_buffer,
+        })
+    }
+
+    /// Decodes one frame, reusing this context's entropy and literal storage.
+    pub fn decompress_frame(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        let mut input = frame_payload(src)?;
+        let mut written = 0;
+        loop {
+            let block = get_block_properties(input)?;
+            input = &input[BLOCK_HEADER_SIZE..];
+            let (payload, rest) = input
+                .split_at_checked(block.payload_size())
+                .ok_or(CodecError::WrongSourceSize)?;
+
+            match block.block_type {
+                BlockType::End if !rest.is_empty() => return Err(CodecError::WrongSourceSize),
+                BlockType::End => return Ok(written),
+                BlockType::Rle => return Err(CodecError::Generic),
+                // The one-shot C loop ends on any zero stored size.
+                _ if payload.is_empty() => return Ok(written),
+                BlockType::Raw => written += copy_uncompressed_block(&mut dst[written..], payload)?,
+                BlockType::Compressed => {
+                    written += decompress_block(self, dst, written, 0, payload)?
+                }
+            }
+            input = rest;
+        }
+    }
+
+    /// Starts a new exact-input stream and discards the previous output history.
+    pub fn reset(&mut self) {
+        self.expected = FRAME_HEADER_SIZE;
+        self.phase = DecodePhase::FrameHeader;
+        self.previous_dst_end = None;
+        self.base = None;
+    }
+
+    pub fn next_src_size(&self) -> usize {
+        self.expected
+    }
+
+    /// Supplies exactly `next_src_size()` bytes and returns the output byte count.
+    /// To retain match history, pass the same logical output buffer on each step,
+    /// including header steps, with `dst_start` just after the last output.
+    /// Pass a new output segment with offset zero to discard earlier history.
+    pub fn decode_step(&mut self, src: &[u8], dst: &mut [u8], dst_start: usize) -> Result<usize> {
+        if src.len() != self.expected {
+            return Err(CodecError::WrongSourceSize);
+        }
+        if dst_start > dst.len() {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        if self.previous_dst_end != Some(dst_start) {
+            self.base = Some(dst_start);
+        }
+
+        match self.phase {
+            DecodePhase::FrameHeader => {
+                if mem_read_le32(src)? != MAGIC {
+                    return Err(CodecError::UnknownPrefix);
+                }
+                self.phase = DecodePhase::BlockHeader;
+                self.expected = BLOCK_HEADER_SIZE;
+                Ok(0)
+            }
+            DecodePhase::BlockHeader => {
+                let block = get_block_properties(src)?;
+                self.expected = block.payload_size();
+                self.phase = match block.block_type {
+                    BlockType::End => DecodePhase::FrameHeader,
+                    other => DecodePhase::BlockPayload(other),
+                };
+                Ok(0)
+            }
+            DecodePhase::BlockPayload(kind) => {
+                let decoded = match kind {
+                    BlockType::Rle => return Err(CodecError::Generic),
+                    BlockType::End => Ok(0),
+                    BlockType::Raw => copy_uncompressed_block(&mut dst[dst_start..], src),
+                    BlockType::Compressed => {
+                        decompress_block(self, dst, dst_start, self.base.unwrap_or(dst_start), src)
+                    }
+                };
+                self.phase = DecodePhase::BlockHeader;
+                self.expected = BLOCK_HEADER_SIZE;
+                let written = decoded?;
+                self.previous_dst_end = Some(dst_start + written);
+                Ok(written)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_uncompressed_block, fse_build_dtable_raw, fse_build_dtable_rle, fse_decompress,
-        fse_decompress_using_dtable, fse_read_ncount, huf_decode_stream_x4, huf_decompress4x2,
-        huf_read_dtable_x4, mem_32bits, mem_64bits, mem_is_little_endian, mem_read_le16,
-        mem_read_le24, mem_read_le32, mem_read_le64, mem_read_le_usize, mem_read16, mem_read32,
-        mem_read64, mem_write_le16, mem_write16, BitStreamStatus, LegacyBitStream, LegacyFseState,
+        copy_uncompressed_block, decompress_frame, frame_size_info, fse_build_dtable_raw,
+        fse_build_dtable_rle, fse_decompress, fse_decompress_using_dtable, fse_read_ncount,
+        huf_decode_stream_x4, huf_decompress, huf_decompress4x2, huf_read_dtable_x4, mem_32bits,
+        mem_64bits, mem_is_little_endian, mem_read16, mem_read32, mem_read64, mem_read_le16,
+        mem_read_le24, mem_read_le32, mem_read_le64, mem_read_le_usize, mem_write16,
+        mem_write_le16, BitStreamStatus, DecodeContext, LegacyBitStream, LegacyFseState,
     };
     use zstd_core::CodecError;
+
+    #[test]
+    fn huffman_selector_decodes_paired_entries_from_all_four_streams() {
+        let mut src = vec![242, 1, 1, 1, 1, 1, 1];
+        for byte in [0xaa, 0x55, 0x55, 0xaa] {
+            src.extend([byte; 256]);
+            src.push(1);
+        }
+        let mut dst = [0xff; 8192];
+        assert_eq!(huf_decompress(&mut dst, &src), Ok(8192));
+        for (stream, first) in dst.chunks_exact(2048).zip([1, 0, 0, 1]) {
+            assert!(stream
+                .chunks_exact(2)
+                .all(|pair| pair == [first, 1 - first]));
+        }
+        *src.last_mut().unwrap() = 2;
+        assert_eq!(
+            huf_decompress(&mut dst, &src),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn frame_probe_skips_rle_payloads_but_one_shot_rejects_them() {
+        let src = [0x23, 0xb5, 0x2f, 0xfd, 0x80, 0, 5, b'x', 0xc0, 0, 0, 0xff];
+        let info = frame_size_info(&src).unwrap();
+        assert_eq!(info.compressed_size, 11);
+        assert_eq!(info.decompressed_bound, 131_072);
+        assert_eq!(info.block_count, 1);
+        assert_eq!(
+            frame_size_info(&src[..10]),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(
+            decompress_frame(&src, &mut [0; 8]),
+            Err(CodecError::Generic)
+        );
+        assert_eq!(
+            decompress_frame(&[0x23, 0xb5, 0x2f, 0xfd, 0xc0, 0, 0, 0xff], &mut []),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+
+    #[test]
+    fn compressed_block_decodes_raw_fse_tables_and_overlapping_matches() {
+        let src = [
+            0x23, 0xb5, 0x2f, 0xfd, 0, 0, 16, 0x11, 0, 0, b'a', b'b', b'c', b'd', 1, 0, 0x54, 0, 0,
+            0, 0x40, 0x18, 0x44, 0xc0, 0, 0,
+        ];
+        let mut dst = [0; 12];
+        assert_eq!(decompress_frame(&src, &mut dst), Ok(12));
+        assert_eq!(&dst, b"abcdabcdabcd");
+        assert_eq!(
+            decompress_frame(&src, &mut dst[..11]),
+            Err(CodecError::DestinationTooSmall)
+        );
+    }
+
+    #[test]
+    fn compressed_block_decodes_normalized_fse_and_long_match_lengths() {
+        // Literal length 1 uses a normalized FSE table. RLE codes supply
+        // offset 1 and the match escape, whose 24-bit extension is 12.
+        let src = [
+            0x23, 0xb5, 0x2f, 0xfd, 0, 0, 18, 6, 0, 0, b'x', 1, 0, 0x2a, 0, 4, 0xff, 12, 0, 0,
+            0x10, 0x3f, 0xe1, 0x7f, 0x46, 0xc0, 0, 0,
+        ];
+        let mut dst = [0; 17];
+        assert_eq!(decompress_frame(&src, &mut dst), Ok(17));
+        assert_eq!(dst, [b'x'; 17]);
+    }
+
+    #[test]
+    fn raw_literal_scratch_path_preserves_the_legacy_copy_origin() {
+        let src = [
+            0x23, 0xb5, 0x2f, 0xfd, 0, 0, 14, 0x11, 0, 0, b'a', b'b', b'c', b'd', 0, 0, 0x54, 0, 0,
+            0, 4, 0xc0, 0, 0,
+        ];
+        let mut dst = [0; 4];
+        assert_eq!(decompress_frame(&src, &mut dst), Ok(4));
+        assert_eq!(dst, [0x11, 0, 0, b'a']);
+    }
+
+    #[test]
+    fn exact_input_stream_keeps_only_contiguous_output_history() {
+        let magic = [0x23, 0xb5, 0x2f, 0xfd];
+        // No literals, one sequence: repeat distance 4 and match length 4.
+        let match_block = [1, 0, 0, 1, 0, 0xa8, 0, 0, 0, 0, 1];
+        let mut ctx = DecodeContext::new().unwrap();
+        let mut dst = [0; 12];
+        for keep_history in [true, false] {
+            assert_eq!(ctx.next_src_size(), 4);
+            assert_eq!(
+                ctx.decode_step(&magic[..3], &mut dst, 0),
+                Err(CodecError::WrongSourceSize)
+            );
+            assert_eq!(ctx.decode_step(&magic, &mut dst, 0), Ok(0));
+            assert_eq!(ctx.next_src_size(), 3);
+            assert_eq!(ctx.decode_step(&[0x40, 0, 4], &mut dst, 0), Ok(0));
+            assert_eq!(ctx.next_src_size(), 4);
+            assert_eq!(ctx.decode_step(b"abcd", &mut dst, 0), Ok(4));
+            assert_eq!(ctx.decode_step(&[0, 0, 11], &mut dst, 4), Ok(0));
+            assert_eq!(ctx.next_src_size(), match_block.len());
+            if keep_history {
+                assert_eq!(ctx.decode_step(&match_block, &mut dst, 4), Ok(4));
+                assert_eq!(&dst[..8], b"abcdabcd");
+            } else {
+                assert_eq!(
+                    ctx.decode_step(&match_block, &mut dst, 0),
+                    Err(CodecError::CorruptionDetected)
+                );
+            }
+            assert_eq!(ctx.next_src_size(), 3);
+            assert_eq!(ctx.decode_step(&[0xc0, 0, 0], &mut dst, 8), Ok(0));
+            assert_eq!(ctx.next_src_size(), 0);
+            ctx.reset();
+        }
+    }
 
     #[test]
     fn raw_block_copies_only_the_payload_with_exact_or_spare_capacity() {

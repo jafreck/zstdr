@@ -1227,16 +1227,19 @@ pub fn frame_size_info(src: &[u8]) -> Result<FrameSizeInfo> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum DecodeStage {
-    #[default]
-    FrameHeader,
+    FrameHeader { size: usize },
     BlockHeader,
-    Block {
-        kind: BlockType,
-        size: usize,
-    },
-    Finished,
+    Block { kind: BlockType, size: usize },
+}
+
+impl Default for DecodeStage {
+    fn default() -> Self {
+        Self::FrameHeader {
+            size: FRAME_HEADER_SIZE,
+        }
+    }
 }
 
 /// Exact-input streaming state for a v0.1 frame.
@@ -1244,7 +1247,9 @@ enum DecodeStage {
 pub struct Dctx {
     stage: DecodeStage,
     destination: Option<String>,
+    destination_origin: usize,
     previous_dst_end: Option<usize>,
+    history_base: usize,
     history_start: usize,
     spill: MatchSpill,
 }
@@ -1260,10 +1265,12 @@ impl std::fmt::Debug for Dctx {
 }
 
 impl Dctx {
+    /// Creates a reset context. Dropping it releases its owned state.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Starts a new frame and forgets the previous destination and history.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -1294,43 +1301,77 @@ impl Dctx {
     /// A zero-length raw or compressed block also has an empty payload step.
     pub fn next_src_size_to_decompress(&self) -> usize {
         match self.stage {
-            DecodeStage::FrameHeader => FRAME_HEADER_SIZE,
+            DecodeStage::FrameHeader { size } | DecodeStage::Block { size, .. } => size,
             DecodeStage::BlockHeader => BLOCK_HEADER_SIZE,
-            DecodeStage::Block { size, .. } => size,
-            DecodeStage::Finished => 0,
         }
     }
 
-    /// Output starts at `position`. History is retained only for contiguous
-    /// output in the same buffer, and must remain in the supplied slice.
-    /// Reset before reusing a destination allocation for a different stream.
+    /// Output starts at `position`. For a contiguous write, the part of `dst`
+    /// before `position` can supply live history. A tail-only view is valid
+    /// unless a match references history outside that view.
     pub fn decompress_continue(
         &mut self,
         src: &[u8],
         dst: &mut [u8],
         position: usize,
     ) -> Result<usize> {
-        if src.len() != self.next_src_size_to_decompress() {
+        self.decompress_continue_with_input_size(src, src.len(), dst, position)
+    }
+
+    /// Like [`Self::decompress_continue`], with an explicit input length.
+    /// After an end header, a declared size of zero lets the decoder check
+    /// the next frame's magic if `src` supplies four readable bytes.
+    pub fn decompress_continue_with_input_size(
+        &mut self,
+        src: &[u8],
+        src_size: usize,
+        dst: &mut [u8],
+        position: usize,
+    ) -> Result<usize> {
+        if src_size != self.next_src_size_to_decompress() {
             return Err(CodecError::WrongSourceSize);
         }
-        if matches!(self.stage, DecodeStage::Finished) {
-            return Err(CodecError::WrongStage);
-        }
+        let read_size = match self.stage {
+            DecodeStage::FrameHeader { .. } => FRAME_HEADER_SIZE,
+            _ => src_size,
+        };
+        let src = src.get(..read_size).ok_or(CodecError::WrongSourceSize)?;
         if position > dst.len() {
             return Err(CodecError::DestinationTooSmall);
         }
-        // Compare slice origins without keeping or dereferencing a pointer.
-        let destination = format!("{dst:p}");
-        if self.destination.as_ref() != Some(&destination) {
-            self.destination = Some(destination);
-            self.previous_dst_end = None;
-        }
-        if self.previous_dst_end != Some(position) {
-            self.history_start = position;
+        // Use a sized prefix to get an address token without slice metadata.
+        // It is only a coordinate; all accesses still use the supplied slice.
+        let prefix = dst.first_chunk::<0>().expect("an empty prefix always fits");
+        let address = format!("{prefix:p}");
+        let origin = address
+            .strip_prefix("0x")
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+            .ok_or(CodecError::WrongDestinationBuffer)?;
+        let write_start = origin
+            .checked_add(position)
+            .ok_or(CodecError::WrongDestinationBuffer)?;
+        let contiguous = self.previous_dst_end == Some(write_start);
+        if !contiguous {
+            self.history_base = write_start;
             self.spill = MatchSpill::default();
+        } else if self.destination_origin != origin {
+            let spill_start = self.destination_origin + self.spill.start;
+            let bytes = &mut self.spill.bytes;
+            let clipped = origin.saturating_sub(spill_start).min(bytes.len());
+            if clipped != 0 {
+                let kept = bytes.len() - clipped;
+                bytes.copy_within(clipped.., 0);
+                bytes[kept..].fill(None);
+            }
+            self.spill.start = spill_start.saturating_sub(origin);
         }
+        self.destination = Some(format!("{dst:p}"));
+        self.destination_origin = origin;
+        // Only expose history within this view, without moving the logical
+        // base or clipping a forward base to the payload's write position.
+        self.history_start = self.history_base.saturating_sub(origin);
         match self.stage {
-            DecodeStage::FrameHeader => {
+            DecodeStage::FrameHeader { .. } => {
                 check_magic(src)?;
                 self.stage = DecodeStage::BlockHeader;
                 Ok(0)
@@ -1338,7 +1379,7 @@ impl Dctx {
             DecodeStage::BlockHeader => {
                 let header = BlockHeader::read(src)?;
                 self.stage = if matches!(header.kind, BlockType::End) {
-                    DecodeStage::Finished
+                    DecodeStage::FrameHeader { size: 0 }
                 } else {
                     DecodeStage::Block {
                         kind: header.kind,
@@ -1347,23 +1388,26 @@ impl Dctx {
                 };
                 Ok(0)
             }
+            // Unlike raw and compressed blocks, outer RLE leaves the payload
+            // pending when rejected.
+            DecodeStage::Block {
+                kind: BlockType::Rle,
+                ..
+            } => Err(CodecError::Generic),
             DecodeStage::Block { kind, .. } => {
-                if matches!(kind, BlockType::Rle) {
-                    return Err(CodecError::Generic);
-                }
-                self.stage = DecodeStage::BlockHeader;
-                let written = decode_block_payload(
+                let result = decode_block_payload(
                     kind,
                     src,
                     dst,
                     position,
                     self.history_start,
                     &mut self.spill,
-                )?;
-                self.previous_dst_end = Some(position + written);
+                );
+                self.stage = DecodeStage::BlockHeader;
+                let written = result?;
+                self.previous_dst_end = Some(write_start + written);
                 Ok(written)
             }
-            DecodeStage::Finished => Err(CodecError::WrongStage),
         }
     }
 }
@@ -1576,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_can_retry_an_incomplete_header_and_reset_after_an_empty_frame() {
+    fn streaming_checks_frame_magic_with_zero_input_demand_after_end() {
         let mut decoder = Dctx::new();
         let magic = MAGIC_NUMBER_LE.to_le_bytes();
         let mut out = [];
@@ -1593,11 +1637,72 @@ mod tests {
         );
         assert_eq!(decoder.next_src_size_to_decompress(), 0);
         assert_eq!(
-            decoder.decompress_continue(&[], &mut out, 0),
-            Err(CodecError::WrongStage)
+            decoder.decompress_continue(&magic, &mut out, 0),
+            Err(CodecError::WrongSourceSize)
         );
+        assert_eq!(
+            decoder.decompress_continue_with_input_size(&magic[..3], 0, &mut out, 0),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(
+            decoder.decompress_continue_with_input_size(&[0; 4], 0, &mut out, 0),
+            Err(CodecError::UnknownPrefix)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 0);
+        assert_eq!(
+            decoder.decompress_continue_with_input_size(&magic, 0, &mut out, 0),
+            Ok(0)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 3);
         decoder.reset();
         assert_eq!(decoder.next_src_size_to_decompress(), 4);
+    }
+
+    #[test]
+    fn streaming_payload_failures_preserve_the_reference_input_demand() {
+        let mut decoder = Dctx::new();
+        let mut out = [0; 1];
+        let magic = MAGIC_NUMBER_LE.to_le_bytes();
+        assert_eq!(
+            decoder.decompress_continue(&[0; 4], &mut out, 0),
+            Err(CodecError::UnknownPrefix)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 4);
+        assert_eq!(decoder.decompress_continue(&magic, &mut out, 0), Ok(0));
+        assert_eq!(
+            decoder.decompress_continue(&[0x40, 0, 2], &mut out, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            decoder.decompress_continue(b"AB", &mut out, 0),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 3);
+
+        assert_eq!(
+            decoder.decompress_continue(&[0x80, 0, 2], &mut out, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            decoder.decompress_continue(b"A", &mut out, 0),
+            Err(CodecError::Generic)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 1);
+    }
+
+    #[test]
+    fn streaming_zero_length_raw_payload_is_not_an_end_header() {
+        let mut decoder = Dctx::new();
+        let mut out = [];
+        let magic = MAGIC_NUMBER_LE.to_le_bytes();
+        assert_eq!(decoder.decompress_continue(&magic, &mut out, 0), Ok(0));
+        assert_eq!(
+            decoder.decompress_continue(&[0x40, 0, 0], &mut out, 0),
+            Ok(0)
+        );
+        assert_eq!(decoder.next_src_size_to_decompress(), 0);
+        assert_eq!(decoder.decompress_continue(&[], &mut out, 0), Ok(0));
+        assert_eq!(decoder.next_src_size_to_decompress(), 3);
     }
 
     #[test]
@@ -1668,6 +1773,72 @@ mod tests {
             decoder.decompress_at(&tail_frame, &mut out, 6),
             Err(CodecError::CorruptionDetected)
         );
+    }
+
+    #[test]
+    fn streaming_rebases_history_across_contiguous_destination_views() {
+        let frame = HISTORY_FRAME;
+        for (header_origin, payload_origin, expected) in [
+            (0, 0, Ok(6)),
+            (6, 4, Ok(6)),
+            (0, 5, Ok(6)),
+            (0, 6, Err(CodecError::CorruptionDetected)),
+        ] {
+            let mut out = [b'.'; 24];
+            let mut decoder = Dctx::new();
+            for input in [&frame[..4], &frame[4..7], &frame[7..9]] {
+                decoder.decompress_continue(input, &mut out, 4).unwrap();
+            }
+            assert_eq!(
+                decoder.decompress_continue(
+                    &frame[9..12],
+                    &mut out[header_origin..],
+                    6 - header_origin,
+                ),
+                Ok(0)
+            );
+            assert_eq!(
+                decoder.decompress_continue(
+                    &frame[12..25],
+                    &mut out[payload_origin..],
+                    6 - payload_origin,
+                ),
+                expected
+            );
+            assert_eq!(decoder.next_src_size_to_decompress(), BLOCK_HEADER_SIZE);
+            if expected.is_ok() {
+                assert_eq!(&out[..12], b"....ABxBxBx!");
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_tail_decodes_local_matches_without_crossing_a_forward_base() {
+        // The first match in this block refers to its own first literal.
+        let block = [0x80, 0, 2, b'x', 1, 0, 0x54, 0, 0, 0, 0, 0x42, 0x10];
+        for (header_position, expected) in [(6, Ok(6)), (7, Err(CodecError::CorruptionDetected))] {
+            let mut out = [b'.'; 24];
+            let mut decoder = Dctx::new();
+            for input in [
+                &HISTORY_FRAME[..4],
+                &HISTORY_FRAME[4..7],
+                &HISTORY_FRAME[7..9],
+            ] {
+                decoder.decompress_continue(input, &mut out, 4).unwrap();
+            }
+            assert_eq!(
+                decoder.decompress_continue(&[0, 0, 13], &mut out, header_position),
+                Ok(0)
+            );
+            assert_eq!(
+                decoder.decompress_continue(&block, &mut out[6..], 0),
+                expected
+            );
+            assert_eq!(decoder.next_src_size_to_decompress(), BLOCK_HEADER_SIZE);
+            if expected.is_ok() {
+                assert_eq!(&out[..12], b"....ABxxxxxx");
+            }
+        }
     }
 
     #[test]

@@ -1,9 +1,48 @@
 #![forbid(unsafe_code)]
 
+use zstd_legacy::FrameSizeInfo;
+
 // Keep the legacy helpers private and the production module unchanged.
 #[allow(dead_code)]
 mod v06 {
     include!("../src/v06.rs");
+
+    #[test]
+    fn prepared_copy_retains_dictionary_history_after_the_original_is_freed() {
+        let mut prepared = DecodeContext::new();
+        prepared.decompress_begin_using_dict(Some(b"XY")).unwrap();
+        let mut decoder = DecodeContext::new();
+        decoder.copy_from_prepared(&prepared).unwrap();
+        free_dctx(prepared);
+
+        let header = [0x26, 0xb5, 0x2f, 0xfd, 0xc0];
+        let size = 3u64.to_le_bytes();
+        let block = [0x80, 1, 0x54, 0, 2, 0, 5]; // Offset two; no literal bytes.
+        let mut dst = [0xa5; 20]; // v0.6 requires sequence-copy headroom.
+        for (src, next, written) in [
+            (header.as_slice(), 8, 0),
+            (&size, 3, 0),
+            (&[0, 0, 7], 7, 0),
+            (&block, 3, 3),
+            (&[0xc0, 0, 0], 0, 0),
+        ] {
+            assert_eq!(decoder.next_src_size_to_decompress(), src.len());
+            assert_eq!(
+                decoder.decompress_continue(&mut dst, src, true),
+                Ok(written)
+            );
+            assert_eq!(decoder.next_src_size_to_decompress(), next);
+        }
+        assert_eq!(&dst[..3], b"XYX");
+        assert_eq!(dst[19], 0xa5);
+
+        decoder.decompress_begin();
+        let frame = [header.as_slice(), &size, &[0, 0, 7], &block, &[0xc0, 0, 0]].concat();
+        assert_eq!(
+            decoder.decompress_dctx(&mut dst, &frame),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
 
     #[test]
     fn memory_io_reads_unaligned_fields_in_the_requested_byte_order() {
