@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/zstd-core",
+  "crates/zstd-legacy",
+  "crates/zstd-codec",
+  "crates/zstd-train",
+  "crates/zstd",
+]
+
+[workspace.package]
+edition = "2021"

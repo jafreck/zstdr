@@ -1,0 +1,9 @@
+[package]
+name = "zstd"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+zstd-codec = { path = "../zstd-codec" }
+zstd-core = { path = "../zstd-core" }
+zstd-train = { path = "../zstd-train" }
