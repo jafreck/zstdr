@@ -939,6 +939,11 @@ pub(crate) fn huf_read_stats_wksp(
     huf_read_stats_body_default(src, weights, ranks)
 }
 
+pub(crate) fn huf_read_stats(src: &[u8], weights: &mut [u8]) -> Result<(usize, usize, u8)> {
+    let mut ranks = [0; crate::huffman::MAX_TABLE_LOG as usize + 1];
+    huf_read_stats_wksp(src, weights, &mut ranks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

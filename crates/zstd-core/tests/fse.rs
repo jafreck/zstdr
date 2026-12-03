@@ -5,6 +5,7 @@ use zstd_core::{
         optimal_table_log, read_ncount, version_number, write_ncount, DecodeTable, Distribution,
         EncodeTable, NormalizedCounts, MAX_TABLE_LOG, VERSION_STRING,
     },
+    huffman::{read_weights, Weights},
     CodecError,
 };
 
@@ -253,5 +254,43 @@ fn decode_table_rejects_invalid_alphabet_log_and_slot_totals() {
             DecodeTable::from_counts(&NormalizedCounts { table_log, counts }).unwrap_err(),
             error
         );
+    }
+}
+
+#[test]
+fn huffman_weight_reader_accepts_fse_log_six_but_not_seven() {
+    let explicit_weights = [0, 1, 1, 1, 0, 1];
+    for log in [6, 7] {
+        let counts = NormalizedCounts {
+            table_log: log,
+            counts: vec![1 << (log - 1); 2],
+        };
+        let mut header = [0xff; 32];
+        let ncount_size = write_ncount(&counts, &mut header[1..]).unwrap();
+        let payload_size = EncodeTable::from_counts(&counts)
+            .unwrap()
+            .encode_payload(&explicit_weights, &mut header[1 + ncount_size..])
+            .unwrap()
+            .unwrap();
+        let size = 1 + ncount_size + payload_size;
+        header[0] = (size - 1) as u8;
+        assert_eq!(
+            read_weights(&header[..size - 1]),
+            Err(CodecError::WrongSourceSize)
+        );
+        if log == 6 {
+            assert_eq!(
+                read_weights(&header),
+                Ok((
+                    Weights {
+                        table_log: 3,
+                        weights: vec![0, 1, 1, 1, 0, 1, 3],
+                    },
+                    size
+                ))
+            );
+        } else {
+            assert_eq!(read_weights(&header), Err(CodecError::TableLogTooLarge));
+        }
     }
 }
