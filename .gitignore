@@ -1,0 +1,60 @@
+# Rust build output
+target/
+**/target/
+
+# Profiling / coverage
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.dSYM/
+
+# Compiled artifacts
+*.rlib
+*.rmeta
+*.d
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# ── OS-level temp / metadata files ──────────────────────────────────
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Spotlight (macOS)
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# ── Editor / IDE artifacts ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+#*#
+.#*
+*.sublime-workspace
+*.sublime-project
+*.code-workspace
+.settings/
+.project
+.classpath
+*.iml
+nbproject/
+
+# ── Environment / secrets ──────────────────────────────────────────
+.env
+.env.*
+!.env.example
