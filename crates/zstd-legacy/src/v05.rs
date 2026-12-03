@@ -1922,23 +1922,44 @@ impl BufferedDecoder {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<StreamProgress<DecodeStatus>> {
+        fn input_hint(needed: usize, buffered: usize) -> usize {
+            let lookahead = if needed > BUFFERED_BLOCK_HEADER_SIZE {
+                BUFFERED_BLOCK_HEADER_SIZE
+            } else {
+                0
+            };
+            needed + lookahead - buffered
+        }
+
         let mut consumed = 0;
         let mut produced = 0;
         let status = loop {
             match self.stage {
                 BufferedStage::Init => return Err(CodecError::MissingInitialization),
                 BufferedStage::ReadHeader | BufferedStage::LoadHeader => {
-                    let loaded = limit_copy(&mut self.header[self.header_pos..], &src[consumed..]);
-                    self.header_pos += loaded;
-                    consumed += loaded;
-                    match get_frame_params(&self.header[..self.header_pos])? {
+                    let fresh = matches!(self.stage, BufferedStage::ReadHeader);
+                    let params = if fresh {
+                        get_frame_params(src)?
+                    } else {
+                        consumed = limit_copy(&mut self.header[self.header_pos..], src);
+                        self.header_pos += consumed;
+                        get_frame_params(&self.header[..self.header_pos])?
+                    };
+                    match params {
                         FrameParams::NeedMore { total } => {
-                            self.stage = BufferedStage::LoadHeader;
+                            if fresh {
+                                consumed = limit_copy(&mut self.header, src);
+                                self.header_pos = consumed;
+                                self.stage = BufferedStage::LoadHeader;
+                            }
                             break DecodeStatus::InProgress {
                                 next_input_hint: total - self.header_pos,
                             };
                         }
                         FrameParams::Parsed(params) => {
+                            if fresh {
+                                consumed = limit_copy(&mut self.header, src);
+                            }
                             self.params = params;
                             self.stage = BufferedStage::DecodeHeader;
                         }
@@ -1961,8 +1982,8 @@ impl BufferedDecoder {
                 }
                 BufferedStage::Read | BufferedStage::Load => {
                     let needed = self.decoder.next_src_size();
-                    // A zero-length payload still needs a decode step.
-                    if needed == 0 && self.decoder.stage == DecodeStage::GetFrameHeaderSize {
+                    // The v0.5 buffered API finishes on zero demand, even for an empty block.
+                    if needed == 0 {
                         self.stage = BufferedStage::Init;
                         break DecodeStatus::FrameFinished;
                     }
@@ -1976,15 +1997,9 @@ impl BufferedDecoder {
                         consumed += needed;
                         block
                     } else {
-                        let hint = needed
-                            + if needed > BUFFERED_BLOCK_HEADER_SIZE {
-                                BUFFERED_BLOCK_HEADER_SIZE
-                            } else {
-                                0
-                            };
                         if input.is_empty() && matches!(self.stage, BufferedStage::Read) {
                             break DecodeStatus::InProgress {
-                                next_input_hint: hint,
+                                next_input_hint: input_hint(needed, 0),
                             };
                         }
                         self.stage = BufferedStage::Load;
@@ -1997,7 +2012,7 @@ impl BufferedDecoder {
                         consumed += loaded;
                         if self.in_pos < needed {
                             break DecodeStatus::InProgress {
-                                next_input_hint: hint - self.in_pos,
+                                next_input_hint: input_hint(needed, self.in_pos),
                             };
                         }
                         &self.in_buf[..needed]
@@ -2024,7 +2039,7 @@ impl BufferedDecoder {
                     self.out_start += flushed;
                     if self.out_start != self.out_end {
                         break DecodeStatus::InProgress {
-                            next_input_hint: BUFFERED_BLOCK_HEADER_SIZE,
+                            next_input_hint: input_hint(self.decoder.next_src_size(), self.in_pos),
                         };
                     }
                     self.stage = BufferedStage::Read;
@@ -2166,33 +2181,35 @@ mod tests {
     }
 
     #[test]
-    fn buffered_decoder_requests_an_end_header_after_an_empty_raw_block() {
-        let mut frame = [0x25, 0xb5, 0x2f, 0xfd, 0, 0x40, 0, 0, 0xc0, 0, 0, 42];
-        let (prefix, rest) = frame.split_at(FRAME_HEADER_SIZE + BLOCK_HEADER_SIZE);
-        let mut decoder = BufferedDecoder::new();
-        decoder.init().unwrap();
+    fn buffered_decoder_leaves_trailing_input_unread_after_an_empty_block() {
+        let block_end = FRAME_HEADER_SIZE + BLOCK_HEADER_SIZE;
+        for block_type in [0x40, 0] {
+            let frame = [0x25, 0xb5, 0x2f, 0xfd, 0, block_type, 0, 0, 0xc0, 0, 0, 42];
+            for split in [0, block_end - 1] {
+                let mut decoder = BufferedDecoder::new();
+                decoder.init().unwrap();
 
-        let progress = decoder.decode_step(prefix, &mut []).unwrap();
-        assert_eq!((progress.consumed, progress.produced), (prefix.len(), 0));
-        assert!(matches!(
-            progress.status,
-            DecodeStatus::InProgress {
-                next_input_hint: BLOCK_HEADER_SIZE
+                if split != 0 {
+                    let progress = decoder.decode_step(&frame[..split], &mut []).unwrap();
+                    assert_eq!((progress.consumed, progress.produced), (split, 0));
+                    assert!(matches!(
+                        progress.status,
+                        DecodeStatus::InProgress { next_input_hint: 1 }
+                    ));
+                }
+
+                let progress = decoder.decode_step(&frame[split..], &mut []).unwrap();
+                assert_eq!(
+                    (progress.consumed, progress.produced),
+                    (block_end - split, 0)
+                );
+                assert!(matches!(progress.status, DecodeStatus::FrameFinished));
+                assert!(matches!(
+                    decoder.decode_step(&frame[block_end..], &mut []),
+                    Err(CodecError::MissingInitialization)
+                ));
             }
-        ));
-        let progress = decoder.decode_step(rest, &mut []).unwrap();
-        assert_eq!(
-            (progress.consumed, progress.produced),
-            (BLOCK_HEADER_SIZE, 0)
-        );
-        assert!(matches!(progress.status, DecodeStatus::FrameFinished));
-
-        frame[FRAME_HEADER_SIZE] = 0;
-        decoder.init().unwrap();
-        assert!(matches!(
-            decoder.decode_step(&frame, &mut []),
-            Err(CodecError::CorruptionDetected)
-        ));
+        }
     }
 
     #[test]
@@ -2231,6 +2248,41 @@ mod tests {
             }
         }
         panic!("buffered frame did not finish");
+    }
+
+    #[test]
+    fn buffered_dictionary_supplies_history_and_reports_initialization_errors() {
+        let frame = b"\x25\xb5\x2f\xfd\0\0\0\x0a\x82XZ\x01\x54\0\x01\xe2\0\x02\xc0\0\0";
+        let mut decoder = BufferedDecoder::new();
+        let malformed = decoder.init_dictionary(Some(&DICTIONARY_MAGIC.to_le_bytes()));
+        assert_eq!(malformed, Err(CodecError::CorruptedDictionary));
+        assert!(buffered_is_error(&malformed));
+        assert_eq!(
+            buffered_get_error_name(&malformed),
+            CodecError::CorruptedDictionary.message()
+        );
+
+        decoder.init_dictionary(Some(b"ab")).unwrap();
+        let mut output = [0; 6];
+        let decoded = decoder.decode_step(frame, &mut output);
+        assert!(!buffered_is_error(&decoded));
+        assert_eq!(buffered_get_error_name(&decoded), "No error detected");
+        assert_eq!(
+            decoded,
+            Ok(StreamProgress {
+                consumed: frame.len(),
+                produced: output.len(),
+                status: DecodeStatus::FrameFinished,
+            })
+        );
+        assert_eq!(&output, b"XbXbXZ");
+
+        decoder.init().unwrap();
+        assert_eq!(
+            decoder.decode_step(frame, &mut output),
+            Err(CodecError::CorruptionDetected)
+        );
+        decoder.free();
     }
 
     #[test]

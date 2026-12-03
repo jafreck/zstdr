@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use zstd_core::fse::NormalizedCounts;
 use zstd_core::wire::{FrameHeader, HeaderProbe, SKIPPABLE_MAGIC_MASK};
-use zstd_core::{CodecError, Result};
+use zstd_core::{CodecError, DecodeStatus, Result, StreamProgress};
 
 use crate::FrameSizeInfo;
 
@@ -2866,21 +2866,83 @@ pub(super) fn decompress_continue(
     }
 }
 
-pub(super) struct DDict {
-    // The prepared context owns the dictionary history; the source bytes can be dropped.
+/// A prepared Zstandard v0.7 decompression dictionary.
+///
+/// The dictionary owns its history and can decode multiple frames without
+/// reparsing the original dictionary bytes.
+pub struct DDict {
     reference_context: DecodeContext,
+    _dictionary: CustomAllocation,
+    _allocation: CustomAllocation,
 }
 
-pub(super) fn create_ddict(dictionary: &[u8]) -> Result<DDict> {
-    let mut reference_context = create_dctx()?;
-    decompress_begin_using_dict(&mut reference_context, dictionary)?;
+impl DDict {
+    /// Prepares raw history or a formatted v0.7 dictionary for reuse.
+    pub fn new(dictionary: &[u8]) -> Result<Self> {
+        create_ddict(dictionary)
+    }
+
+    /// Decodes exactly one v0.7 frame into `dst` and returns the bytes written.
+    ///
+    /// ```
+    /// use zstd_legacy::v07::DDict;
+    ///
+    /// let dictionary = DDict::new(&b"abcd".to_vec()).unwrap();
+    /// let frame = b"\x27\xb5\x2f\xfd\x20\x08\0\0\x08\x81!\x01\x54\0\0\x04\x01\xc0\0\0";
+    /// for _ in 0..2 {
+    ///     let mut output = [0; 8];
+    ///     let written = dictionary.decompress(frame, &mut output).unwrap();
+    ///     assert_eq!(&output[..written], b"abcdabc!");
+    /// }
+    /// ```
+    pub fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        decompress_using_ddict(&mut create_dctx()?, dst, src, self)
+    }
+}
+
+fn create_ddict_advanced(dictionary: &[u8], custom_mem: CustomMem) -> Result<DDict> {
+    let allocation = custom_mem.allocate(size_of::<DDict>());
+    let content = custom_mem.allocate(dictionary.len());
+    let reference = create_dctx_advanced(custom_mem);
+    if let Some(error) = allocation
+        .as_ref()
+        .err()
+        .or(content.as_ref().err())
+        .or(reference.as_ref().err())
+        .copied()
+    {
+        drop(content);
+        drop(allocation);
+        drop(reference);
+        return Err(error);
+    }
+
+    let allocation = allocation?;
+    let mut content = content?;
+    let mut reference_context = reference?;
+    let owned_bytes = &mut content[..dictionary.len()];
+    owned_bytes.copy_from_slice(dictionary);
+    if let Err(error) = decompress_begin_using_dict(&mut reference_context, owned_bytes) {
+        drop(content);
+        drop(allocation);
+        drop(reference_context);
+        return Err(error);
+    }
     if !reference_context.prefix.is_empty() {
         // At initialization the ring is linear and contains only dictionary bytes.
         let history = std::mem::take(&mut reference_context.prefix);
         reference_context.dictionary = Some(Arc::new(history));
         set_history_state(&mut reference_context, HistoryState::default());
     }
-    Ok(DDict { reference_context })
+    Ok(DDict {
+        reference_context,
+        _dictionary: content,
+        _allocation: allocation,
+    })
+}
+
+pub(super) fn create_ddict(dictionary: &[u8]) -> Result<DDict> {
+    create_ddict_advanced(dictionary, DEFAULT_CUSTOM_MEM)
 }
 
 pub(super) fn free_ddict(dictionary: DDict) {
@@ -2896,10 +2958,508 @@ pub(super) fn decompress_using_ddict(
     decompress_using_prepared_dctx(context, &dictionary.reference_context, dst, src)
 }
 
+enum BufferedDecodeStage {
+    Init,
+    LoadHeader,
+    Read,
+    Load,
+    Flush,
+}
+
+/// Buffered state for decoding a Zstandard v0.7 frame.
+pub struct BufferedDecodeContext {
+    decoder: DecodeContext,
+    frame_params: FrameParams,
+    stage: BufferedDecodeStage,
+    input: Option<(CustomAllocation, usize)>,
+    input_pos: usize,
+    output: Option<(CustomAllocation, usize)>,
+    output_start: usize,
+    output_end: usize,
+    output_contiguous: bool,
+    block_size: usize,
+    header: [u8; FRAME_HEADER_SIZE_MAX],
+    header_len: usize,
+    custom_mem: CustomMem,
+    _allocation: CustomAllocation,
+}
+
+/// Creates a buffered decoder using the default allocator.
+pub fn zbuff_create_dctx() -> Result<BufferedDecodeContext> {
+    zbuff_create_dctx_advanced(DEFAULT_CUSTOM_MEM)
+}
+
+/// Creates a buffered decoder using caller-supplied storage hooks.
+///
+/// Initialize it with [`zbuff_decompress_init`] or
+/// [`zbuff_decompress_init_dictionary`] before decoding. Dropping it releases
+/// its allocations. Before allocating a stream buffer, the release hook
+/// receives an empty `Vec` if there is no previous buffer to release.
+///
+/// ```
+/// use std::sync::Arc;
+/// use zstd_legacy::v07::{zbuff_create_dctx_advanced, zbuff_decompress_init, CustomMem};
+///
+/// let memory = CustomMem::new(
+///     Some(Arc::new(|size| Ok(vec![0; size]))),
+///     Some(Arc::new(drop)),
+/// )?;
+/// let mut decoder = zbuff_create_dctx_advanced(memory)?;
+/// zbuff_decompress_init(&mut decoder)?;
+/// # Ok::<(), zstd_core::CodecError>(())
+/// ```
+pub fn zbuff_create_dctx_advanced(custom_mem: CustomMem) -> Result<BufferedDecodeContext> {
+    let allocation = custom_mem.allocate(size_of::<BufferedDecodeContext>())?;
+    let decoder = create_dctx_advanced(custom_mem.clone())?;
+    Ok(BufferedDecodeContext {
+        decoder,
+        frame_params: FrameParams::default(),
+        stage: BufferedDecodeStage::Init,
+        input: None,
+        input_pos: 0,
+        output: None,
+        output_start: 0,
+        output_end: 0,
+        output_contiguous: false,
+        block_size: 0,
+        header: [0; FRAME_HEADER_SIZE_MAX],
+        header_len: 0,
+        custom_mem,
+        _allocation: allocation,
+    })
+}
+
+pub(super) fn zbuff_free_dctx(context: Option<BufferedDecodeContext>) {
+    drop(context);
+}
+
+/// Starts a new frame using the given dictionary bytes.
+pub fn zbuff_decompress_init_dictionary(
+    context: &mut BufferedDecodeContext,
+    dictionary: &[u8],
+) -> Result<()> {
+    context.stage = BufferedDecodeStage::LoadHeader;
+    context.header_len = 0;
+    context.input_pos = 0;
+    context.output_start = 0;
+    context.output_end = 0;
+    context.output_contiguous = false;
+    decompress_begin_using_dict(&mut context.decoder, dictionary)
+}
+
+/// Starts a new frame without a dictionary.
+pub fn zbuff_decompress_init(context: &mut BufferedDecodeContext) -> Result<()> {
+    zbuff_decompress_init_dictionary(context, &[])
+}
+
+fn zbuff_limit_copy(dst: &mut [u8], src: &[u8]) -> usize {
+    let count = dst.len().min(src.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    count
+}
+
+/// Decodes a chunk and reports how much input was consumed and output produced.
+pub fn zbuff_decompress_continue(
+    context: &mut BufferedDecodeContext,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<StreamProgress<DecodeStatus>> {
+    use BufferedDecodeStage::{Flush, Init, Load, LoadHeader, Read};
+
+    let mut consumed = 0;
+    let mut produced = 0;
+    loop {
+        match context.stage {
+            Init => return Err(CodecError::MissingInitialization),
+            LoadHeader => {
+                match get_frame_params(&context.header[..context.header_len])? {
+                    HeaderProbe::NeedMore { required } => {
+                        let needed = required - context.header_len;
+                        let take = zbuff_limit_copy(
+                            &mut context.header[context.header_len..required],
+                            &src[consumed..],
+                        );
+                        context.header_len += take;
+                        consumed += take;
+                        if take < needed {
+                            return Ok(StreamProgress {
+                                consumed,
+                                produced,
+                                status: DecodeStatus::InProgress {
+                                    next_input_hint: needed - take + BLOCK_HEADER_SIZE,
+                                },
+                            });
+                        }
+                        continue;
+                    }
+                    HeaderProbe::Complete(FrameHeader::Standard {
+                        content_size,
+                        window_size,
+                        dictionary_id,
+                        checksum,
+                        ..
+                    }) => {
+                        context.frame_params = FrameParams {
+                            content_size,
+                            window_size: window_size as u32,
+                            dictionary_id,
+                            checksum,
+                        };
+                    }
+                    HeaderProbe::Complete(FrameHeader::Skippable { payload_size, .. }) => {
+                        context.frame_params = FrameParams {
+                            content_size: Some(u64::from(payload_size)),
+                            ..FrameParams::default()
+                        };
+                    }
+                }
+                let first = FRAME_HEADER_SIZE_MIN;
+                decompress_continue(
+                    &mut context.decoder,
+                    &mut [],
+                    &context.header[..first],
+                    true,
+                )?;
+                if first < context.header_len {
+                    decompress_continue(
+                        &mut context.decoder,
+                        &mut [],
+                        &context.header[first..context.header_len],
+                        true,
+                    )?;
+                }
+
+                context.frame_params.window_size = context
+                    .frame_params
+                    .window_size
+                    .max(1 << WINDOW_LOG_ABSOLUTE_MIN);
+                let window_size = context.frame_params.window_size as usize;
+                context.block_size = window_size.min(BLOCK_SIZE_ABSOLUTE_MAX);
+                let output_size = window_size + context.block_size + WILDCOPY_OVERLENGTH * 2;
+                for (buffer, size) in [
+                    (&mut context.input, context.block_size),
+                    (&mut context.output, output_size),
+                ] {
+                    if buffer.as_ref().map_or(0, |(_, len)| *len) < size {
+                        if let Some((allocation, _)) = buffer.take() {
+                            drop(allocation);
+                        } else if let Some((_, release)) = &context.custom_mem.hooks {
+                            release(Vec::new());
+                        }
+                        *buffer = Some((context.custom_mem.allocate(size)?, size));
+                    }
+                }
+                context.stage = Read;
+            }
+            Read | Load => {
+                let needed = next_src_size_to_decompress(&context.decoder);
+                if needed == 0 {
+                    context.stage = Init;
+                    return Ok(StreamProgress {
+                        consumed,
+                        produced,
+                        status: DecodeStatus::FrameFinished,
+                    });
+                }
+                let remaining = &src[consumed..];
+                let skipping = is_skip_frame(&context.decoder);
+                let (output, output_size) =
+                    context.output.as_mut().expect("allocated after header");
+                let output = &mut output[context.output_start..*output_size];
+                let (input, output) = if matches!(context.stage, Read) && remaining.len() >= needed
+                {
+                    consumed += needed;
+                    let output = if skipping { &mut [][..] } else { output };
+                    (&remaining[..needed], output)
+                } else {
+                    if matches!(context.stage, Read) && remaining.is_empty() {
+                        break;
+                    }
+                    context.stage = Load;
+                    let (staging, staging_size) =
+                        context.input.as_mut().expect("allocated after header");
+                    if needed > *staging_size || context.input_pos > needed {
+                        return Err(CodecError::CorruptionDetected);
+                    }
+                    let take = zbuff_limit_copy(&mut staging[context.input_pos..needed], remaining);
+                    consumed += take;
+                    context.input_pos += take;
+                    if context.input_pos < needed {
+                        break;
+                    }
+                    (&staging[..needed], output)
+                };
+                let written = decompress_continue(
+                    &mut context.decoder,
+                    output,
+                    input,
+                    context.output_contiguous,
+                )?;
+                context.output_contiguous |= !output.is_empty();
+                context.input_pos = 0;
+                if written == 0 && !skipping {
+                    context.stage = Read;
+                } else {
+                    context.output_end = context.output_start + written;
+                    context.stage = Flush;
+                }
+            }
+            Flush => {
+                let (output, output_size) =
+                    context.output.as_ref().expect("allocated after header");
+                let pending = &output[context.output_start..context.output_end];
+                let take = zbuff_limit_copy(&mut dst[produced..], pending);
+                produced += take;
+                context.output_start += take;
+                if take < pending.len() {
+                    break;
+                }
+                context.stage = Read;
+                if context.output_start + context.block_size > *output_size {
+                    context.output_start = 0;
+                    context.output_end = 0;
+                    // The next decode starts a new output span in the history ring.
+                    context.output_contiguous = false;
+                }
+            }
+        }
+    }
+    Ok(StreamProgress {
+        consumed,
+        produced,
+        status: DecodeStatus::InProgress {
+            next_input_hint: next_src_size_to_decompress(&context.decoder) - context.input_pos,
+        },
+    })
+}
+
+pub(super) fn zbuff_is_error<T>(result: &Result<T>) -> bool {
+    result.is_err()
+}
+
+pub(super) fn zbuff_get_error_name<T>(result: &Result<T>) -> &'static str {
+    get_error_name(result)
+}
+
+pub(super) const fn zbuff_recommended_d_in_size() -> usize {
+    BLOCK_SIZE_ABSOLUTE_MAX + BLOCK_HEADER_SIZE
+}
+
+pub(super) const fn zbuff_recommended_d_out_size() -> usize {
+    BLOCK_SIZE_ABSOLUTE_MAX
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn v07_buffered_decode_stages_input_and_drains_output_before_frame_end() {
+        let frame = b"\x27\xb5\x2f\xfd\x20\x03\x40\0\x03abc\xc0\0\0trailing";
+        let mut context = zbuff_create_dctx().unwrap();
+        let mut dst = [0; 3];
+        let uninitialized = zbuff_decompress_continue(&mut context, &mut dst, frame);
+        assert!(zbuff_is_error(&uninitialized));
+        assert_eq!(
+            zbuff_get_error_name(&uninitialized),
+            CodecError::MissingInitialization.message()
+        );
+        zbuff_decompress_init(&mut context).unwrap();
+        for (src, output, consumed, produced, status) in [
+            (
+                0..2,
+                0..3,
+                2,
+                0,
+                DecodeStatus::InProgress { next_input_hint: 6 },
+            ),
+            (
+                2..10,
+                0..3,
+                8,
+                0,
+                DecodeStatus::InProgress { next_input_hint: 2 },
+            ),
+            (
+                10..frame.len(),
+                0..1,
+                2,
+                1,
+                DecodeStatus::InProgress { next_input_hint: 3 },
+            ),
+            (12..frame.len(), 1..3, 3, 2, DecodeStatus::FrameFinished),
+        ] {
+            let progress =
+                zbuff_decompress_continue(&mut context, &mut dst[output], &frame[src]).unwrap();
+            assert_eq!(
+                (progress.consumed, progress.produced, progress.status),
+                (consumed, produced, status)
+            );
+        }
+        assert_eq!(&dst, b"abc");
+
+        zbuff_decompress_init(&mut context).unwrap();
+        let skip = b"\x50\x2a\x4d\x18\x01\0\0\0xtrailing";
+        let progress = zbuff_decompress_continue(&mut context, &mut [], skip).unwrap();
+        assert_eq!(progress.status, DecodeStatus::FrameFinished);
+        assert_eq!((progress.consumed, progress.produced), (9, 0));
+        zbuff_free_dctx(Some(context));
+    }
+
+    #[test]
+    fn v07_buffered_decode_releases_before_allocating_stream_buffers() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Allocate(usize),
+            Release(usize),
+        }
+        use Event::{Allocate, Release};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let allocations = Arc::clone(&events);
+        let releases = Arc::clone(&events);
+        let memory = CustomMem::new(
+            Some(Arc::new(move |size| {
+                allocations.lock().unwrap().push(Allocate(size));
+                Ok(vec![0; size])
+            })),
+            Some(Arc::new(move |bytes| {
+                releases.lock().unwrap().push(Release(bytes.len()));
+            })),
+        )
+        .unwrap();
+        let mut context = zbuff_create_dctx_advanced(memory).unwrap();
+        let mut frame = *b"\x27\xb5\x2f\xfd\0\0\x40\0\x03abc\xc0\0\0";
+        let mut dst = [0; 3];
+        for descriptor in [0, 0, 8] {
+            frame[5] = descriptor;
+            zbuff_decompress_init(&mut context).unwrap();
+            let progress = zbuff_decompress_continue(&mut context, &mut dst, &frame).unwrap();
+            assert_eq!(progress.status, DecodeStatus::FrameFinished);
+            assert_eq!(&dst, b"abc");
+        }
+        drop(context);
+
+        let context_size = size_of::<BufferedDecodeContext>();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Allocate(context_size),
+                Allocate(WORKSPACE_LEN),
+                Release(0),
+                Allocate(1_024),
+                Release(0),
+                Allocate(2_064),
+                Release(1_024),
+                Allocate(2_048),
+                Release(2_064),
+                Allocate(4_112),
+                Release(WORKSPACE_LEN),
+                Release(2_048),
+                Release(4_112),
+                Release(context_size),
+            ]
+        );
+    }
+
+    #[test]
+    fn v07_buffered_dictionary_reset_discards_pending_output_and_history() {
+        let frame = b"\x27\xb5\x2f\xfd\x20\x08\0\0\x08\x81!\x01\x54\0\0\x04\x01\xc0\0\0";
+        let mut context = zbuff_create_dctx().unwrap();
+        zbuff_decompress_init_dictionary(&mut context, b"abcd").unwrap();
+
+        let mut first = [0; 1];
+        let partial = zbuff_decompress_continue(&mut context, &mut first, frame).unwrap();
+        assert_eq!(partial.consumed, frame.len() - 3);
+        assert_eq!(partial.produced, 1);
+        assert!(matches!(partial.status, DecodeStatus::InProgress { .. }));
+        assert_eq!(&first, b"a");
+
+        let mut output = [0; 8];
+        zbuff_decompress_init_dictionary(&mut context, b"wxyz").unwrap();
+        assert_eq!(
+            zbuff_decompress_continue(&mut context, &mut output, frame),
+            Ok(StreamProgress {
+                consumed: frame.len(),
+                produced: 8,
+                status: DecodeStatus::FrameFinished,
+            })
+        );
+        assert_eq!(&output, b"wxyzwxy!");
+
+        zbuff_decompress_init(&mut context).unwrap();
+        assert_eq!(
+            zbuff_decompress_continue(&mut context, &mut output, frame),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn v07_advanced_buffered_decoder_releases_outer_allocation_on_failure() {
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::clone(&released);
+        let memory = CustomMem::new(
+            Some(Arc::new(|size| {
+                if size == WORKSPACE_LEN {
+                    Err(CodecError::AllocationFailed)
+                } else {
+                    Ok(vec![0; size])
+                }
+            })),
+            Some(Arc::new(move |bytes| {
+                releases.lock().unwrap().push(bytes.len())
+            })),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            zbuff_create_dctx_advanced(memory),
+            Err(CodecError::AllocationFailed)
+        ));
+        assert_eq!(
+            *released.lock().unwrap(),
+            [size_of::<BufferedDecodeContext>()]
+        );
+    }
+
+    #[test]
+    fn v07_advanced_ddict_releases_owned_allocations() {
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::clone(&released);
+        let memory = CustomMem::new(
+            Some(Arc::new(|size| Ok(vec![0; size]))),
+            Some(Arc::new(move |bytes| releases.lock().unwrap().push(bytes))),
+        )
+        .unwrap();
+        let mut raw = *b"abcd";
+        let dictionary = create_ddict_advanced(&raw, memory.clone()).unwrap();
+        raw.fill(0);
+        let mut context = create_dctx().unwrap();
+        let mut dst = [0; 8];
+        let frame = b"\x27\xb5\x2f\xfd\x20\x08\0\0\x08\x81!\x01\x54\0\0\x04\x01\xc0\0\0";
+        assert_eq!(
+            decompress_using_ddict(&mut context, &mut dst, frame, &dictionary),
+            Ok(8)
+        );
+        assert_eq!(&dst, b"abcdabc!");
+        free_ddict(dictionary);
+        {
+            let releases = released.lock().unwrap();
+            assert_eq!(releases.len(), 3);
+            assert_eq!(releases[0].len(), WORKSPACE_LEN);
+            assert_eq!(releases[1], b"abcd");
+            assert_eq!(releases[2].len(), size_of::<DDict>());
+        }
+        let invalid = [0x37, 0xa4, 0x30, 0xec, 0, 0, 0, 0];
+        assert!(matches!(
+            create_ddict_advanced(&invalid, memory),
+            Err(CodecError::CorruptedDictionary)
+        ));
+        let releases = released.lock().unwrap();
+        assert_eq!(releases.len(), 6);
+        assert_eq!(releases[3], invalid);
+    }
 
     #[test]
     fn v07_frame_extent_counts_rle_as_one_input_byte_and_stops_at_end() {

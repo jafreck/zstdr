@@ -2157,9 +2157,8 @@ impl BufferedDecodeContext {
                         .in_buffer
                         .get_mut(self.in_pos..needed)
                         .ok_or(CodecError::CorruptionDetected)?;
-                    let loaded = pending.len().min(input.len());
+                    let loaded = limit_copy(pending, input);
                     let end = self.in_pos + loaded;
-                    pending[..loaded].copy_from_slice(&input[..loaded]);
                     self.in_pos = end;
                     consumed += loaded;
                     if end < needed {
@@ -2178,10 +2177,11 @@ impl BufferedDecodeContext {
                     written
                 }
                 BufferedStage::Flush => {
-                    let flushed = (self.out_end - self.out_start).min(dst.len() - produced);
+                    let flushed = limit_copy(
+                        &mut dst[produced..],
+                        &self.out_buffer[self.out_start..self.out_end],
+                    );
                     let end = self.out_start + flushed;
-                    dst[produced..produced + flushed]
-                        .copy_from_slice(&self.out_buffer[self.out_start..end]);
                     self.out_start = end;
                     produced += flushed;
                     if end < self.out_end {
@@ -2209,6 +2209,12 @@ impl BufferedDecodeContext {
             status,
         })
     }
+}
+
+fn limit_copy(dst: &mut [u8], src: &[u8]) -> usize {
+    let len = dst.len().min(src.len());
+    dst[..len].copy_from_slice(&src[..len]);
+    len
 }
 
 fn buffered_hint(needed: usize, staged: usize) -> usize {
@@ -2378,6 +2384,40 @@ mod frame_driver_tests {
             }
         }
         panic!("buffered driver failed to finish");
+    }
+
+    #[test]
+    fn buffered_decode_uses_recommended_sizes_for_a_maximum_raw_block() {
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut input = b"\x26\xb5\x2f\xfd\x05\x42\0\0".to_vec();
+        input.extend_from_slice(&payload[..1]);
+        let end_of_prefix = input.len();
+        input.extend_from_slice(&payload[1..]);
+        input.extend_from_slice(b"\xc0\0\0");
+
+        let mut decoder = BufferedDecodeContext::new();
+        decoder.decompress_init().unwrap();
+        assert_eq!(
+            decoder.decode_step(&input[..end_of_prefix], &mut []),
+            Ok(StreamProgress {
+                consumed: end_of_prefix,
+                produced: 0,
+                status: DecodeStatus::InProgress {
+                    next_input_hint: recommended_d_in_size() - 1,
+                },
+            })
+        );
+        let mut output = vec![0; recommended_d_out_size()];
+        assert_eq!(
+            decoder.decode_step(&input[end_of_prefix..], &mut output),
+            Ok(StreamProgress {
+                consumed: input.len() - end_of_prefix,
+                produced: payload.len(),
+                status: DecodeStatus::FrameFinished,
+            })
+        );
+        assert_eq!(output, payload);
+        free_buffered_dctx(Some(decoder));
     }
 
     #[test]
