@@ -14,6 +14,7 @@ pub mod wire;
 pub mod xxhash;
 
 pub use api::DictionaryAttachPolicy;
+pub use api::NextInputType;
 pub use api::{
     CompressionParameters, DecodeStatus, DictionaryContentType, EncodeStatus, EndDirective,
     FrameParameters, ParameterSwitch, Parameters, RepeatCode, RepeatTable, ResetDirective,

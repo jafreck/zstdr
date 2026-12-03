@@ -81,6 +81,91 @@ impl<'a> ByteWriter<'a> {
     }
 }
 
+fn count_trailing_zeros32_fallback(value: u32) -> u32 {
+    debug_assert_ne!(value, 0);
+    const POSITIONS: [u32; 32] = [
+        0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8, 31, 27, 13, 23, 21, 19, 16, 7,
+        26, 12, 18, 6, 11, 5, 10, 9,
+    ];
+    let lowest_bit = value & value.wrapping_neg();
+    POSITIONS[(lowest_bit.wrapping_mul(0x077C_B531) >> 27) as usize]
+}
+
+/// Counts trailing zero bits in a nonzero word.
+pub fn count_trailing_zeros32(value: u32) -> u32 {
+    count_trailing_zeros32_fallback(value)
+}
+
+fn count_leading_zeros32_fallback(mut value: u32) -> u32 {
+    debug_assert_ne!(value, 0);
+    const POSITIONS: [u32; 32] = [
+        0, 9, 1, 10, 13, 21, 2, 29, 11, 14, 16, 18, 22, 25, 3, 30, 8, 12, 20, 28, 15, 17, 24, 7,
+        19, 27, 23, 6, 26, 5, 4, 31,
+    ];
+    // Fill the bits below the highest set bit before the De Bruijn lookup.
+    for shift in [1, 2, 4, 8, 16] {
+        value |= value >> shift;
+    }
+    31 - POSITIONS[(value.wrapping_mul(0x07C4_ACDD) >> 27) as usize]
+}
+
+/// Counts leading zero bits in a nonzero word.
+pub fn count_leading_zeros32(value: u32) -> u32 {
+    count_leading_zeros32_fallback(value)
+}
+
+/// Counts trailing zero bits in a nonzero word.
+pub fn count_trailing_zeros64(value: u64) -> u32 {
+    let low = value as u32;
+    if low == 0 {
+        u32::BITS + count_trailing_zeros32((value >> u32::BITS) as u32)
+    } else {
+        count_trailing_zeros32(low)
+    }
+}
+
+/// Counts leading zero bits in a nonzero word.
+pub fn count_leading_zeros64(value: u64) -> u32 {
+    let high = (value >> u32::BITS) as u32;
+    if high == 0 {
+        u32::BITS + count_leading_zeros32(value as u32)
+    } else {
+        count_leading_zeros32(high)
+    }
+}
+
+/// Returns the common prefix length in bytes for two unequal native words,
+/// given their nonzero XOR.
+pub fn nb_common_bytes(diff: usize) -> u32 {
+    let zero_bits = match (usize::BITS, cfg!(target_endian = "little")) {
+        (64, true) => count_trailing_zeros64(diff as u64),
+        (64, false) => count_leading_zeros64(diff as u64),
+        (_, true) => count_trailing_zeros32(diff as u32),
+        (_, false) => count_leading_zeros32(diff as u32),
+    };
+    zero_bits / u8::BITS
+}
+
+/// Returns the zero-based index of the highest set bit in a nonzero word.
+pub fn highbit32(value: u32) -> u32 {
+    u32::BITS - 1 - count_leading_zeros32(value)
+}
+
+pub fn rotate_right_u64(value: u64, count: u32) -> u64 {
+    debug_assert!(count < u64::BITS);
+    value.rotate_right(count)
+}
+
+pub fn rotate_right_u32(value: u32, count: u32) -> u32 {
+    debug_assert!(count < u32::BITS);
+    value.rotate_right(count)
+}
+
+pub fn rotate_right_u16(value: u16, count: u32) -> u16 {
+    debug_assert!(count < u16::BITS);
+    value.rotate_right(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

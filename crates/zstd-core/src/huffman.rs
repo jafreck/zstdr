@@ -1,6 +1,6 @@
 //! Scalar Huffman tables. One versus four streams is a wire choice, not a CPU feature.
 
-use crate::{RepeatTable, Result};
+use crate::{CodecError, RepeatTable, Result};
 
 pub const DEFAULT_TABLE_LOG: u8 = 11;
 pub const MAX_TABLE_LOG: u8 = 12;
@@ -122,4 +122,102 @@ pub fn compress(
     _options: CompressionOptions,
 ) -> Result<CompressionOutcome> {
     todo!()
+}
+
+/// Entries hold the little-endian symbol pair, bits consumed, and bytes emitted.
+pub(crate) fn decode_4x2_symbol(
+    stream: usize,
+    decode_last_stream: bool,
+    bits: &mut [u64; 4],
+    output: &mut [&mut [u8]; 4],
+    table: &[(u16, u8, u8)],
+) -> Result<()> {
+    if stream == 3 && !decode_last_stream {
+        return Ok(());
+    }
+
+    let bit_container = &mut bits[stream];
+    let index = (*bit_container >> (u64::BITS - u32::from(DEFAULT_TABLE_LOG))) as usize;
+    let Some(&(sequence, consumed, emitted @ 1..=2)) = table.get(index) else {
+        return Err(CodecError::CorruptionDetected);
+    };
+    let dst = &mut output[stream];
+    let pair = dst.get_mut(..2).ok_or(CodecError::CorruptionDetected)?;
+    pair.copy_from_slice(&sequence.to_le_bytes());
+    *bit_container = bit_container.wrapping_shl(u32::from(consumed));
+    // The second byte of a single-symbol entry is overwritten by the next lookup.
+    *dst = std::mem::take(dst).split_at_mut(usize::from(emitted)).1;
+    Ok(())
+}
+
+pub(crate) fn reload_4x2_stream(
+    stream: usize,
+    bits: &mut [u64; 4],
+    input: &[u8],
+    input_offsets: &mut [usize; 4],
+    output: &mut [&mut [u8]; 4],
+    table: &[(u16, u8, u8)],
+) -> Result<()> {
+    decode_4x2_symbol(3, true, bits, output, table)?;
+
+    let consumed = bits[stream].trailing_zeros();
+    let offset = input_offsets[stream]
+        .checked_sub((consumed / 8) as usize)
+        .ok_or(CodecError::CorruptionDetected)?;
+    let word = input
+        .get(offset..)
+        .and_then(|remaining| remaining.first_chunk::<8>())
+        .ok_or(CodecError::CorruptionDetected)?;
+    input_offsets[stream] = offset;
+    bits[stream] = (u64::from_le_bytes(*word) | 1) << (consumed % 8);
+    Ok(())
+}
+
+struct AlgoTime {
+    table_time: u32,
+    decode_256_time: u32,
+}
+
+const ALGO_TIME: [[AlgoTime; 2]; 16] = {
+    const fn time(table_time: u32, decode_256_time: u32) -> AlgoTime {
+        AlgoTime {
+            table_time,
+            decode_256_time,
+        }
+    }
+
+    [
+        [time(0, 0), time(1, 1)],
+        [time(0, 0), time(1, 1)],
+        [time(150, 216), time(381, 119)],
+        [time(170, 205), time(514, 112)],
+        [time(177, 199), time(539, 110)],
+        [time(197, 194), time(644, 107)],
+        [time(221, 192), time(735, 107)],
+        [time(256, 189), time(881, 106)],
+        [time(359, 188), time(1167, 109)],
+        [time(582, 187), time(1570, 114)],
+        [time(688, 187), time(1712, 122)],
+        [time(825, 186), time(1965, 136)],
+        [time(976, 185), time(2131, 150)],
+        [time(1180, 186), time(2070, 175)],
+        [time(1377, 185), time(1731, 202)],
+        [time(1412, 185), time(1695, 202)],
+    ]
+};
+
+/// Returns true for X2 and false for X1. The output must be a nonempty Zstandard block.
+pub fn select_decoder(dst_size: usize, compressed_size: usize) -> bool {
+    debug_assert!((1..=crate::wire::MAX_BLOCK_SIZE).contains(&dst_size));
+    let ratio = if compressed_size >= dst_size {
+        15
+    } else {
+        compressed_size * 16 / dst_size
+    };
+    let chunks = (dst_size / 256) as u32;
+    let [single, double] = &ALGO_TIME[ratio];
+    let single_time = single.table_time + single.decode_256_time * chunks;
+    let double_time = double.table_time + double.decode_256_time * chunks;
+    // Bias toward the smaller X1 table to reduce cache eviction.
+    double_time + (double_time >> 5) < single_time
 }

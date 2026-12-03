@@ -3,6 +3,8 @@
 //!
 //! The Rust module replaces the C implementation, namespace, and inline
 //! switches. As in the bundled Zstandard profile, XXH3 is not exposed.
+//! Fixed-size byte arrays replace aligned and unaligned word loads alike.
+//! Integer byte conversions and rotations replace compiler-specific branches.
 
 pub const XXH_VERSION_MAJOR: u32 = 0;
 pub const XXH_VERSION_MINOR: u32 = 8;
@@ -14,8 +16,18 @@ pub const fn version_number() -> u32 {
     XXH_VERSION_NUMBER
 }
 
-pub fn xxh32(_src: &[u8], _seed: u32) -> u32 {
-    todo!()
+pub fn xxh32(src: &[u8], seed: u32) -> u32 {
+    let (stripes, tail) = src.as_chunks::<16>();
+    let hash = if stripes.is_empty() {
+        seed.wrapping_add(Xxh32::PRIME5)
+    } else {
+        let mut lanes = Xxh32::initial_lanes(seed);
+        for stripe in stripes {
+            Xxh32::accumulate(&mut lanes, stripe);
+        }
+        Xxh32::combine_lanes(lanes)
+    };
+    Xxh32::finalize(hash.wrapping_add(src.len() as u32), tail)
 }
 
 pub fn xxh64(_src: &[u8], _seed: u64) -> u64 {
@@ -25,8 +37,21 @@ pub fn xxh64(_src: &[u8], _seed: u64) -> u64 {
 /// Big-endian bytes of an XXH32 digest.
 pub type Xxh32Canonical = [u8; 4];
 
+pub fn xxh32_canonical_from_hash(hash: u32) -> Xxh32Canonical {
+    hash.to_be_bytes()
+}
+
+pub fn xxh32_hash_from_canonical(canonical: Xxh32Canonical) -> u32 {
+    read_be32(canonical)
+}
+
 /// Big-endian bytes of an XXH64 digest.
 pub type Xxh64Canonical = [u8; 8];
+
+#[allow(dead_code, reason = "Used by the later canonical decoder")]
+fn read_be32(bytes: [u8; 4]) -> u32 {
+    u32::from_be_bytes(bytes)
+}
 
 #[derive(Clone, Debug)]
 pub struct Xxh32 {
@@ -48,12 +73,7 @@ impl Xxh32 {
         Self {
             total_len_32: 0,
             large_len: false,
-            v: [
-                seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
-                seed.wrapping_add(Self::PRIME2),
-                seed,
-                seed.wrapping_sub(Self::PRIME1),
-            ],
+            v: Self::initial_lanes(seed),
             mem32: [0; 16],
             memsize: 0,
         }
@@ -89,18 +109,35 @@ impl Xxh32 {
     }
 
     pub fn digest(&self) -> u32 {
-        let [v1, v2, v3, v4] = self.v;
-        let mut hash = if self.large_len {
-            v1.rotate_left(1)
-                .wrapping_add(v2.rotate_left(7))
-                .wrapping_add(v3.rotate_left(12))
-                .wrapping_add(v4.rotate_left(18))
+        let hash = if self.large_len {
+            Self::combine_lanes(self.v)
         } else {
-            v3.wrapping_add(Self::PRIME5)
+            self.v[2].wrapping_add(Self::PRIME5)
         };
-        hash = hash.wrapping_add(self.total_len_32);
+        Self::finalize(
+            hash.wrapping_add(self.total_len_32),
+            &self.mem32[..self.memsize],
+        )
+    }
 
-        let (words, tail) = self.mem32[..self.memsize].as_chunks::<4>();
+    fn initial_lanes(seed: u32) -> [u32; 4] {
+        [
+            seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
+            seed.wrapping_add(Self::PRIME2),
+            seed,
+            seed.wrapping_sub(Self::PRIME1),
+        ]
+    }
+
+    fn combine_lanes([v1, v2, v3, v4]: [u32; 4]) -> u32 {
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
+    }
+
+    fn finalize(mut hash: u32, tail: &[u8]) -> u32 {
+        let (words, tail) = tail.as_chunks::<4>();
         for &word in words {
             hash = hash
                 .wrapping_add(u32::from_le_bytes(word).wrapping_mul(Self::PRIME3))
@@ -114,18 +151,25 @@ impl Xxh32 {
                 .wrapping_mul(Self::PRIME1);
         }
 
-        hash = (hash ^ (hash >> 15)).wrapping_mul(Self::PRIME2);
-        hash = (hash ^ (hash >> 13)).wrapping_mul(Self::PRIME3);
-        hash ^ (hash >> 16)
+        Self::avalanche(hash)
     }
 
     fn accumulate(lanes: &mut [u32; 4], stripe: &[u8; 16]) {
         for (acc, &word) in lanes.iter_mut().zip(stripe.as_chunks::<4>().0) {
-            *acc = acc
-                .wrapping_add(u32::from_le_bytes(word).wrapping_mul(Self::PRIME2))
-                .rotate_left(13)
-                .wrapping_mul(Self::PRIME1);
+            *acc = Self::round(*acc, u32::from_le_bytes(word));
         }
+    }
+
+    fn round(acc: u32, word: u32) -> u32 {
+        acc.wrapping_add(word.wrapping_mul(Self::PRIME2))
+            .rotate_left(13)
+            .wrapping_mul(Self::PRIME1)
+    }
+
+    fn avalanche(hash: u32) -> u32 {
+        let hash = (hash ^ (hash >> 15)).wrapping_mul(Self::PRIME2);
+        let hash = (hash ^ (hash >> 13)).wrapping_mul(Self::PRIME3);
+        hash ^ (hash >> 16)
     }
 }
 

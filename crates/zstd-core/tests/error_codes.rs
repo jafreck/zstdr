@@ -40,8 +40,46 @@ fn codec_errors_match_zstd_1_5_7_codes() {
         (SequenceProducerFailed, 106),
         (InvalidExternalSequences, 107),
     ] {
-        assert_eq!(error as u8, code, "{error:?}");
+        assert_eq!(error as u32, code, "{error:?}");
+        let encoded = 0usize.wrapping_sub(code as usize);
+        assert!(CodecError::is_encoded_error(encoded), "{error:?}");
+        assert_eq!(CodecError::code_from_encoded_result(encoded), code);
+        assert_eq!(
+            CodecError::name_from_encoded_result(encoded),
+            error.message()
+        );
+        assert_eq!(CodecError::message_from_code(code), error.message());
     }
+}
+
+#[test]
+fn compatibility_queries_distinguish_success_from_unassigned_error_codes() {
+    let sentinel = 0usize.wrapping_sub(120);
+    for result in [0, 107, sentinel - 1, sentinel] {
+        assert!(!CodecError::is_encoded_error(result), "{result}");
+        assert_eq!(CodecError::code_from_encoded_result(result), 0);
+        assert_eq!(
+            CodecError::name_from_encoded_result(result),
+            "No error detected"
+        );
+    }
+
+    for code in [2, 108, 119] {
+        let encoded = 0usize.wrapping_sub(code as usize);
+        assert!(CodecError::is_encoded_error(encoded), "{code}");
+        assert_eq!(CodecError::code_from_encoded_result(encoded), code);
+        assert_eq!(
+            CodecError::name_from_encoded_result(encoded),
+            "Unspecified error code"
+        );
+        assert_eq!(
+            CodecError::message_from_code(code),
+            "Unspecified error code"
+        );
+    }
+
+    assert_eq!(CodecError::message_from_code(0), "No error detected");
+    assert_eq!(CodecError::message_from_code(257), "Unspecified error code");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Shared modern-format values. Versioned readers own their own format rules.
 
-use crate::{fse::NormalizedCounts, Result};
+use crate::{fse::NormalizedCounts, CodecError, Result};
 
 pub const FRAME_MAGIC: u32 = 0xFD2F_B528;
 pub const DICTIONARY_MAGIC: u32 = 0xEC30_A437;
@@ -11,7 +11,86 @@ pub const BLOCK_HEADER_SIZE: usize = 3;
 pub const MAX_BLOCK_SIZE: usize = 128 * 1024;
 pub const FRAME_CHECKSUM_SIZE: usize = 4;
 pub const MIN_MATCH: u32 = 3;
-pub const INITIAL_REPEAT_OFFSETS: [u32; 3] = [1, 4, 8];
+pub const REPEAT_OFFSET_COUNT: usize = 3;
+pub const INITIAL_REPEAT_OFFSETS: [u32; REPEAT_OFFSET_COUNT] = [1, 4, 8];
+
+pub const OPTIMAL_PARSER_CAPACITY: usize = 1 << 12;
+
+pub const KIB: usize = 1 << 10;
+pub const MIB: usize = 1 << 20;
+pub const GIB: usize = 1 << 30;
+
+pub const BIT7: u8 = 1 << 7;
+pub const BIT6: u8 = 1 << 6;
+pub const BIT5: u8 = 1 << 5;
+pub const BIT4: u8 = 1 << 4;
+pub const BIT1: u8 = 1 << 1;
+pub const BIT0: u8 = 1;
+
+pub const MIN_WINDOW_LOG: u8 = 10;
+/// Code zero occupies one byte in single-segment frames, zero otherwise.
+pub const FRAME_CONTENT_SIZE_FIELD_SIZES: [usize; 4] = [0, 2, 4, 8];
+pub const DICTIONARY_ID_FIELD_SIZES: [usize; 4] = [0, 1, 2, 4];
+pub const FRAME_MAGIC_SIZE: usize = 4;
+
+pub const MIN_SEQUENCES_SIZE: usize = 1;
+pub const MIN_COMPRESSED_BLOCK_SIZE: usize = 2;
+pub const MIN_LITERALS_FOR_4_STREAMS: usize = 6;
+pub const LONG_SEQUENCE_COUNT_BASE: usize = 0x7F00;
+
+pub const LITERAL_BITS: u8 = 8;
+pub const LITERAL_HUFFMAN_LOG: u8 = 11;
+pub const MAX_LITERAL: u8 = ((1u16 << LITERAL_BITS) - 1) as u8;
+pub const MAX_MATCH_LENGTH_SYMBOL: u8 = 52;
+pub const MAX_LITERAL_LENGTH_SYMBOL: u8 = 35;
+pub const DEFAULT_MAX_OFFSET_SYMBOL: u8 = 28;
+pub const MAX_OFFSET_SYMBOL: u8 = 31;
+pub const MAX_SEQUENCE_SYMBOL: u8 = MAX_MATCH_LENGTH_SYMBOL;
+
+pub const MATCH_LENGTH_FSE_LOG: u8 = 9;
+pub const LITERAL_LENGTH_FSE_LOG: u8 = 9;
+pub const OFFSET_FSE_LOG: u8 = 8;
+pub const MAX_SEQUENCE_FSE_LOG: u8 = MATCH_LENGTH_FSE_LOG;
+pub const MAX_MATCH_LENGTH_BITS: u8 = 16;
+pub const MAX_LITERAL_LENGTH_BITS: u8 = 16;
+pub const MAX_HUFFMAN_HEADER_SIZE: usize = 128;
+pub const MAX_FSE_HEADERS_SIZE: usize = ((MAX_MATCH_LENGTH_SYMBOL as usize + 1)
+    * MATCH_LENGTH_FSE_LOG as usize
+    + (MAX_LITERAL_LENGTH_SYMBOL as usize + 1) * LITERAL_LENGTH_FSE_LOG as usize
+    + (MAX_OFFSET_SYMBOL as usize + 1) * OFFSET_FSE_LOG as usize)
+    .div_ceil(8);
+
+const _: () = {
+    assert!(MAX_SEQUENCE_SYMBOL >= MAX_LITERAL_LENGTH_SYMBOL);
+    assert!(MAX_SEQUENCE_SYMBOL >= MAX_OFFSET_SYMBOL);
+    assert!(MAX_SEQUENCE_FSE_LOG >= LITERAL_LENGTH_FSE_LOG);
+    assert!(MAX_SEQUENCE_FSE_LOG >= OFFSET_FSE_LOG);
+};
+
+const LL_BITS: [u8; MAX_LITERAL_LENGTH_SYMBOL as usize + 1] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+];
+const LL_DEFAULT_NORM: [i16; MAX_LITERAL_LENGTH_SYMBOL as usize + 1] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+const LL_DEFAULT_NORM_LOG: u8 = 6;
+
+const ML_BITS: [u8; MAX_MATCH_LENGTH_SYMBOL as usize + 1] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
+const ML_DEFAULT_NORM: [i16; MAX_MATCH_LENGTH_SYMBOL as usize + 1] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+];
+const ML_DEFAULT_NORM_LOG: u8 = 6;
+
+const OF_DEFAULT_NORM: [i16; DEFAULT_MAX_OFFSET_SYMBOL as usize + 1] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+const OF_DEFAULT_NORM_LOG: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameFormat {
@@ -81,24 +160,202 @@ pub enum SequenceAlphabet {
 impl SequenceAlphabet {
     pub const fn max_symbol(self) -> u8 {
         match self {
-            Self::LiteralLength => 35,
-            Self::Offset => 31,
-            Self::MatchLength => 52,
+            Self::LiteralLength => MAX_LITERAL_LENGTH_SYMBOL,
+            Self::Offset => MAX_OFFSET_SYMBOL,
+            Self::MatchLength => MAX_MATCH_LENGTH_SYMBOL,
         }
     }
 
     pub const fn max_table_log(self) -> u8 {
         match self {
-            Self::LiteralLength | Self::MatchLength => 9,
-            Self::Offset => 8,
+            Self::LiteralLength => LITERAL_LENGTH_FSE_LOG,
+            Self::Offset => OFFSET_FSE_LOG,
+            Self::MatchLength => MATCH_LENGTH_FSE_LOG,
         }
     }
 
     pub fn predefined(self) -> NormalizedCounts {
-        todo!()
+        let (table_log, counts): (u8, &[i16]) = match self {
+            Self::LiteralLength => (LL_DEFAULT_NORM_LOG, &LL_DEFAULT_NORM),
+            Self::Offset => (OF_DEFAULT_NORM_LOG, &OF_DEFAULT_NORM),
+            Self::MatchLength => (ML_DEFAULT_NORM_LOG, &ML_DEFAULT_NORM),
+        };
+        NormalizedCounts {
+            table_log,
+            counts: counts.to_vec(),
+        }
     }
 
-    pub fn extra_bits(self, _symbol: u8) -> Result<u8> {
-        todo!()
+    pub fn extra_bits(self, symbol: u8) -> Result<u8> {
+        if symbol > self.max_symbol() {
+            return Err(CodecError::MaxSymbolValueTooLarge);
+        }
+        Ok(match self {
+            Self::LiteralLength => LL_BITS[usize::from(symbol)],
+            Self::Offset => symbol,
+            Self::MatchLength => ML_BITS[usize::from(symbol)],
+        })
+    }
+}
+
+pub fn bounded<T: Ord>(min: T, value: T, max: T) -> T {
+    min.max(value.min(max))
+}
+
+pub const WILDCOPY_OVERLENGTH: usize = 32;
+pub const WILDCOPY_VECLEN: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WildCopyMode {
+    /// The two starting positions must be at least 16 bytes apart.
+    NoOverlap,
+    /// Destination must start at least eight bytes after source.
+    SourceBeforeDestination,
+}
+
+pub fn copy8(dst: &mut [u8; 8], src: &[u8; 8]) {
+    dst.copy_from_slice(src);
+}
+
+/// Copy a sixteen-byte literal span, including when source and destination overlap.
+pub fn copy16(buffer: &mut [u8], dst: usize, src: usize) -> Result<()> {
+    let (src_end, _) = copy_ends(buffer.len(), dst, src, 16)?;
+    buffer.copy_within(src..src_end, dst);
+    Ok(())
+}
+
+fn copy_ends(capacity: usize, dst: usize, src: usize, len: usize) -> Result<(usize, usize)> {
+    let src_end = src
+        .checked_add(len)
+        .filter(|&end| end <= capacity)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let dst_end = dst
+        .checked_add(len)
+        .filter(|&end| end <= capacity)
+        .ok_or(CodecError::DestinationTooSmall)?;
+    Ok((src_end, dst_end))
+}
+
+/// Copy only the requested bytes; unlike C wildcopy, no padding is needed.
+pub fn wild_copy(
+    buffer: &mut [u8],
+    dst: usize,
+    src: usize,
+    len: usize,
+    mode: WildCopyMode,
+) -> Result<()> {
+    let valid_distance = match mode {
+        WildCopyMode::NoOverlap => dst.abs_diff(src) >= WILDCOPY_VECLEN,
+        WildCopyMode::SourceBeforeDestination => dst.checked_sub(src).is_some_and(|d| d >= 8),
+    };
+    if !valid_distance {
+        return Err(CodecError::CorruptionDetected);
+    }
+
+    let (src_end, dst_end) = copy_ends(buffer.len(), dst, src, len)?;
+    if dst <= src || src_end <= dst {
+        buffer.copy_within(src..src_end, dst);
+    } else {
+        // A later span can read bytes emitted by an earlier span.
+        let distance = dst - src;
+        for start in (dst..dst_end).step_by(distance) {
+            let count = distance.min(dst_end - start);
+            let from = start - distance;
+            buffer.copy_within(from..from + count, start);
+        }
+    }
+    Ok(())
+}
+
+pub fn limit_copy(dst: &mut [u8], src: &[u8]) -> usize {
+    let len = dst.len().min(src.len());
+    dst[..len].copy_from_slice(&src[..len]);
+    len
+}
+
+pub const WORKSPACE_TOO_LARGE_FACTOR: usize = 3;
+pub const WORKSPACE_TOO_LARGE_MAX_DURATION: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferMode {
+    Buffered,
+    Stable,
+}
+
+/// A successfully measured frame; errors are carried by the enclosing `Result`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameSizeInfo {
+    pub block_count: usize,
+    pub compressed_size: usize,
+    pub decompressed_bound: u64,
+}
+
+/// The configured scalar profile never dispatches to BMI2 implementations.
+pub const fn cpu_supports_bmi2() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_alphabets_distinguish_predefined_and_encoded_limits() {
+        for alphabet in [
+            SequenceAlphabet::LiteralLength,
+            SequenceAlphabet::MatchLength,
+            SequenceAlphabet::Offset,
+        ] {
+            let norm = alphabet.predefined();
+            let slots: usize = norm
+                .counts
+                .iter()
+                .map(|&count| usize::from(count.unsigned_abs()))
+                .sum();
+            assert_eq!(slots, 1 << norm.table_log);
+            assert_eq!(
+                alphabet.extra_bits(alphabet.max_symbol() + 1),
+                Err(CodecError::MaxSymbolValueTooLarge)
+            );
+        }
+        assert_eq!(SequenceAlphabet::Offset.predefined().counts.len(), 29);
+        assert_eq!(SequenceAlphabet::Offset.extra_bits(31), Ok(31));
+        assert_eq!(SequenceAlphabet::LiteralLength.extra_bits(25), Ok(6));
+        assert_eq!(SequenceAlphabet::MatchLength.extra_bits(50), Ok(14));
+    }
+
+    #[test]
+    fn wild_copy_regenerates_matches_without_writing_padding() -> Result<()> {
+        for (distance, mode) in [
+            (8, WildCopyMode::SourceBeforeDestination),
+            (16, WildCopyMode::NoOverlap),
+        ] {
+            let mut buffer = *b"0123456789abcdef.................................";
+            let len = 2 * distance + 1;
+            let end = distance + len;
+            wild_copy(&mut buffer[..end], distance, 0, len, mode)?;
+            for i in distance..end {
+                assert_eq!(buffer[i], buffer[i % distance]);
+            }
+            assert!(buffer[end..].iter().all(|&b| b == b'.'));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copies_preserve_overlap_and_validate_bounds() -> Result<()> {
+        let mut buffer = *b"0123456789abcdef....";
+        copy16(&mut buffer, 3, 0)?;
+        assert_eq!(&buffer, b"0120123456789abcdef.");
+        assert_eq!(
+            wild_copy(&mut buffer, 8, 0, 13, WildCopyMode::SourceBeforeDestination),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(&buffer, b"0120123456789abcdef.");
+
+        assert_eq!(limit_copy(&mut buffer[..0], b"abc"), 0);
+        assert_eq!(limit_copy(&mut buffer[..2], b"abc"), 2);
+        assert_eq!(&buffer[..3], b"ab2");
+        Ok(())
     }
 }
