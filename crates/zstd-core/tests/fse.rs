@@ -1,8 +1,9 @@
 use zstd_core::{
+    bitstream::ReverseBitReader,
     fse::{
-        block_bound, compress_bound, ncount_write_bound, normalize_counts, optimal_table_log,
-        read_ncount, version_number, write_ncount, Distribution, EncodeTable, NormalizedCounts,
-        VERSION_STRING,
+        block_bound, compress_bound, decompress, ncount_write_bound, normalize_counts,
+        optimal_table_log, read_ncount, version_number, write_ncount, DecodeTable, Distribution,
+        EncodeTable, NormalizedCounts, MAX_TABLE_LOG, VERSION_STRING,
     },
     CodecError,
 };
@@ -200,8 +201,57 @@ fn rle_payload_only_emits_the_end_marker_for_its_symbol() {
         );
         assert_eq!(dst[0], 1);
     }
+
     assert_eq!(
         table.encode_payload(&[0, u8::MAX, u8::MAX, u8::MAX], &mut dst),
         Err(CodecError::ParameterOutOfBounds)
     );
+}
+
+#[test]
+fn decompress_decodes_a_reserved_symbol_before_and_at_the_end() {
+    // Counts [31, -1]; the reverse stream starts in states 31 and 0.
+    // Five transition bits take the first state back to 31. The second
+    // state emits 0 and then exhausts the stream, leaving a final 1.
+    let compressed = [0xe0, 0x03, 0x1f, 0xfc];
+    let mut dst = [0xff; 5];
+    assert_eq!(
+        decompress(&compressed, &mut dst[..2], 5),
+        Err(CodecError::DestinationTooSmall)
+    );
+    dst.fill(0xff);
+    assert_eq!(decompress(&compressed, &mut dst, 5), Ok(3));
+    assert_eq!(dst, [1, 0, 1, 0xff, 0xff]);
+}
+
+#[test]
+fn decode_table_transitions_across_the_full_byte_alphabet() {
+    let table = DecodeTable::from_counts(&NormalizedCounts {
+        table_log: 8,
+        counts: vec![-1; 256],
+    })
+    .unwrap();
+    let mut bits = ReverseBitReader::new(&[0xff, 0x00, 0x01]).unwrap();
+    let mut state = table.start(&mut bits).unwrap();
+    assert_eq!(state.symbol(), u8::MAX);
+    assert!(state.is_finished());
+    state.advance(&mut bits).unwrap();
+    assert_eq!(state.symbol(), 0);
+    assert!(!state.is_finished());
+    assert_eq!(state.advance(&mut bits), Err(CodecError::CorruptionDetected));
+}
+
+#[test]
+fn decode_table_rejects_invalid_alphabet_log_and_slot_totals() {
+    for (table_log, counts, error) in [
+        (5, vec![0; 257], CodecError::MaxSymbolValueTooLarge),
+        (MAX_TABLE_LOG + 1, vec![4096; 2], CodecError::TableLogTooLarge),
+        (5, vec![16, 15], CodecError::Generic),
+        (5, vec![16, 17], CodecError::Generic),
+    ] {
+        assert_eq!(
+            DecodeTable::from_counts(&NormalizedCounts { table_log, counts }).unwrap_err(),
+            error
+        );
+    }
 }

@@ -685,8 +685,71 @@ struct DecodeEntry {
 }
 
 impl DecodeTable {
-    pub fn from_counts(_counts: &NormalizedCounts) -> Result<Self> {
-        todo!()
+    pub fn from_counts(counts: &NormalizedCounts) -> Result<Self> {
+        let table_log = counts.table_log;
+        if counts.counts.len() > usize::from(MAX_SYMBOL_VALUE) + 1 {
+            return Err(CodecError::MaxSymbolValueTooLarge);
+        }
+        if table_log > MAX_TABLE_LOG {
+            return Err(CodecError::TableLogTooLarge);
+        }
+
+        let table_size = 1 << table_log;
+        let step = table_step(table_size);
+        if table_size < 2 || step & 1 == 0 {
+            return Err(CodecError::Generic);
+        }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(table_size)?;
+        entries.resize(
+            table_size,
+            DecodeEntry {
+                new_state: 0,
+                symbol: 0,
+                nb_bits: 0,
+            },
+        );
+
+        let mut symbol_next = [0; MAX_SYMBOL_VALUE as usize + 1];
+        let mut unreserved = table_size;
+        let mut total = 0;
+        for (symbol, &count) in counts.counts.iter().enumerate() {
+            let frequency = usize::from(count.unsigned_abs());
+            total += frequency;
+            if count < -1 || total > table_size {
+                return Err(CodecError::Generic);
+            }
+            symbol_next[symbol] = frequency;
+            if count == -1 {
+                unreserved -= 1;
+                entries[unreserved].symbol = symbol as u8;
+            }
+        }
+        if total != table_size {
+            return Err(CodecError::Generic);
+        }
+
+        let mask = table_size - 1;
+        let mut position = 0;
+        for (symbol, &count) in counts.counts.iter().enumerate() {
+            for _ in 0..count {
+                entries[position].symbol = symbol as u8;
+                loop {
+                    position = (position + step) & mask;
+                    if position < unreserved {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for entry in &mut entries {
+            let next = &mut symbol_next[usize::from(entry.symbol)];
+            entry.nb_bits = table_log - next.ilog2() as u8;
+            entry.new_state = ((*next << entry.nb_bits) - table_size) as u16;
+            *next += 1;
+        }
+        Ok(Self { table_log, entries })
     }
 
     pub fn rle(symbol: u8) -> Self {
@@ -705,6 +768,55 @@ impl DecodeTable {
             table: self,
             state: bits.read_bits(self.table_log)? as usize,
         })
+    }
+
+    fn decode_payload(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        let mut bits = ReverseBitReader::new(src)?;
+        let mut states = [self.start(&mut bits)?, self.start(&mut bits)?];
+        let mut written = 0;
+
+        // Keep the reference's bulk-to-tail boundary, including its writes to
+        // short destinations. The reader itself does not need word refills.
+        let word_bits = usize::BITS as usize;
+        let mut has_previous_bytes = bits.remaining_bits() > word_bits;
+        let mut refill = |bits: &ReverseBitReader<'_>| {
+            let remaining = bits.remaining_bits();
+            let unfinished = has_previous_bytes && remaining > word_bits - 8;
+            has_previous_bytes = remaining > word_bits;
+            unfinished
+        };
+        'bulk: while refill(&bits) && dst.len() - written >= 4 {
+            for pair in 0..2 {
+                if pair == 1 && 4 * usize::from(MAX_TABLE_LOG) + 7 > word_bits && !refill(&bits) {
+                    break 'bulk;
+                }
+                for state in &mut states {
+                    dst[written] = state.symbol();
+                    state.advance(&mut bits)?;
+                    written += 1;
+                }
+            }
+        }
+
+        let mut current = 0;
+        loop {
+            if dst.len() - written < 2 {
+                return Err(CodecError::DestinationTooSmall);
+            }
+            let state = &mut states[current];
+            let entry = self.entries[state.state];
+            dst[written] = entry.symbol;
+            written += 1;
+
+            // Both the fast and zero-bit-capable C readers use this rule: only
+            // an overread (not an exact end) emits the other state's final symbol.
+            let Some(low_bits) = bits.read_bits_or_overflow(entry.nb_bits)? else {
+                dst[written] = states[current ^ 1].symbol();
+                return Ok(written + 1);
+            };
+            state.state = usize::from(entry.new_state) + low_bits as usize;
+            current ^= 1;
+        }
     }
 }
 
@@ -734,13 +846,263 @@ impl DecodeState<'_> {
 }
 
 /// Decode an NCount header followed by its two-state payload into bounded output.
-pub fn decompress(_src: &[u8], _dst: &mut [u8], _max_table_log: u8) -> Result<usize> {
-    todo!()
+pub fn decompress(src: &[u8], dst: &mut [u8], max_table_log: u8) -> Result<usize> {
+    let (counts, header_size) =
+        read_ncount(src, MAX_SYMBOL_VALUE, max_table_log.min(MAX_TABLE_LOG))?;
+    DecodeTable::from_counts(&counts)?.decode_payload(&src[header_size..], dst)
+}
+
+fn huf_read_stats_body(
+    src: &[u8],
+    weights: &mut [u8],
+    ranks: &mut [u32; crate::huffman::MAX_TABLE_LOG as usize + 1],
+) -> Result<(usize, usize, u8)> {
+    let (&header, payload) = src.split_first().ok_or(CodecError::WrongSourceSize)?;
+    let header = usize::from(header);
+    let (payload_size, explicit_count) = if header >= 128 {
+        let count = header - 127;
+        let size = count.div_ceil(2);
+        let packed = payload.get(..size).ok_or(CodecError::WrongSourceSize)?;
+        if count >= weights.len() {
+            return Err(CodecError::CorruptionDetected);
+        }
+        for (&byte, pair) in packed.iter().zip(weights.chunks_exact_mut(2)) {
+            pair[0] = byte >> 4;
+            pair[1] = byte & 0x0f;
+        }
+        (size, count)
+    } else {
+        let compressed = payload.get(..header).ok_or(CodecError::WrongSourceSize)?;
+        let (_, explicit_weights) = weights
+            .split_last_mut()
+            .ok_or(CodecError::CorruptionDetected)?;
+        let (counts, count_size) = read_ncount(compressed, MAX_SYMBOL_VALUE, 6)?;
+
+        // Match FSE_DECOMPRESS_WKSP_SIZE_U32 before allocating the Rust decode table.
+        let table_size = 1usize << counts.table_log;
+        let build_words = (2 * counts.counts.len() + table_size + 8).div_ceil(4);
+        let normalized_counts_words = (usize::from(MAX_SYMBOL_VALUE) + 1) / 2;
+        let workspace_words = (1 + table_size) + 1 + build_words + normalized_counts_words + 1;
+        if workspace_words > crate::huffman::READ_STATS_WORKSPACE_SIZE_U32 {
+            return Err(CodecError::TableLogTooLarge);
+        }
+
+        let count = DecodeTable::from_counts(&counts)?
+            .decode_payload(&compressed[count_size..], explicit_weights)?;
+        (header, count)
+    };
+
+    ranks.fill(0);
+    let mut weight_total = 0u32;
+    for &weight in &weights[..explicit_count] {
+        let rank = ranks
+            .get_mut(usize::from(weight))
+            .ok_or(CodecError::CorruptionDetected)?;
+        *rank += 1;
+        weight_total += (1u32 << weight) >> 1;
+    }
+
+    // The inferred weight must fill the gap to the strictly greater power of two.
+    let table_log = u32::BITS - weight_total.leading_zeros();
+    if table_log == 0 || table_log > u32::from(crate::huffman::MAX_TABLE_LOG) {
+        return Err(CodecError::CorruptionDetected);
+    }
+    let rest = (1u32 << table_log) - weight_total;
+    if !rest.is_power_of_two() {
+        return Err(CodecError::CorruptionDetected);
+    }
+    let last_weight = rest.trailing_zeros() as u8 + 1;
+    weights[explicit_count] = last_weight;
+    ranks[usize::from(last_weight)] += 1;
+
+    if ranks[1] < 2 || ranks[1] & 1 != 0 {
+        return Err(CodecError::CorruptionDetected);
+    }
+
+    Ok((payload_size + 1, explicit_count + 1, table_log as u8))
+}
+
+fn huf_read_stats_body_default(
+    src: &[u8],
+    weights: &mut [u8],
+    ranks: &mut [u32; crate::huffman::MAX_TABLE_LOG as usize + 1],
+) -> Result<(usize, usize, u8)> {
+    huf_read_stats_body(src, weights, ranks)
+}
+
+/// Read Huffman weights and ranks, returning bytes consumed, symbol count and table log.
+pub(crate) fn huf_read_stats_wksp(
+    src: &[u8],
+    weights: &mut [u8],
+    ranks: &mut [u32; crate::huffman::MAX_TABLE_LOG as usize + 1],
+) -> Result<(usize, usize, u8)> {
+    huf_read_stats_body_default(src, weights, ranks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huf_stats_reads_packed_weights_and_infers_the_final_weight() {
+        for (src, expected, table_log, nonzero_ranks) in [
+            ([130, 0x11, 0x0f, 0xff], &[1, 1, 0, 2][..], 2, [1, 2, 1]),
+            ([131, 0x11, 0x22, 0xff], &[1, 1, 2, 2, 2][..], 3, [0, 2, 3]),
+        ] {
+            let symbols = expected.len();
+            let mut weights = [0xff; 5];
+            let mut ranks = [99; crate::huffman::MAX_TABLE_LOG as usize + 1];
+            assert_eq!(
+                huf_read_stats_wksp(&src, &mut weights[..symbols], &mut ranks),
+                Ok((3, symbols, table_log))
+            );
+            assert_eq!(&weights[..symbols], expected);
+            assert_eq!(&ranks[..3], &nonzero_ranks);
+            assert!(ranks[3..].iter().all(|&rank| rank == 0));
+        }
+    }
+
+    #[test]
+    fn huf_stats_reads_fse_weights_with_space_reserved_for_the_inferred_weight() {
+        // The FSE payload encodes [0, 1, 0, 1, 1]; 0xff starts the next field.
+        let src = [4, 0x10, 0x3f, 0x27, 0x20, 0xff];
+        let mut weights = [0xff; 6];
+        let mut ranks = [99; crate::huffman::MAX_TABLE_LOG as usize + 1];
+        assert_eq!(
+            huf_read_stats_wksp(&src, &mut weights, &mut ranks),
+            Ok((5, 6, 2))
+        );
+        assert_eq!(weights, [0, 1, 0, 1, 1, 1]);
+        assert_eq!(&ranks[..2], &[2, 4]);
+        assert!(ranks[2..].iter().all(|&rank| rank == 0));
+        assert_eq!(
+            huf_read_stats_wksp(&src, &mut weights[..5], &mut ranks),
+            Err(CodecError::DestinationTooSmall)
+        );
+    }
+
+    #[test]
+    fn huf_stats_rejects_truncated_headers_and_invalid_trees() {
+        let mut weights = [0; 5];
+        let mut ranks = [0; crate::huffman::MAX_TABLE_LOG as usize + 1];
+        for src in [&[][..], &[130, 0x11], &[4, 0x10, 0x3f, 0x27]] {
+            assert_eq!(
+                huf_read_stats_wksp(src, &mut weights, &mut ranks),
+                Err(CodecError::WrongSourceSize),
+                "{src:?}"
+            );
+        }
+        for src in [
+            &[128, 0x00][..],    // All weights are zero.
+            &[128, 0xd0],        // Explicit weight exceeds the maximum.
+            &[129, 0xcc],        // Implied table log exceeds the maximum.
+            &[130, 0x12, 0x20],  // The missing weight would need to contribute 3.
+            &[128, 0x20],        // No rank-one symbols.
+            &[3, 0x10, 0x3f, 1], // FSE payload cannot initialize both states.
+        ] {
+            assert_eq!(
+                huf_read_stats_wksp(src, &mut weights, &mut ranks),
+                Err(CodecError::CorruptionDetected),
+                "{src:?}"
+            );
+        }
+        assert_eq!(
+            huf_read_stats_wksp(&[129, 0x11], &mut weights[..2], &mut ranks),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn decompress_interleaves_odd_and_even_payloads() {
+        let mut dst = [0xff; 6];
+        for (src, expected) in [
+            ([0x10, 0x3f, 0x4e, 0x40], &[0, 1, 0, 1, 1, 0][..]),
+            ([0x10, 0x3f, 0x27, 0x20], &[0, 1, 0, 1, 1][..]),
+        ] {
+            let len = expected.len();
+            assert_eq!(decompress(&src, &mut dst[..len], 5), Ok(len));
+            assert_eq!(&dst[..len], expected);
+            assert_eq!(
+                decompress(&src, &mut dst[..len - 1], 5),
+                Err(CodecError::DestinationTooSmall)
+            );
+        }
+        assert_eq!(
+            decompress(&[0x10, 0x3f, 1], &mut dst, 4),
+            Err(CodecError::TableLogTooLarge)
+        );
+        assert_eq!(
+            decompress(&[0x10, 0x3f, 1], &mut dst, 5),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert_eq!(
+            decompress(&[0x10, 0x3f], &mut dst, 5),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+
+    #[test]
+    fn decode_table_reserves_rare_symbols_and_supports_zero_bit_transitions() {
+        let counts = NormalizedCounts {
+            table_log: 5,
+            counts: vec![-1, 0, 30, -1],
+        };
+        let table = DecodeTable::from_counts(&counts).unwrap();
+        for (initial, symbol) in [(31, 0), (30, 3)] {
+            let payload = [0x20 | initial];
+            let mut reader = ReverseBitReader::new(&payload).unwrap();
+            assert_eq!(table.start(&mut reader).unwrap().symbol(), symbol);
+        }
+        let mut reader = ReverseBitReader::new(&[0x22]).unwrap();
+        let mut state = table.start(&mut reader).unwrap();
+        assert_eq!(state.symbol(), 2);
+        assert_eq!(state.advance(&mut reader), Ok(()));
+        assert_eq!(state.symbol(), 2);
+        assert_eq!(
+            state.advance(&mut reader),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert!(matches!(
+            DecodeTable::from_counts(&NormalizedCounts {
+                table_log: 5,
+                counts: vec![-2, 30],
+            }),
+            Err(CodecError::Generic)
+        ));
+    }
+
+    #[test]
+    fn decompress_handles_bulk_and_zero_bit_tail_transitions() {
+        for (counts, mut src) in [
+            (
+                vec![8; 4],
+                (0..129).map(|i| (i % 4) as u8).collect::<Vec<_>>(),
+            ),
+            (vec![-1, 0, 30, -1], vec![2; 2049]),
+        ] {
+            src[..4].copy_from_slice(&[0, 2, 3, 2]);
+            let counts = NormalizedCounts {
+                table_log: 5,
+                counts,
+            };
+            let mut compressed = [0; 128];
+            let header = write_ncount(&counts, &mut compressed).unwrap();
+            let payload = EncodeTable::from_counts(&counts)
+                .unwrap()
+                .encode_payload(&src, &mut compressed[header..])
+                .unwrap()
+                .unwrap();
+            let compressed = &compressed[..header + payload];
+            let mut dst = vec![0xff; src.len()];
+            assert_eq!(
+                decompress(compressed, &mut dst[..4], 5),
+                Err(CodecError::DestinationTooSmall)
+            );
+            assert_eq!(&dst[..4], &src[..4]);
+            assert_eq!(decompress(compressed, &mut dst, 5), Ok(src.len()));
+            assert_eq!(dst, src);
+        }
+    }
 
     #[test]
     fn normalization_keeps_rare_counts_and_redistributes_overfilled_tables() {
