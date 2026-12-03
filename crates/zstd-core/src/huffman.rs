@@ -1,9 +1,57 @@
 //! Scalar Huffman tables. One versus four streams is a wire choice, not a CPU feature.
 
-use crate::{CodecError, RepeatTable, Result};
+use std::mem::size_of;
 
+use crate::{CodecError, RepeatTable, Result, Strategy};
+
+pub const MAX_BLOCK_SIZE: usize = crate::wire::MAX_BLOCK_SIZE;
 pub const DEFAULT_TABLE_LOG: u8 = 11;
 pub const MAX_TABLE_LOG: u8 = 12;
+pub const ABSOLUTE_MAX_TABLE_LOG: u8 = 12;
+pub const MAX_SYMBOL_VALUE: u8 = u8::MAX;
+pub const OPTIMAL_DEPTH_THRESHOLD: Strategy = Strategy::BtUltra;
+
+const _: () = assert!(MAX_TABLE_LOG <= ABSOLUTE_MAX_TABLE_LOG);
+
+/// Reference scratch sizes. Rust tables manage their own typed storage.
+pub const WORKSPACE_SIZE: usize = (8 << 10) + 512;
+pub const WORKSPACE_SIZE_U64: usize = WORKSPACE_SIZE / size_of::<u64>();
+pub const CTABLE_WORKSPACE_SIZE_U32: usize = 4 * (MAX_SYMBOL_VALUE as usize + 1) + 192;
+pub const CTABLE_WORKSPACE_SIZE: usize = CTABLE_WORKSPACE_SIZE_U32 * size_of::<u32>();
+pub const DECOMPRESS_WORKSPACE_SIZE: usize = (2 << 10) + (1 << 9);
+pub const DECOMPRESS_WORKSPACE_SIZE_U32: usize = DECOMPRESS_WORKSPACE_SIZE / size_of::<u32>();
+
+pub const READ_STATS_WORKSPACE_SIZE_U32: usize = {
+    let fse_table_size = 1 << 6;
+    let build_bytes = size_of::<i16>() * MAX_TABLE_LOG as usize + fse_table_size + 8;
+    let normalized_counts_words = (crate::fse::MAX_SYMBOL_VALUE as usize + 1) / 2;
+    (1 + fse_table_size) + 1 + build_bytes.div_ceil(size_of::<u32>()) + normalized_counts_words + 1
+};
+pub const READ_STATS_WORKSPACE_SIZE: usize = READ_STATS_WORKSPACE_SIZE_U32 * size_of::<u32>();
+
+pub const CTABLE_BOUND: usize = 129;
+
+/// Payload bound when the incompressibility heuristic has prefiltered the input.
+pub const fn block_bound(size: usize) -> usize {
+    size.wrapping_add(size >> 8).wrapping_add(8)
+}
+
+/// Compression bound including room for the serialized table.
+pub const fn compress_bound(size: usize) -> usize {
+    CTABLE_BOUND.wrapping_add(block_bound(size))
+}
+
+/// Huffman and the other entropy codecs share the same typed error result.
+pub const fn is_error<T>(result: &Result<T>) -> bool {
+    result.is_err()
+}
+
+pub fn get_error_name<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "No error detected",
+        Err(error) => error.message(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Streams {
@@ -220,4 +268,28 @@ pub fn select_decoder(dst_size: usize, compressed_size: usize) -> bool {
     let double_time = double.table_time + double.decode_256_time * chunks;
     // Bias toward the smaller X1 table to reduce cache eviction.
     double_time + (double_time >> 5) < single_time
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_bound_includes_fractional_overhead_and_table() {
+        assert_eq!(compress_bound(255), 392);
+        assert_eq!(compress_bound(256), 394);
+        assert_eq!(compress_bound(MAX_BLOCK_SIZE), 131_721);
+        assert_eq!(compress_bound(usize::MAX), (usize::MAX >> 8) + 136);
+    }
+
+    #[test]
+    fn error_queries_distinguish_success_and_codec_failures() {
+        let success = Ok(usize::MAX);
+        assert!(!is_error(&success));
+        assert_eq!(get_error_name(&success), "No error detected");
+
+        let failure = Err::<usize, _>(CodecError::DestinationTooSmall);
+        assert!(is_error(&failure));
+        assert_eq!(get_error_name(&failure), "Destination buffer is too small");
+    }
 }

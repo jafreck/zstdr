@@ -2,11 +2,44 @@
 
 use crate::{
     bitstream::{BitWriter, ReverseBitReader},
-    Result,
+    bytes::ByteWriter,
+    CodecError, Result,
 };
 
+pub const VERSION_MAJOR: u32 = 0;
+pub const VERSION_MINOR: u32 = 9;
+pub const VERSION_RELEASE: u32 = 0;
+pub const VERSION_STRING: &str = "0.9.0";
+pub const VERSION_NUMBER: u32 = VERSION_MAJOR * 10_000 + VERSION_MINOR * 100 + VERSION_RELEASE;
+
+pub const MAX_MEMORY_USAGE: u8 = 14;
+pub const DEFAULT_MEMORY_USAGE: u8 = 13;
 pub const MIN_TABLE_LOG: u8 = 5;
-pub const MAX_TABLE_LOG: u8 = 12;
+pub const MAX_TABLE_LOG: u8 = MAX_MEMORY_USAGE - 2;
+pub const DEFAULT_TABLE_LOG: u8 = DEFAULT_MEMORY_USAGE - 2;
+pub const ABSOLUTE_MAX_TABLE_LOG: u8 = 15;
+pub const MAX_TABLE_SIZE: usize = 1 << MAX_TABLE_LOG;
+pub const MAX_TABLE_SIZE_MASK: usize = MAX_TABLE_SIZE - 1;
+pub const MAX_SYMBOL_VALUE: u8 = u8::MAX;
+pub const NCOUNT_BOUND: usize = 512;
+
+pub const fn version_number() -> u32 {
+    VERSION_NUMBER
+}
+
+pub const fn block_bound(size: usize) -> usize {
+    size.wrapping_add(size >> 7)
+        .wrapping_add(4 + std::mem::size_of::<usize>())
+}
+
+pub const fn compress_bound(size: usize) -> usize {
+    NCOUNT_BOUND.wrapping_add(block_bound(size))
+}
+
+/// Stride for spreading symbols through a power-of-two table.
+pub const fn table_step(table_size: usize) -> usize {
+    (table_size >> 1) + (table_size >> 3) + 3
+}
 
 /// Indexed by symbol through the actual maximum. A -1 count reserves one
 /// low-probability slot; the sum of absolute counts must equal `1 << table_log`.
@@ -22,84 +55,633 @@ pub enum Distribution {
     Normalized(NormalizedCounts),
 }
 
-pub fn optimal_table_log(_max_log: u8, _src_len: usize, _max_symbol: u8) -> Result<u8> {
-    todo!()
+fn min_table_log(src_len: u32, max_symbol: u8) -> u8 {
+    let src_bits = src_len.ilog2() + 1;
+    let symbol_bits = max_symbol.checked_ilog2().unwrap_or(0) + 2;
+    src_bits.min(symbol_bits) as u8
 }
 
+pub(crate) fn optimal_table_log_internal(
+    max_log: u8,
+    src_len: usize,
+    max_symbol: u8,
+    minus: u32,
+) -> Result<u8> {
+    if src_len <= 1 {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let min_log_len = src_len as u32;
+    let cap_len = (src_len - 1) as u32;
+    if min_log_len == 0 || cap_len == 0 {
+        return Err(CodecError::WrongSourceSize);
+    }
+
+    let max_log = if max_log == 0 {
+        DEFAULT_TABLE_LOG
+    } else {
+        max_log
+    };
+    // For tiny inputs the reference's unsigned subtraction leaves the cap alone.
+    let src_cap = cap_len.ilog2().wrapping_sub(minus);
+    Ok((u32::from(max_log).min(src_cap) as u8)
+        .max(min_table_log(min_log_len, max_symbol))
+        .clamp(MIN_TABLE_LOG, MAX_TABLE_LOG))
+}
+
+pub fn optimal_table_log(max_log: u8, src_len: usize, max_symbol: u8) -> Result<u8> {
+    optimal_table_log_internal(max_log, src_len, max_symbol, 2)
+}
+
+/// Normalize over the alphabet declared by `counts`, omitting trailing zeros
+/// from the returned distribution.
 pub fn normalize_counts(
-    _counts: &[u32],
-    _table_log: u8,
-    _use_low_probability_count: bool,
+    counts: &[u32],
+    table_log: u8,
+    use_low_probability_count: bool,
 ) -> Result<Distribution> {
-    todo!()
+    let table_log = if table_log == 0 {
+        DEFAULT_TABLE_LOG
+    } else {
+        table_log
+    };
+    validate_encode_table_log(table_log)?;
+    if counts.len() > usize::from(MAX_SYMBOL_VALUE) + 1 {
+        return Err(CodecError::MaxSymbolValueTooLarge);
+    }
+    let last_nonzero = counts
+        .iter()
+        .rposition(|&count| count != 0)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let declared_max_symbol = (counts.len() - 1) as u8;
+    let total: u64 = counts.iter().map(|&count| u64::from(count)).sum();
+    let src_len = u32::try_from(total).map_err(|_| CodecError::WrongSourceSize)?;
+    if table_log < min_table_log(src_len, declared_max_symbol) {
+        return Err(CodecError::Generic);
+    }
+    if let Some(symbol) = counts.iter().position(|&count| count == src_len) {
+        return Ok(Distribution::Rle(symbol as u8));
+    }
+
+    const ROUND_TO_BEAT: [u64; 8] = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000];
+    let low_probability = if use_low_probability_count { -1 } else { 1 };
+    let scale = 62 - table_log;
+    let step = (1u64 << 62) / total;
+    let rounding_step = 1u64 << (scale - 20);
+    let low_threshold = total >> table_log;
+    let mut remaining = 1i32 << table_log;
+    let mut largest = 0;
+    let mut largest_probability = 0;
+    let mut normalized = vec![0; counts.len()];
+
+    for (symbol, (&count, weight)) in counts.iter().zip(&mut normalized).enumerate() {
+        let count = u64::from(count);
+        if count == 0 {
+            continue;
+        }
+        if count <= low_threshold {
+            *weight = low_probability;
+            remaining -= 1;
+            continue;
+        }
+
+        let scaled = count * step;
+        let mut probability = scaled >> scale;
+        if probability < ROUND_TO_BEAT.len() as u64 {
+            let remainder = scaled - (probability << scale);
+            probability +=
+                u64::from(remainder > rounding_step * ROUND_TO_BEAT[probability as usize]);
+        }
+        let probability = probability as i16;
+        if probability > largest_probability {
+            largest = symbol;
+            largest_probability = probability;
+        }
+        *weight = probability;
+        remaining -= i32::from(probability);
+    }
+
+    if -remaining >= i32::from(normalized[largest] >> 1) {
+        normalize_secondary(&mut normalized, counts, table_log, total, low_probability)?;
+    } else {
+        normalized[largest] += remaining as i16;
+    }
+    normalized.truncate(last_nonzero + 1);
+    Ok(Distribution::Normalized(NormalizedCounts {
+        table_log,
+        counts: normalized,
+    }))
+}
+
+fn normalize_secondary(
+    normalized: &mut [i16],
+    counts: &[u32],
+    table_log: u8,
+    mut total: u64,
+    low_probability: i16,
+) -> Result<()> {
+    const UNASSIGNED: i16 = -2;
+    let table_size = 1u32 << table_log;
+    let low_threshold = total >> table_log;
+    let mut low_one = (total * 3) >> (table_log + 1);
+    let mut distributed = 0;
+    for (&count, weight) in counts.iter().zip(normalized.iter_mut()) {
+        let count = u64::from(count);
+        *weight = if count == 0 {
+            0
+        } else if count <= low_threshold {
+            low_probability
+        } else if count <= low_one {
+            1
+        } else {
+            UNASSIGNED
+        };
+        if matches!(*weight, -1 | 1) {
+            distributed += 1;
+            total -= count;
+        }
+    }
+
+    let mut remaining = table_size - distributed;
+    if remaining == 0 {
+        return Ok(());
+    }
+    if total / u64::from(remaining) > low_one {
+        low_one = (total * 3) / (u64::from(remaining) * 2);
+        for (&count, weight) in counts.iter().zip(normalized.iter_mut()) {
+            if *weight == UNASSIGNED && u64::from(count) <= low_one {
+                *weight = 1;
+                distributed += 1;
+                total -= u64::from(count);
+            }
+        }
+        remaining = table_size - distributed;
+    }
+
+    if distributed as usize == counts.len() {
+        let mut largest = 0;
+        for (symbol, &count) in counts.iter().enumerate().skip(1) {
+            if count > counts[largest] {
+                largest = symbol;
+            }
+        }
+        normalized[largest] += remaining as i16;
+    } else if total == 0 {
+        while remaining != 0 {
+            for weight in normalized.iter_mut().filter(|weight| **weight > 0) {
+                *weight += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    } else {
+        let scale = 62 - table_log;
+        let midpoint = (1u64 << (scale - 1)) - 1;
+        let step = (((1u64 << scale) * u64::from(remaining)) + midpoint) / total;
+        let mut position = midpoint;
+        for (&count, weight) in counts.iter().zip(normalized) {
+            if *weight == UNASSIGNED {
+                let end = position + u64::from(count) * step;
+                let assigned = (end >> scale) - (position >> scale);
+                if assigned == 0 {
+                    return Err(CodecError::Generic);
+                }
+                *weight = assigned as i16;
+                position = end;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_encode_table_log(table_log: u8) -> Result<()> {
+    match table_log {
+        MIN_TABLE_LOG..=MAX_TABLE_LOG => Ok(()),
+        ..MIN_TABLE_LOG => Err(CodecError::Generic),
+        _ => Err(CodecError::TableLogTooLarge),
+    }
 }
 
 /// Return the distribution and the exact number of header bytes consumed.
+///
+/// A count or zero-run field that extends past `src` returns
+/// [`CodecError::CorruptionDetected`]. Unlike the C reader, this reader does
+/// not wrap the bit offset in the final window and reuse already-read bits.
 pub fn read_ncount(
-    _src: &[u8],
-    _max_symbol: u8,
-    _max_table_log: u8,
+    src: &[u8],
+    max_symbol: u8,
+    max_table_log: u8,
 ) -> Result<(NormalizedCounts, usize)> {
-    todo!()
+    let first = *src.first().ok_or(CodecError::CorruptionDetected)?;
+    let table_log = (first & 0x0f) + MIN_TABLE_LOG;
+    if table_log > ABSOLUTE_MAX_TABLE_LOG {
+        return Err(CodecError::TableLogTooLarge);
+    }
+
+    // Pad lookahead only; the selected field must fit in the actual input.
+    let peek = |position: usize| {
+        let mut word = [0; 4];
+        for (byte, input) in word.iter_mut().zip(src.iter().skip(position / 8)) {
+            *byte = *input;
+        }
+        u32::from_le_bytes(word) >> (position % 8)
+    };
+
+    let symbol_limit = usize::from(max_symbol) + 1;
+    let mut counts = Vec::with_capacity(symbol_limit);
+    let mut position: usize = 4;
+    let mut threshold = 1u32 << table_log;
+    let mut remaining = threshold + 1;
+    let mut previous_zero = false;
+
+    while remaining > 1 {
+        if previous_zero {
+            // A two-bit 3 continues the run; 0 through 2 terminate it.
+            let mut end = counts.len();
+            loop {
+                let repeat = peek(position) & 3;
+                position += 2;
+                end += repeat as usize;
+                if position.div_ceil(8) > src.len() || end >= symbol_limit {
+                    return Err(CodecError::CorruptionDetected);
+                }
+                if repeat != 3 {
+                    break;
+                }
+            }
+            counts.resize(end, 0);
+        }
+        if counts.len() == symbol_limit {
+            return Err(CodecError::CorruptionDetected);
+        }
+
+        let bits = peek(position);
+        let cutoff = 2 * threshold - 1 - remaining;
+        let low = bits & (threshold - 1);
+        let width = threshold.ilog2() as usize;
+        let encoded_count = if low < cutoff {
+            position += width;
+            low
+        } else {
+            position += width + 1;
+            let wide = bits & (2 * threshold - 1);
+            if wide >= threshold {
+                wide - cutoff
+            } else {
+                wide
+            }
+        };
+        if position.div_ceil(8) > src.len() {
+            return Err(CodecError::CorruptionDetected);
+        }
+
+        // The encoded value is count + 1, and -1 consumes one table slot.
+        remaining -= encoded_count.abs_diff(1);
+        counts.push((encoded_count as i32 - 1) as i16);
+        previous_zero = encoded_count == 1;
+        if remaining > 1 && remaining < threshold {
+            threshold = 1 << remaining.ilog2();
+        }
+    }
+
+    if table_log > max_table_log {
+        return Err(CodecError::TableLogTooLarge);
+    }
+    Ok((NormalizedCounts { table_log, counts }, position.div_ceil(8)))
 }
 
-pub fn write_ncount(_counts: &NormalizedCounts, _dst: &mut [u8]) -> Result<usize> {
-    todo!()
+/// Capacity sufficient to write an NCount header, including the final word.
+pub const fn ncount_write_bound(max_symbol: u8, table_log: u8) -> usize {
+    if max_symbol == 0 {
+        NCOUNT_BOUND
+    } else {
+        (((max_symbol as usize + 1) * table_log as usize + 6) / 8) + 3
+    }
+}
+
+pub fn write_ncount(counts: &NormalizedCounts, dst: &mut [u8]) -> Result<usize> {
+    validate_encode_table_log(counts.table_log)?;
+    if counts.counts.len() > usize::from(MAX_SYMBOL_VALUE) + 1 {
+        return Err(CodecError::MaxSymbolValueTooLarge);
+    }
+    write_ncount_generic(counts, &mut ByteWriter::new(dst))
+}
+
+fn write_ncount_generic(counts: &NormalizedCounts, out: &mut ByteWriter<'_>) -> Result<usize> {
+    let mut pending = u32::from(counts.table_log - MIN_TABLE_LOG);
+    let mut pending_bits = 4;
+    let mut threshold = 1i32 << counts.table_log;
+    let mut remaining = threshold + 1;
+    let mut width = u32::from(counts.table_log) + 1;
+    let mut symbols = counts.counts.iter();
+    let mut previous_zero = false;
+    let mut flush_word = |pending: &mut u32| -> Result<()> {
+        out.write(&(*pending as u16).to_le_bytes())?;
+        *pending >>= 16;
+        Ok(())
+    };
+
+    while remaining > 1 {
+        let count = if previous_zero {
+            let mut run = 0;
+            let mut next = symbols.next();
+            while next == Some(&0) {
+                run += 1;
+                next = symbols.next();
+            }
+            let Some(&next) = next else {
+                break;
+            };
+            for _ in 0..run / 24 {
+                pending |= 0xffff << pending_bits;
+                flush_word(&mut pending)?;
+            }
+            run %= 24;
+            for _ in 0..run / 3 {
+                pending |= 3 << pending_bits;
+                pending_bits += 2;
+            }
+            pending |= ((run % 3) as u32) << pending_bits;
+            pending_bits += 2;
+            if pending_bits > 16 {
+                flush_word(&mut pending)?;
+                pending_bits -= 16;
+            }
+            next
+        } else if let Some(&next) = symbols.next() {
+            next
+        } else {
+            break;
+        };
+
+        let count = i32::from(count);
+        let cutoff = 2 * threshold - 1 - remaining;
+        remaining -= count.abs();
+        if count < -1 || remaining < 1 {
+            return Err(CodecError::Generic);
+        }
+        let mut encoded = count + 1;
+        if encoded >= threshold {
+            encoded += cutoff;
+        }
+        pending |= (encoded as u32) << pending_bits;
+        pending_bits += width - u32::from(encoded < cutoff);
+        previous_zero = encoded == 1;
+        while remaining < threshold {
+            threshold >>= 1;
+            width -= 1;
+        }
+        if pending_bits > 16 {
+            flush_word(&mut pending)?;
+            pending_bits -= 16;
+        }
+    }
+
+    if remaining != 1 {
+        return Err(CodecError::Generic);
+    }
+    // The reference requires a full final word even if it reports one byte.
+    let written = out.position() + pending_bits.div_ceil(8) as usize;
+    out.write(&(pending as u16).to_le_bytes())?;
+    Ok(written)
 }
 
 #[derive(Clone, Debug)]
 pub struct EncodeTable {
-    _private: (),
+    table_log: u8,
+    states: Vec<u16>,
+    transforms: Vec<Option<SymbolTransform>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SymbolTransform {
+    delta_find_state: i32,
+    delta_nb_bits: u32,
+    first_state_index: u16,
+}
+
+impl SymbolTransform {
+    fn next_state(self, states: &[u16], value: u32, width: u8) -> u32 {
+        let index = (value >> width) as i32 + self.delta_find_state;
+        u32::from(states[index as usize])
+    }
 }
 
 impl EncodeTable {
-    pub fn from_counts(_counts: &NormalizedCounts) -> Result<Self> {
-        todo!()
+    pub fn from_counts(counts: &NormalizedCounts) -> Result<Self> {
+        let NormalizedCounts { table_log, counts } = counts;
+        let table_log = *table_log;
+        if table_log > ABSOLUTE_MAX_TABLE_LOG {
+            return Err(CodecError::TableLogTooLarge);
+        }
+        let table_size = 1 << table_log;
+        let step = table_step(table_size);
+        // Prepared tables need a full-cycle stride, independently of NCount.
+        if table_size < 2 || step & 1 == 0 {
+            return Err(CodecError::Generic);
+        }
+        if counts.len() > usize::from(MAX_SYMBOL_VALUE) + 1 {
+            return Err(CodecError::MaxSymbolValueTooLarge);
+        }
+
+        let mut table_symbols = vec![0u8; table_size];
+        let mut cumulative = [0; MAX_SYMBOL_VALUE as usize + 1];
+        let mut transforms = Vec::with_capacity(counts.len());
+        let mut unreserved = table_size;
+        let mut total = 0;
+        for (symbol, &count) in counts.iter().enumerate() {
+            let frequency = u32::from(count.unsigned_abs());
+            if count < -1 || total + frequency as usize > table_size {
+                return Err(CodecError::Generic);
+            }
+            cumulative[symbol] = total;
+            if count == -1 {
+                unreserved -= 1;
+                table_symbols[unreserved] = symbol as u8;
+            }
+            let transform = if frequency == 0 {
+                None
+            } else {
+                let width = if frequency == 1 {
+                    u32::from(table_log)
+                } else {
+                    u32::from(table_log) - (frequency - 1).ilog2()
+                };
+                Some(SymbolTransform {
+                    delta_find_state: total as i32 - frequency as i32,
+                    delta_nb_bits: (width << 16) - (frequency << width),
+                    first_state_index: total as u16,
+                })
+            };
+            transforms.push(transform);
+            total += frequency as usize;
+        }
+        if total != table_size {
+            return Err(CodecError::Generic);
+        }
+
+        let mask = table_size - 1;
+        let mut position = 0;
+        // The scalar stride covers the whole table, skipping its reserved tail.
+        for (symbol, &count) in counts.iter().enumerate() {
+            for _ in 0..count {
+                table_symbols[position] = symbol as u8;
+                loop {
+                    position = (position + step) & mask;
+                    if position < unreserved {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut states = vec![0; table_size];
+        for (state, symbol) in table_symbols.into_iter().enumerate() {
+            let index = &mut cumulative[usize::from(symbol)];
+            states[*index] = (table_size + state) as u16;
+            *index += 1;
+        }
+        Ok(Self {
+            table_log,
+            states,
+            transforms,
+        })
     }
 
-    pub fn rle(_symbol: u8) -> Self {
-        todo!()
+    pub fn rle(symbol: u8) -> Self {
+        let mut transforms = vec![None; usize::from(symbol) + 1];
+        transforms[usize::from(symbol)] = Some(SymbolTransform {
+            delta_find_state: 0,
+            delta_nb_bits: 0,
+            first_state_index: 0,
+        });
+        Self {
+            table_log: 0,
+            states: vec![0, 0],
+            transforms,
+        }
+    }
+
+    fn transform(&self, symbol: u8) -> Option<SymbolTransform> {
+        self.transforms.get(usize::from(symbol)).copied().flatten()
     }
 
     /// None means the symbol cannot be encoded by this table.
-    pub fn max_bits(&self, _symbol: u8) -> Option<u8> {
-        todo!()
+    pub fn max_bits(&self, symbol: u8) -> Option<u8> {
+        let transform = self.transform(symbol)?;
+        Some(transform.delta_nb_bits.div_ceil(1 << 16) as u8)
     }
 
     /// Fixed-point cost with `accuracy_log` fractional bits; None if absent.
-    pub fn bit_cost(&self, _symbol: u8, _accuracy_log: u8) -> Result<Option<u32>> {
-        todo!()
+    pub fn bit_cost(&self, symbol: u8, accuracy_log: u8) -> Result<Option<u32>> {
+        if accuracy_log >= 31 - self.table_log {
+            return Err(CodecError::ParameterOutOfBounds);
+        }
+        let Some(transform) = self.transform(symbol) else {
+            return Ok(None);
+        };
+        if self.table_log == 0 {
+            return Ok(Some(0));
+        }
+        let upper_bits = (transform.delta_nb_bits >> 16) + 1;
+        let threshold = upper_bits << 16;
+        let distance = threshold - (transform.delta_nb_bits + (1 << self.table_log));
+        let fraction = (distance << accuracy_log) >> self.table_log;
+        Ok(Some((upper_bits << accuracy_log) - fraction))
     }
 
     /// The last symbol in decoding order seeds the state without emitting bits.
-    pub fn start(&self, _last_symbol: u8) -> Result<EncodeState<'_>> {
-        todo!()
+    pub fn start(&self, last_symbol: u8) -> Result<EncodeState<'_>> {
+        let transform = self
+            .transform(last_symbol)
+            .ok_or(CodecError::ParameterOutOfBounds)?;
+        Ok(EncodeState {
+            table: self,
+            value: u32::from(self.states[usize::from(transform.first_state_index)]),
+        })
+    }
+
+    /// Begin a state without seeding it with a symbol.
+    pub fn start_unseeded(&self) -> EncodeState<'_> {
+        EncodeState {
+            table: self,
+            value: 1 << self.table_log,
+        }
     }
 
     /// Two-state payload only (no NCount); None if no payload could be stored.
-    pub fn encode_payload(&self, _src: &[u8], _dst: &mut [u8]) -> Result<Option<usize>> {
-        todo!()
+    pub fn encode_payload(&self, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>> {
+        if src.len() <= 2 || dst.len() <= std::mem::size_of::<usize>() {
+            return Ok(None);
+        }
+        match self.encode_payload_inner(src, dst) {
+            Ok(written) => Ok(Some(written)),
+            Err(CodecError::DestinationTooSmall) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn encode_payload_inner(&self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        let mut bits = BitWriter::new(dst);
+        let [prefix @ .., penultimate, last] = src else {
+            return Err(CodecError::WrongSourceSize);
+        };
+        let (mut state1, mut state2, pairs) = if src.len() & 1 == 0 {
+            (self.start(*penultimate)?, self.start(*last)?, prefix)
+        } else {
+            let (symbol, rest) = prefix.split_last().ok_or(CodecError::WrongSourceSize)?;
+            let mut state1 = self.start(*last)?;
+            let state2 = self.start(*penultimate)?;
+            state1.encode_symbol(*symbol, &mut bits)?;
+            (state1, state2, rest)
+        };
+        // The writer drains complete bytes as fields arrive, so no word-size
+        // batching or separate fast flush is needed to preserve the bit order.
+        for pair in pairs.rchunks_exact(2) {
+            state2.encode_symbol(pair[1], &mut bits)?;
+            state1.encode_symbol(pair[0], &mut bits)?;
+        }
+        state2.flush(&mut bits)?;
+        state1.flush(&mut bits)?;
+        bits.finish()
     }
 }
 
 #[derive(Debug)]
 pub struct EncodeState<'table> {
-    _table: &'table EncodeTable,
+    table: &'table EncodeTable,
+    value: u32,
 }
 
 impl EncodeState<'_> {
-    pub fn encode_symbol(&mut self, _symbol: u8, _bits: &mut BitWriter<'_>) -> Result<()> {
-        todo!()
+    pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
+        let transform = self
+            .table
+            .transform(symbol)
+            .ok_or(CodecError::ParameterOutOfBounds)?;
+        let width = ((self.value + transform.delta_nb_bits) >> 16) as u8;
+        bits.write_bits(u64::from(self.value), width)?;
+        self.value = transform.next_state(&self.table.states, self.value, width);
+        Ok(())
     }
 
-    pub fn flush(self, _bits: &mut BitWriter<'_>) -> Result<()> {
-        todo!()
+    pub fn flush(self, bits: &mut BitWriter<'_>) -> Result<()> {
+        bits.write_bits(u64::from(self.value), self.table.table_log)
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct DecodeTable {
-    _private: (),
+    table_log: u8,
+    entries: Vec<DecodeEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DecodeEntry {
+    new_state: u16,
+    symbol: u8,
+    nb_bits: u8,
 }
 
 impl DecodeTable {
@@ -107,32 +689,383 @@ impl DecodeTable {
         todo!()
     }
 
-    pub fn rle(_symbol: u8) -> Self {
-        todo!()
+    pub fn rle(symbol: u8) -> Self {
+        Self {
+            table_log: 0,
+            entries: vec![DecodeEntry {
+                new_state: 0,
+                symbol,
+                nb_bits: 0,
+            }],
+        }
     }
 
-    pub fn start(&self, _bits: &mut ReverseBitReader<'_>) -> Result<DecodeState<'_>> {
-        todo!()
+    pub fn start(&self, bits: &mut ReverseBitReader<'_>) -> Result<DecodeState<'_>> {
+        Ok(DecodeState {
+            table: self,
+            state: bits.read_bits(self.table_log)? as usize,
+        })
     }
 }
 
 #[derive(Debug)]
 pub struct DecodeState<'table> {
-    _table: &'table DecodeTable,
+    table: &'table DecodeTable,
+    state: usize,
 }
 
 impl DecodeState<'_> {
     /// Inspection does not advance the state or consume any extra value bits.
     pub fn symbol(&self) -> u8 {
-        todo!()
+        self.table.entries[self.state].symbol
     }
 
-    pub fn advance(&mut self, _bits: &mut ReverseBitReader<'_>) -> Result<()> {
-        todo!()
+    pub fn advance(&mut self, bits: &mut ReverseBitReader<'_>) -> Result<()> {
+        let entry = self.table.entries[self.state];
+        let low_bits = bits.read_bits(entry.nb_bits)? as usize;
+        self.state = usize::from(entry.new_state) + low_bits;
+        Ok(())
+    }
+
+    /// Test the terminal state independently of the bit reader.
+    pub fn is_finished(&self) -> bool {
+        self.state == 0
     }
 }
 
 /// Decode an NCount header followed by its two-state payload into bounded output.
 pub fn decompress(_src: &[u8], _dst: &mut [u8], _max_table_log: u8) -> Result<usize> {
     todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_keeps_rare_counts_and_redistributes_overfilled_tables() {
+        assert_eq!(
+            normalize_counts(&[100, 25, 1, 0], 5, true),
+            Ok(Distribution::Normalized(NormalizedCounts {
+                table_log: 5,
+                counts: vec![25, 6, -1],
+            }))
+        );
+        let mut skewed = [1; 16];
+        skewed[..2].fill(1000);
+        let mut expected = vec![1; 16];
+        expected[..2].fill(9);
+        assert_eq!(
+            normalize_counts(&skewed, 5, false),
+            Ok(Distribution::Normalized(NormalizedCounts {
+                table_log: 5,
+                counts: expected,
+            }))
+        );
+        assert_eq!(
+            normalize_counts(&[0, 100], 0, true),
+            Ok(Distribution::Rle(1))
+        );
+        assert_eq!(optimal_table_log(0, 3, 2), Ok(DEFAULT_TABLE_LOG));
+        assert_eq!(optimal_table_log(5, 65, 255), Ok(7));
+    }
+
+    #[test]
+    fn normalization_uses_the_declared_alphabet_before_trimming() {
+        let mut counts = [1; 23];
+        counts[22] = 0;
+        let mut expected = vec![1; 22];
+        expected[..10].fill(2);
+        assert_eq!(
+            normalize_counts(&counts, 5, true),
+            Ok(Distribution::Normalized(NormalizedCounts {
+                table_log: 5,
+                counts: expected,
+            }))
+        );
+
+        let mut wide = [0; 33];
+        wide[..2].copy_from_slice(&[40, 24]);
+        assert!(normalize_counts(&wide[..2], 5, false).is_ok());
+        assert_eq!(normalize_counts(&wide, 5, false), Err(CodecError::Generic));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn table_log_selection_narrows_both_source_lengths() {
+        let wrap = 1usize << 32;
+        assert_eq!(optimal_table_log(12, wrap + 65, 255), Ok(7));
+        for size in [wrap, wrap + 1] {
+            assert_eq!(
+                optimal_table_log(12, size, 255),
+                Err(CodecError::WrongSourceSize)
+            );
+        }
+    }
+
+    #[test]
+    fn write_ncount_packs_zero_runs_and_requires_final_word_space() {
+        let mut counts = vec![0; 37];
+        counts.extend([31, -1]);
+        let counts = NormalizedCounts {
+            table_log: 5,
+            counts,
+        };
+        let mut dst = vec![0; ncount_write_bound(38, 5)];
+        assert_eq!(write_ncount(&counts, &mut dst), Ok(6));
+        assert_eq!(&dst[..6], &[0x10, 0xfe, 0xff, 0xff, 0xf1, 0x01]);
+
+        let counts = NormalizedCounts {
+            table_log: 5,
+            counts: vec![8; 4],
+        };
+        assert_eq!(
+            write_ncount(&counts, &mut dst[..3]),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(write_ncount(&counts, &mut dst[..4]), Ok(3));
+        assert_eq!(&dst[..3], &[0x90, 0x52, 0x3e]);
+    }
+
+    #[test]
+    fn encode_payload_interleaves_odd_and_even_inputs() {
+        let table = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![16, 16, 0],
+        })
+        .unwrap();
+        let mut dst = [0; 32];
+        for (src, expected) in [
+            (&[0, 1, 0, 1, 1, 0][..], [0x4e, 0x40]),
+            (&[0, 1, 0, 1, 1][..], [0x27, 0x20]),
+        ] {
+            assert_eq!(table.encode_payload(src, &mut dst), Ok(Some(2)));
+            assert_eq!(&dst[..2], &expected);
+            assert_eq!(
+                table.encode_payload(src, &mut dst[..std::mem::size_of::<usize>() + 1]),
+                Ok(None)
+            );
+        }
+        assert_eq!(table.encode_payload(&[0, 1], &mut dst), Ok(None));
+        assert_eq!(
+            table.encode_payload(&[0, 1, 2], &mut dst),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn encode_table_reserves_the_tail_in_symbol_order() {
+        let table = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![-1, 0, 30, -1],
+        })
+        .unwrap();
+        assert_eq!(table.start(0).unwrap().value, 63);
+        assert_eq!(table.start(3).unwrap().value, 62);
+        assert_eq!(table.max_bits(1), None);
+        assert!(EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![10, 12],
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn prepared_encode_tables_can_exceed_the_ncount_write_limit() {
+        let counts = NormalizedCounts {
+            table_log: 13,
+            counts: vec![4096, 4096],
+        };
+        let table = EncodeTable::from_counts(&counts).unwrap();
+        assert_eq!(table.start(0).unwrap().value, 8192);
+        assert_eq!(table.start(1).unwrap().value, 8193);
+        assert_eq!(
+            write_ncount(&counts, &mut [0; 16]),
+            Err(CodecError::TableLogTooLarge)
+        );
+    }
+
+    #[test]
+    fn prepared_encode_tables_seed_both_symbols_at_log_15() {
+        let balanced = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 15,
+            counts: vec![16384, 16384],
+        })
+        .unwrap();
+        assert_eq!(balanced.start(0).unwrap().value, 32768);
+        assert_eq!(balanced.start(1).unwrap().value, 32769);
+        let mut dst = [0; 16];
+        assert_eq!(balanced.encode_payload(&[0, 1, 0], &mut dst), Ok(Some(4)));
+        assert_eq!(&dst[..4], &[0x02, 0x00, 0x00, 0x80]);
+
+        let skewed = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 15,
+            counts: vec![24576, 8192],
+        })
+        .unwrap();
+        assert_eq!(skewed.start(0).unwrap().value, 32768);
+        assert_eq!(skewed.start(1).unwrap().value, 32772);
+    }
+
+    #[test]
+    fn prepared_encode_tables_use_full_cycle_strides_below_the_ncount_minimum() {
+        for (table_log, frequency, seeds) in [(2, 2, [4, 6]), (4, 8, [16, 18])] {
+            let counts = NormalizedCounts {
+                table_log,
+                counts: vec![frequency; 2],
+            };
+            let table = EncodeTable::from_counts(&counts).unwrap();
+            assert_eq!(table.start(0).unwrap().value, seeds[0]);
+            assert_eq!(table.start(1).unwrap().value, seeds[1]);
+            assert_eq!(
+                write_ncount(&counts, &mut [0; 16]),
+                Err(CodecError::Generic)
+            );
+        }
+        for table_log in [0, 1, 3] {
+            let counts = NormalizedCounts {
+                table_log,
+                counts: vec![1; 1 << table_log],
+            };
+            assert_eq!(
+                EncodeTable::from_counts(&counts).unwrap_err(),
+                CodecError::Generic
+            );
+        }
+    }
+
+    #[test]
+    fn read_ncount_preserves_rare_symbols_and_consumed_length() {
+        let expected = NormalizedCounts {
+            table_log: 5,
+            counts: vec![31, -1],
+        };
+        for input in [&[0xe0, 0x03][..], &[0xe0, 0xfb, 1, 2, 3, 4, 5, 6][..]] {
+            assert_eq!(read_ncount(input, 255, 5), Ok((expected.clone(), 2)));
+        }
+    }
+
+    #[test]
+    fn read_ncount_expands_zero_runs_and_enforces_bounds() {
+        // One zero, twelve three-zero extensions, then counts 31 and -1.
+        let input = [0x10, 0xfe, 0xff, 0xff, 0xf1, 0x01];
+        let mut counts = vec![0; 37];
+        counts.extend([31, -1]);
+        let expected = NormalizedCounts {
+            table_log: 5,
+            counts,
+        };
+        assert_eq!(read_ncount(&input, 38, 5), Ok((expected, 6)));
+        for prefix in 0..input.len() {
+            assert_eq!(
+                read_ncount(&input[..prefix], 38, 5),
+                Err(CodecError::CorruptionDetected)
+            );
+        }
+        assert_eq!(
+            read_ncount(&input, 36, 5),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert_eq!(
+            read_ncount(&input, 38, 4),
+            Err(CodecError::TableLogTooLarge)
+        );
+        assert_eq!(
+            read_ncount(&[0x0b], 255, 15),
+            Err(CodecError::TableLogTooLarge)
+        );
+    }
+
+    #[test]
+    fn a_single_slot_symbol_seeds_and_transitions_in_reverse_bit_order() {
+        // In the distribution [31, -1], symbol 1 occupies only the last slot.
+        let encode_table = EncodeTable {
+            table_log: 5,
+            states: (32..64).collect(),
+            transforms: vec![
+                Some(SymbolTransform {
+                    delta_find_state: -31,
+                    delta_nb_bits: (1 << 16) - 62,
+                    first_state_index: 0,
+                }),
+                Some(SymbolTransform {
+                    delta_find_state: 30,
+                    delta_nb_bits: (5 << 16) - 32,
+                    first_state_index: 31,
+                }),
+            ],
+        };
+        assert_eq!(encode_table.max_bits(1), Some(5));
+        assert_eq!(encode_table.bit_cost(1, 8), Ok(Some(5 << 8)));
+        assert_eq!(encode_table.bit_cost(0, 8), Ok(Some(16)));
+        assert_eq!(encode_table.bit_cost(2, 8), Ok(None));
+
+        let mut output = [0; 16];
+        let mut writer = BitWriter::new(&mut output);
+        let mut state = encode_table.start(1).unwrap();
+        state.encode_symbol(1, &mut writer).unwrap();
+        state.flush(&mut writer).unwrap();
+        let written = writer.finish().unwrap();
+        assert_eq!(&output[..written], &[0xff, 0x07]);
+
+        let decode_table = DecodeTable {
+            table_log: 5,
+            entries: (0..32)
+                .map(|state| match state {
+                    0 => DecodeEntry {
+                        new_state: 30,
+                        symbol: 0,
+                        nb_bits: 1,
+                    },
+                    31 => DecodeEntry {
+                        new_state: 0,
+                        symbol: 1,
+                        nb_bits: 5,
+                    },
+                    _ => DecodeEntry {
+                        new_state: state - 1,
+                        symbol: 0,
+                        nb_bits: 0,
+                    },
+                })
+                .collect(),
+        };
+        let mut reader = ReverseBitReader::new(&output[..written]).unwrap();
+        let mut state = decode_table.start(&mut reader).unwrap();
+        assert_eq!(state.symbol(), 1);
+        assert_eq!(reader.remaining_bits(), 5);
+        state.advance(&mut reader).unwrap();
+        assert_eq!(state.symbol(), 1);
+        assert_eq!(reader.remaining_bits(), 0);
+        assert!(!state.is_finished());
+        assert_eq!(
+            state.advance(&mut reader),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn rle_states_do_not_consume_or_emit_bits() {
+        let encode_table = EncodeTable::rle(255);
+        assert_eq!(encode_table.bit_cost(255, 8), Ok(Some(0)));
+        assert_eq!(encode_table.start(255).unwrap().value, 0);
+        assert_eq!(encode_table.max_bits(254), None);
+        assert!(encode_table.start(254).is_err());
+
+        let mut output = [0; 16];
+        let mut writer = BitWriter::new(&mut output);
+        let mut state = encode_table.start_unseeded();
+        state.encode_symbol(255, &mut writer).unwrap();
+        state.flush(&mut writer).unwrap();
+        assert_eq!(writer.finish(), Ok(1));
+        assert_eq!(output[0], 1);
+
+        let decode_table = DecodeTable::rle(255);
+        let mut reader = ReverseBitReader::new(&output[..1]).unwrap();
+        let mut state = decode_table.start(&mut reader).unwrap();
+        state.advance(&mut reader).unwrap();
+        assert_eq!(state.symbol(), 255);
+        assert!(state.is_finished());
+        assert_eq!(reader.remaining_bits(), 0);
+    }
 }

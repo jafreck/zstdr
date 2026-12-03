@@ -30,8 +30,18 @@ pub fn xxh32(src: &[u8], seed: u32) -> u32 {
     Xxh32::finalize(hash.wrapping_add(src.len() as u32), tail)
 }
 
-pub fn xxh64(_src: &[u8], _seed: u64) -> u64 {
-    todo!()
+pub fn xxh64(src: &[u8], seed: u64) -> u64 {
+    let (stripes, tail) = src.as_chunks::<32>();
+    let hash = if stripes.is_empty() {
+        seed.wrapping_add(Xxh64::PRIME5)
+    } else {
+        let mut lanes = Xxh64::initial_lanes(seed);
+        for stripe in stripes {
+            Xxh64::accumulate(&mut lanes, stripe);
+        }
+        Xxh64::combine_lanes(lanes)
+    };
+    Xxh64::finalize(hash.wrapping_add(src.len() as u64), tail)
 }
 
 /// Big-endian bytes of an XXH32 digest.
@@ -47,6 +57,14 @@ pub fn xxh32_hash_from_canonical(canonical: Xxh32Canonical) -> u32 {
 
 /// Big-endian bytes of an XXH64 digest.
 pub type Xxh64Canonical = [u8; 8];
+
+pub fn xxh64_canonical_from_hash(hash: u64) -> Xxh64Canonical {
+    hash.to_be_bytes()
+}
+
+pub fn xxh64_hash_from_canonical(canonical: Xxh64Canonical) -> u64 {
+    u64::from_be_bytes(canonical)
+}
 
 #[allow(dead_code, reason = "Used by the later canonical decoder")]
 fn read_be32(bytes: [u8; 4]) -> u32 {
@@ -191,12 +209,7 @@ impl Xxh64 {
     pub fn new(seed: u64) -> Self {
         Self {
             total_len: 0,
-            v: [
-                seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
-                seed.wrapping_add(Self::PRIME2),
-                seed,
-                seed.wrapping_sub(Self::PRIME1),
-            ],
+            v: Self::initial_lanes(seed),
             mem64: [0; 32],
             memsize: 0,
         }
@@ -231,25 +244,44 @@ impl Xxh64 {
     }
 
     pub fn digest(&self) -> u64 {
-        let [v1, v2, v3, v4] = self.v;
-        let mut hash = if self.total_len >= 32 {
-            let mut merged = v1
-                .rotate_left(1)
-                .wrapping_add(v2.rotate_left(7))
-                .wrapping_add(v3.rotate_left(12))
-                .wrapping_add(v4.rotate_left(18));
-            for lane in self.v {
-                merged = (merged ^ Self::round(0, lane))
-                    .wrapping_mul(Self::PRIME1)
-                    .wrapping_add(Self::PRIME4);
-            }
-            merged
+        let hash = if self.total_len >= 32 {
+            Self::combine_lanes(self.v)
         } else {
-            v3.wrapping_add(Self::PRIME5)
+            self.v[2].wrapping_add(Self::PRIME5)
         };
-        hash = hash.wrapping_add(self.total_len);
+        Self::finalize(
+            hash.wrapping_add(self.total_len),
+            &self.mem64[..self.memsize],
+        )
+    }
 
-        let (words, mut tail) = self.mem64[..self.memsize].as_chunks::<8>();
+    fn initial_lanes(seed: u64) -> [u64; 4] {
+        [
+            seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
+            seed.wrapping_add(Self::PRIME2),
+            seed,
+            seed.wrapping_sub(Self::PRIME1),
+        ]
+    }
+
+    fn combine_lanes(lanes: [u64; 4]) -> u64 {
+        let [v1, v2, v3, v4] = lanes;
+        let hash = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        lanes.into_iter().fold(hash, Self::merge_round)
+    }
+
+    fn merge_round(hash: u64, lane: u64) -> u64 {
+        (hash ^ Self::round(0, lane))
+            .wrapping_mul(Self::PRIME1)
+            .wrapping_add(Self::PRIME4)
+    }
+
+    fn finalize(mut hash: u64, tail: &[u8]) -> u64 {
+        let (words, mut tail) = tail.as_chunks::<8>();
         for &word in words {
             hash = (hash ^ Self::round(0, u64::from_le_bytes(word)))
                 .rotate_left(27)
@@ -269,8 +301,12 @@ impl Xxh64 {
             hash = hash.rotate_left(11).wrapping_mul(Self::PRIME1);
         }
 
-        hash = (hash ^ (hash >> 33)).wrapping_mul(Self::PRIME2);
-        hash = (hash ^ (hash >> 29)).wrapping_mul(Self::PRIME3);
+        Self::avalanche(hash)
+    }
+
+    fn avalanche(hash: u64) -> u64 {
+        let hash = (hash ^ (hash >> 33)).wrapping_mul(Self::PRIME2);
+        let hash = (hash ^ (hash >> 29)).wrapping_mul(Self::PRIME3);
         hash ^ (hash >> 32)
     }
 
