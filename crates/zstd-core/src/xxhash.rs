@@ -1,5 +1,18 @@
 //! Scalar classic xxHash. Digests are numeric; canonical byte strings are
 //! big-endian. Frame checksums use the low 32 bits of seed-zero XXH64.
+//!
+//! The Rust module replaces the C implementation, namespace, and inline
+//! switches. As in the bundled Zstandard profile, XXH3 is not exposed.
+
+pub const XXH_VERSION_MAJOR: u32 = 0;
+pub const XXH_VERSION_MINOR: u32 = 8;
+pub const XXH_VERSION_RELEASE: u32 = 2;
+pub const XXH_VERSION_NUMBER: u32 =
+    XXH_VERSION_MAJOR * 10_000 + XXH_VERSION_MINOR * 100 + XXH_VERSION_RELEASE;
+
+pub const fn version_number() -> u32 {
+    XXH_VERSION_NUMBER
+}
 
 pub fn xxh32(_src: &[u8], _seed: u32) -> u32 {
     todo!()
@@ -9,48 +22,223 @@ pub fn xxh64(_src: &[u8], _seed: u64) -> u64 {
     todo!()
 }
 
+/// Big-endian bytes of an XXH32 digest.
+pub type Xxh32Canonical = [u8; 4];
+
+/// Big-endian bytes of an XXH64 digest.
+pub type Xxh64Canonical = [u8; 8];
+
 #[derive(Clone, Debug)]
 pub struct Xxh32 {
-    _private: (),
+    total_len_32: u32,
+    large_len: bool,
+    v: [u32; 4],
+    mem32: [u8; 16],
+    memsize: usize,
 }
 
 impl Xxh32 {
-    pub fn new(_seed: u32) -> Self {
-        todo!()
+    const PRIME1: u32 = 0x9E37_79B1;
+    const PRIME2: u32 = 0x85EB_CA77;
+    const PRIME3: u32 = 0xC2B2_AE3D;
+    const PRIME4: u32 = 0x27D4_EB2F;
+    const PRIME5: u32 = 0x1656_67B1;
+
+    pub fn new(seed: u32) -> Self {
+        Self {
+            total_len_32: 0,
+            large_len: false,
+            v: [
+                seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
+                seed.wrapping_add(Self::PRIME2),
+                seed,
+                seed.wrapping_sub(Self::PRIME1),
+            ],
+            mem32: [0; 16],
+            memsize: 0,
+        }
     }
 
-    pub fn reset(&mut self, _seed: u32) {
-        todo!()
+    pub fn reset(&mut self, seed: u32) {
+        *self = Self::new(seed);
     }
 
-    pub fn update(&mut self, _src: &[u8]) {
-        todo!()
+    pub fn update(&mut self, mut src: &[u8]) {
+        self.total_len_32 = self.total_len_32.wrapping_add(src.len() as u32);
+        self.large_len |= src.len() >= 16 || self.total_len_32 >= 16;
+
+        if self.memsize != 0 {
+            let count = src.len().min(self.mem32.len() - self.memsize);
+            let (head, rest) = src.split_at(count);
+            let end = self.memsize + count;
+            self.mem32[self.memsize..end].copy_from_slice(head);
+            if end < self.mem32.len() {
+                self.memsize = end;
+                return;
+            }
+            Self::accumulate(&mut self.v, &self.mem32);
+            src = rest;
+        }
+
+        let (stripes, tail) = src.as_chunks::<16>();
+        for stripe in stripes {
+            Self::accumulate(&mut self.v, stripe);
+        }
+        self.mem32[..tail.len()].copy_from_slice(tail);
+        self.memsize = tail.len();
     }
 
     pub fn digest(&self) -> u32 {
-        todo!()
+        let [v1, v2, v3, v4] = self.v;
+        let mut hash = if self.large_len {
+            v1.rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18))
+        } else {
+            v3.wrapping_add(Self::PRIME5)
+        };
+        hash = hash.wrapping_add(self.total_len_32);
+
+        let (words, tail) = self.mem32[..self.memsize].as_chunks::<4>();
+        for &word in words {
+            hash = hash
+                .wrapping_add(u32::from_le_bytes(word).wrapping_mul(Self::PRIME3))
+                .rotate_left(17)
+                .wrapping_mul(Self::PRIME4);
+        }
+        for &byte in tail {
+            hash = hash
+                .wrapping_add(u32::from(byte).wrapping_mul(Self::PRIME5))
+                .rotate_left(11)
+                .wrapping_mul(Self::PRIME1);
+        }
+
+        hash = (hash ^ (hash >> 15)).wrapping_mul(Self::PRIME2);
+        hash = (hash ^ (hash >> 13)).wrapping_mul(Self::PRIME3);
+        hash ^ (hash >> 16)
+    }
+
+    fn accumulate(lanes: &mut [u32; 4], stripe: &[u8; 16]) {
+        for (acc, &word) in lanes.iter_mut().zip(stripe.as_chunks::<4>().0) {
+            *acc = acc
+                .wrapping_add(u32::from_le_bytes(word).wrapping_mul(Self::PRIME2))
+                .rotate_left(13)
+                .wrapping_mul(Self::PRIME1);
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Xxh64 {
-    _private: (),
+    total_len: u64,
+    v: [u64; 4],
+    mem64: [u8; 32],
+    memsize: usize,
 }
 
 impl Xxh64 {
-    pub fn new(_seed: u64) -> Self {
-        todo!()
+    const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
+    const PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const PRIME3: u64 = 0x1656_67B1_9E37_79F9;
+    const PRIME4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const PRIME5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    pub fn new(seed: u64) -> Self {
+        Self {
+            total_len: 0,
+            v: [
+                seed.wrapping_add(Self::PRIME1).wrapping_add(Self::PRIME2),
+                seed.wrapping_add(Self::PRIME2),
+                seed,
+                seed.wrapping_sub(Self::PRIME1),
+            ],
+            mem64: [0; 32],
+            memsize: 0,
+        }
     }
 
-    pub fn reset(&mut self, _seed: u64) {
-        todo!()
+    pub fn reset(&mut self, seed: u64) {
+        *self = Self::new(seed);
     }
 
-    pub fn update(&mut self, _src: &[u8]) {
-        todo!()
+    pub fn update(&mut self, mut src: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(src.len() as u64);
+
+        if self.memsize != 0 {
+            let count = src.len().min(self.mem64.len() - self.memsize);
+            let (head, rest) = src.split_at(count);
+            let end = self.memsize + count;
+            self.mem64[self.memsize..end].copy_from_slice(head);
+            if end < self.mem64.len() {
+                self.memsize = end;
+                return;
+            }
+            Self::accumulate(&mut self.v, &self.mem64);
+            src = rest;
+        }
+
+        let (stripes, tail) = src.as_chunks::<32>();
+        for stripe in stripes {
+            Self::accumulate(&mut self.v, stripe);
+        }
+        self.mem64[..tail.len()].copy_from_slice(tail);
+        self.memsize = tail.len();
     }
 
     pub fn digest(&self) -> u64 {
-        todo!()
+        let [v1, v2, v3, v4] = self.v;
+        let mut hash = if self.total_len >= 32 {
+            let mut merged = v1
+                .rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18));
+            for lane in self.v {
+                merged = (merged ^ Self::round(0, lane))
+                    .wrapping_mul(Self::PRIME1)
+                    .wrapping_add(Self::PRIME4);
+            }
+            merged
+        } else {
+            v3.wrapping_add(Self::PRIME5)
+        };
+        hash = hash.wrapping_add(self.total_len);
+
+        let (words, mut tail) = self.mem64[..self.memsize].as_chunks::<8>();
+        for &word in words {
+            hash = (hash ^ Self::round(0, u64::from_le_bytes(word)))
+                .rotate_left(27)
+                .wrapping_mul(Self::PRIME1)
+                .wrapping_add(Self::PRIME4);
+        }
+        if let Some((&word, rest)) = tail.split_first_chunk::<4>() {
+            hash ^= u64::from(u32::from_le_bytes(word)).wrapping_mul(Self::PRIME1);
+            hash = hash
+                .rotate_left(23)
+                .wrapping_mul(Self::PRIME2)
+                .wrapping_add(Self::PRIME3);
+            tail = rest;
+        }
+        for &byte in tail {
+            hash ^= u64::from(byte).wrapping_mul(Self::PRIME5);
+            hash = hash.rotate_left(11).wrapping_mul(Self::PRIME1);
+        }
+
+        hash = (hash ^ (hash >> 33)).wrapping_mul(Self::PRIME2);
+        hash = (hash ^ (hash >> 29)).wrapping_mul(Self::PRIME3);
+        hash ^ (hash >> 32)
+    }
+
+    fn round(acc: u64, word: u64) -> u64 {
+        acc.wrapping_add(word.wrapping_mul(Self::PRIME2))
+            .rotate_left(31)
+            .wrapping_mul(Self::PRIME1)
+    }
+
+    fn accumulate(lanes: &mut [u64; 4], stripe: &[u8; 32]) {
+        for (acc, &word) in lanes.iter_mut().zip(stripe.as_chunks::<8>().0) {
+            *acc = Self::round(*acc, u64::from_le_bytes(word));
+        }
     }
 }

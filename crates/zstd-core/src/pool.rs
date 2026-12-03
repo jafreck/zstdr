@@ -3,6 +3,15 @@
 use crate::Result;
 use std::num::NonZeroUsize;
 
+// These standard primitives are the internal threading layer for the pool.
+// Construction uses `new`, and ownership replaces the C debug allocation
+// and explicit destroy calls. Dropping the mutex guard unlocks it.
+#[allow(unused_imports)] // The pool implementation is migrated separately.
+mod threading {
+    pub(super) use std::sync::{Condvar, Mutex};
+    pub(super) use std::thread::{Builder as ThreadBuilder, JoinHandle};
+}
+
 #[must_use = "a full queue returns the unsubmitted job"]
 pub enum Admission<F> {
     Submitted,

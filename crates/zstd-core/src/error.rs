@@ -1,5 +1,7 @@
 use std::{collections::TryReserveError, fmt};
 
+/// Codec operations return successful values as `Ok`, never as encoded error codes.
+/// Use `?` to propagate a failure unchanged.
 pub type Result<T> = std::result::Result<T, CodecError>;
 
 /// Codec failures, never byte counts, size hints or end-of-frame indicators.
@@ -46,8 +48,58 @@ pub enum CodecError {
 }
 
 impl CodecError {
+    /// Returns the reference diagnostic for this codec failure, or the native
+    /// diagnostic for [`Self::WorkerFailed`].
     pub fn message(self) -> &'static str {
-        todo!()
+        match self {
+            Self::Generic => "Error (generic)",
+            Self::UnknownPrefix => "Unknown frame descriptor",
+            Self::UnsupportedVersion => "Version not supported",
+            Self::UnsupportedFrameParameter => "Unsupported frame parameter",
+            Self::WindowTooLarge => "Frame requires too much memory for decoding",
+            Self::CorruptionDetected => "Data corruption detected",
+            Self::ChecksumMismatch => "Restored data doesn't match checksum",
+            Self::InvalidLiteralsHeader => {
+                "Header of Literals' block doesn't respect format specification"
+            }
+            Self::CorruptedDictionary => "Dictionary is corrupted",
+            Self::WrongDictionary => "Dictionary mismatch",
+            Self::DictionaryCreationFailed => "Cannot create Dictionary from provided samples",
+            Self::UnsupportedParameter => "Unsupported parameter",
+            Self::UnsupportedParameterCombination => "Unsupported combination of parameters",
+            Self::ParameterOutOfBounds => "Parameter is out of bound",
+            Self::TableLogTooLarge => "tableLog requires too much memory : unsupported",
+            Self::MaxSymbolValueTooLarge => "Unsupported max Symbol Value : too large",
+            Self::MaxSymbolValueTooSmall => "Specified maxSymbolValue is too small",
+            Self::CannotProduceUncompressedBlock => {
+                "This mode cannot generate an uncompressed block"
+            }
+            Self::StabilityConditionViolated => {
+                "pledged buffer stability condition is not respected"
+            }
+            Self::WrongStage => "Operation not authorized at current processing stage",
+            Self::MissingInitialization => "Context should be init first",
+            Self::AllocationFailed => "Allocation error : not enough memory",
+            Self::WorkspaceTooSmall => "workSpace buffer is not large enough",
+            Self::DestinationTooSmall => "Destination buffer is too small",
+            Self::WrongSourceSize => "Src size is incorrect",
+            Self::NullDestination => "Operation on NULL destination buffer",
+            Self::NoProgressDestinationFull => {
+                "Operation made no progress over multiple calls, due to output buffer being full"
+            }
+            Self::NoProgressInputEmpty => {
+                "Operation made no progress over multiple calls, due to input being empty"
+            }
+            Self::FrameIndexTooLarge => "Frame index is too large",
+            Self::SeekableIo => "An I/O error occurred when reading/seeking",
+            Self::WrongDestinationBuffer => "Destination buffer is wrong",
+            Self::WrongSourceBuffer => "Source buffer is wrong",
+            Self::SequenceProducerFailed => {
+                "Block-level external sequence producer returned an error code"
+            }
+            Self::InvalidExternalSequences => "External sequences are not valid",
+            Self::WorkerFailed => "Worker could not start or terminated unexpectedly",
+        }
     }
 }
 
