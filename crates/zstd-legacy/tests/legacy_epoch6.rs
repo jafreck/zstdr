@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
-use zstd_core::{CodecError, Result};
-use zstd_legacy::{v01, v02, v03, FrameSizeInfo};
+use zstd_core::CodecError;
+use zstd_legacy::FrameSizeInfo;
 
+// Keep pre-v0.5 reader coverage for inventory, outside ZSTD_LEGACY_SUPPORT=5.
+#[cfg(any())]
+use zstd_legacy::{v01, v02, v03};
+#[cfg(any())]
 #[allow(dead_code)]
 #[path = "../src/v04.rs"]
 mod v04;
@@ -10,6 +14,7 @@ mod v04;
 #[path = "../src/v05.rs"]
 mod v05;
 
+#[cfg(any())]
 #[test]
 fn v01_reset_discards_a_pending_payload_without_affecting_another_context() {
     let magic = [0xfd, 0x2f, 0xb5, 0x1e];
@@ -47,8 +52,10 @@ fn v01_reset_discards_a_pending_payload_without_affecting_another_context() {
     assert_eq!(&dst, b".oOK..");
 }
 
-type FrameDecoder = fn(&[u8], &mut [u8]) -> Result<usize>;
+#[cfg(any())]
+type FrameDecoder = fn(&[u8], &mut [u8]) -> zstd_core::Result<usize>;
 
+#[cfg(any())]
 #[test]
 fn v02_through_v04_decode_huffman_lanes_with_a_shorter_fourth_lane() {
     const LANE: usize = 2048;

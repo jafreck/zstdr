@@ -1228,8 +1228,7 @@ impl DecoderContext {
             let (payload, rest) = src
                 .split_at_checked(payload_size)
                 .ok_or(CodecError::WrongSourceSize)?;
-            let (prefix, output) = dst.split_at_mut(written);
-            written += match properties.block_type {
+            match properties.block_type {
                 BlockType::End => {
                     return if rest.is_empty() {
                         Ok(written)
@@ -1237,10 +1236,15 @@ impl DecoderContext {
                         Err(CodecError::WrongSourceSize)
                     };
                 }
-                BlockType::Compressed => self.decompress_block_internal(payload, output, prefix)?,
-                BlockType::Raw => copy_raw_block(payload, output)?,
+                // The C loop stops on a zero stored size before checking the decode result.
+                BlockType::Compressed | BlockType::Raw if payload.is_empty() => return Ok(written),
+                BlockType::Compressed => {
+                    let (prefix, output) = dst.split_at_mut(written);
+                    written += self.decompress_block_internal(payload, output, prefix)?;
+                }
+                BlockType::Raw => written += copy_raw_block(payload, &mut dst[written..])?,
                 BlockType::Rle => return Err(CodecError::Generic),
-            };
+            }
             src = rest;
         }
     }
@@ -1839,11 +1843,11 @@ pub(crate) fn frame_size_info(src: &[u8]) -> Result<FrameSizeInfo> {
 
     let mut block_count = 0;
     loop {
-        let (size, properties) = get_c_block_size(remaining)?;
+        let (size, _) = get_c_block_size(remaining)?;
         remaining = remaining
             .get(BLOCK_HEADER_SIZE + size..)
             .ok_or(CodecError::WrongSourceSize)?;
-        if properties.block_type == BlockType::End {
+        if size == 0 {
             return Ok(FrameSizeInfo {
                 compressed_size: src.len() - remaining.len(),
                 decompressed_bound: (block_count as u64).wrapping_mul(BLOCK_SIZE as u64),
@@ -2101,19 +2105,21 @@ mod tests {
     }
 
     #[test]
-    fn frame_probe_counts_empty_non_end_blocks() {
+    fn frame_probe_stops_before_counting_empty_data_blocks() {
+        let extent = FRAME_HEADER_SIZE + 2 * BLOCK_HEADER_SIZE + 1;
         for block_type in [0x40, 0] {
-            let frame = [0x25, 0xb5, 0x2f, 0xfd, 0, block_type, 0, 0, 0xc0, 0, 0, 42];
+            let frame = [
+                0x25, 0xb5, 0x2f, 0xfd, 0, 0x40, 0, 1, b'Z', block_type, 0, 0, 42,
+            ];
+            let info = FrameSizeInfo {
+                compressed_size: extent,
+                decompressed_bound: BLOCK_SIZE as u64,
+                block_count: 1,
+            };
+            assert_eq!(frame_size_info(&frame), Ok(info));
+            assert_eq!(frame_size_info(&frame[..extent]), Ok(info));
             assert_eq!(
-                frame_size_info(&frame),
-                Ok(FrameSizeInfo {
-                    compressed_size: frame.len() - 1,
-                    decompressed_bound: BLOCK_SIZE as u64,
-                    block_count: 1,
-                })
-            );
-            assert_eq!(
-                frame_size_info(&frame[..FRAME_HEADER_SIZE + BLOCK_HEADER_SIZE]),
+                frame_size_info(&frame[..extent - 1]),
                 Err(CodecError::WrongSourceSize)
             );
         }
@@ -2157,26 +2163,21 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_requires_an_exact_end_after_an_empty_raw_block() {
-        let mut frame = [
-            0x25, 0xb5, 0x2f, 0xfd, 0, 0x40, 0, 0, 0x40, 0, 1, b'Z', 0xc0, 0, 0, 42,
-        ];
-        let mut dst = [0];
-        assert_eq!(
-            decompress(&frame[..FRAME_HEADER_SIZE + BLOCK_HEADER_SIZE], &mut dst),
-            Err(CodecError::WrongSourceSize)
-        );
-        assert_eq!(decompress(&frame[..frame.len() - 1], &mut dst), Ok(1));
-        assert_eq!(dst, [b'Z']);
+    fn one_shot_stops_at_empty_data_blocks_but_rejects_trailing_data_after_end() {
+        let extent = FRAME_HEADER_SIZE + 2 * BLOCK_HEADER_SIZE + 1;
+        let mut frame = [0x25, 0xb5, 0x2f, 0xfd, 0, 0x40, 0, 1, b'Z', 0, 0, 0, 42];
+        let mut dst = [0; 2];
+        for block_type in [0x40, 0] {
+            frame[extent - BLOCK_HEADER_SIZE] = block_type;
+            assert_eq!(decompress(&frame, &mut dst), Ok(1));
+            assert_eq!(dst, [b'Z', 0]);
+            assert_eq!(decompress(&frame[..extent], &mut dst), Ok(1));
+        }
+        frame[extent - BLOCK_HEADER_SIZE] = 0xc0;
+        assert_eq!(decompress(&frame[..extent], &mut dst), Ok(1));
         assert_eq!(
             decompress(&frame, &mut dst),
             Err(CodecError::WrongSourceSize)
-        );
-
-        frame[FRAME_HEADER_SIZE] = 0;
-        assert_eq!(
-            decompress(&frame[..frame.len() - 1], &mut dst),
-            Err(CodecError::CorruptionDetected)
         );
     }
 
