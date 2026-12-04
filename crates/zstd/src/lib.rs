@@ -73,3 +73,9 @@ impl Error for CliError {
 pub fn run(_argv: impl IntoIterator<Item = OsString>, _stdio: &mut stdio::Stdio<'_>) -> ExitCode {
     todo!()
 }
+pub mod datagen;
+pub mod lorem;
+pub mod platform;
+pub mod timefn;
+pub mod verrsrc;
+pub mod util;
