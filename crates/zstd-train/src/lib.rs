@@ -244,12 +244,8 @@ fn train_legacy_impl(
 /// Legacy writer: the last `content_size` bytes of `buffer` hold the input
 /// history. The returned length identifies the formatted prefix of `buffer`.
 #[deprecated(note = "use finalize_dictionary for separate content and output")]
-pub fn add_entropy_tables(
-    _buffer: &mut [u8],
-    _content_size: usize,
-    _samples: &[&[u8]],
-) -> Result<usize> {
-    todo!()
+pub fn add_entropy_tables(buffer: &mut [u8], content_size: usize, samples: &[&[u8]]) -> Result<usize> {
+    add_entropy_tables_advanced(buffer, content_size, samples, DictionaryOptions::default())
 }
 pub mod divsufsort;
 
