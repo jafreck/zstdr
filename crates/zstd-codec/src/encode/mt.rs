@@ -12,7 +12,12 @@ use zstd_core::common::debug::{debuglog, rawlog, DEBUG_LEVEL};
 use zstd_core::pool::{Admission, PreparedJob};
 use zstd_core::xxhash::Xxh64;
 
-use super::{EncoderOptions, FrameProgression, JobPool, LongDistanceOptions};
+use super::{
+    ldm, workspace::AllocationPolicy, ContextParameters, ContextTuning, DictionaryAttachPolicy,
+    DictionaryTableLoad, Encoder, EncoderOptions, FrameProgression, JobPool, LdmMatchCandidate,
+    LdmParameters, LdmState, LongDistanceOptions, PreparedCompressionDictionary, RawSequence,
+    Window, EMPTY_RAW_SEQUENCE_STORE, LDM_BATCH_SIZE,
+};
 use crate::{
     CodecError, CompressionDictionary, CompressionParameters, DictionaryContentType, EncodeStatus,
     EndDirective, ParameterSwitch, Result, Sequence, Strategy, StreamProgress,
@@ -54,7 +59,6 @@ fn debug_print_hex(level: i32, bytes: &[u8]) {
 
 const RESIZE_SEQPOOL: bool = false;
 const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
-const DEFAULT_LDM_MIN_MATCH: u32 = 64;
 
 fn output_pool_limit(workers: NonZeroUsize) -> usize {
     // Two outputs per worker plus input loading, submission and queue slack.
@@ -198,16 +202,52 @@ type SequencePool = BufferPool<Sequence>;
 pub(super) struct CompressionContextPool {
     limit: NonZeroUsize,
     available: Mutex<Vec<super::Encoder>>,
+    allocation_policy: AllocationPolicy,
 }
 
 impl CompressionContextPool {
-    fn new(limit: NonZeroUsize) -> Result<Self> {
+    fn new(limit: NonZeroUsize, allocation_policy: AllocationPolicy) -> Result<Self> {
         let mut available = Vec::new();
         available.try_reserve_exact(limit.get())?;
+        available.push(Encoder::new_dynamic(
+            EncoderOptions::default(),
+            allocation_policy.clone(),
+        )?);
         Ok(Self {
             limit,
             available: Mutex::new(available),
+            allocation_policy,
         })
+    }
+
+    fn expand(pool: &mut Arc<Self>, limit: NonZeroUsize) -> Result<()> {
+        if limit > pool.limit {
+            lock_mt(&pool.available, "cctx_pool")
+                .map_err(|_| CodecError::WorkerFailed)?
+                .clear();
+            *pool = Arc::new(Self::new(limit, pool.allocation_policy.clone())?);
+        }
+        Ok(())
+    }
+
+    fn get(&self) -> Result<Encoder> {
+        let cached = lock_mt(&self.available, "cctx_pool")
+            .map_err(|_| CodecError::WorkerFailed)?
+            .pop();
+        match cached {
+            Some(encoder) => Ok(encoder),
+            None => Encoder::new_dynamic(EncoderOptions::default(), self.allocation_policy.clone()),
+        }
+    }
+
+    fn release(&self, encoder: Encoder) {
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if available.len() < self.limit.get() {
+            available.push(encoder);
+        }
     }
 
     fn memory_usage(&self) -> Result<usize> {
@@ -246,9 +286,52 @@ struct SyncPoint {
     flush: bool,
 }
 
+const RSYNC_LENGTH: u32 = 32;
+const RSYNC_MIN_BLOCK_SIZE: usize = crate::wire::MAX_BLOCK_SIZE;
+
+struct RSyncState {
+    hit_mask: u64,
+    prime_power: u64,
+}
+
+fn target_job_log(parameters: CompressionParameters, long_distance: bool) -> u32 {
+    let log = if long_distance {
+        (super::cycle_log(parameters.chain_log, parameters.strategy) + 3).max(21)
+    } else {
+        (parameters.window_log + 2).max(20)
+    };
+    log.min(MAX_JOB_LOG)
+}
+
+fn overlap_size(
+    parameters: CompressionParameters,
+    requested_log: Option<u32>,
+    long_distance: bool,
+) -> Result<usize> {
+    let reduction = 9 - overlap_log(requested_log, parameters.strategy)?;
+    let log = if long_distance {
+        parameters
+            .window_log
+            .min(target_job_log(parameters, true) - 2)
+            - reduction
+    } else if reduction == 8 {
+        0
+    } else {
+        parameters.window_log - reduction
+    };
+    Ok(if log == 0 { 0 } else { 1 << log })
+}
+
 pub(super) enum FrameDictionary {
     Bytes(Arc<[u8]>, DictionaryContentType),
-    Prepared(Arc<CompressionDictionary>),
+    Prepared(PreparedDictionary),
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedDictionary {
+    pub(super) state: Arc<PreparedCompressionDictionary>,
+    /// Original dictionary bytes for reloads when they are owned by the registration.
+    pub(super) backing: Option<Arc<[u8]>>,
 }
 
 /// Input owned by a worker, independent of subsequent input and parameter changes.
@@ -257,7 +340,7 @@ pub(super) struct Job<'a> {
     pub options: EncoderOptions,
     pub parameters: CompressionParameters,
     pub pledged_size: Option<u64>,
-    pub dictionary: Option<Arc<CompressionDictionary>>,
+    pub dictionary: Option<PreparedDictionary>,
     /// Shared cache for worker-owned encoder contexts.
     pub contexts: Arc<CompressionContextPool>,
     pub prefix: Arc<[u8]>,
@@ -265,6 +348,125 @@ pub(super) struct Job<'a> {
     /// Ordered frame matches, whose offsets can refer beyond this job's prefix.
     pub ldm_sequences: &'a [Sequence],
     pub last: bool,
+}
+
+impl Job<'_> {
+    fn compress(self, tuning: ContextTuning, publish: &mut Publish<'_>) -> Result<()> {
+        let pool = Arc::clone(&self.contexts);
+        let mut encoder = pool.get()?;
+        let result = self.encode(&mut encoder, tuning, publish);
+        pool.release(encoder);
+        result
+    }
+
+    fn encode(
+        self,
+        encoder: &mut Encoder,
+        mut tuning: ContextTuning,
+        publish: &mut Publish<'_>,
+    ) -> Result<()> {
+        const CHUNK_SIZE: usize = 4 * crate::wire::MAX_BLOCK_SIZE;
+
+        let first = self.id == 0;
+        if self.dictionary.is_none() {
+            tuning.force_window = !first;
+        }
+        if !first {
+            tuning.deterministic_ref_prefix = false;
+        }
+        let mut input = Vec::new();
+        let (prefix, source) = if !first && !self.prefix.is_empty() {
+            // Repeat-code invalidation requires a contiguous prefix, not an external dictionary.
+            input.try_reserve_exact(self.prefix.len() + self.source.len())?;
+            input.extend_from_slice(&self.prefix);
+            input.extend_from_slice(&self.source);
+            input.split_at(self.prefix.len())
+        } else {
+            (&*self.prefix, self.source.as_slice())
+        };
+        let pledged_size = if first {
+            self.pledged_size.filter(|&size| size != u64::MAX)
+        } else {
+            Some(source.len() as u64)
+        };
+        let dictionary = match self.dictionary.as_ref() {
+            Some(PreparedDictionary { state, backing }) => {
+                let bytes = match state.retained_bytes.as_deref().or(backing.as_deref()) {
+                    Some(bytes) => bytes,
+                    None if state.content_size == 0
+                        || (tuning.dictionary_attachment != DictionaryAttachPolicy::Reload
+                            && super::use_cdict_parameters(state, pledged_size)) =>
+                    {
+                        &[]
+                    }
+                    None => return Err(CodecError::WrongDictionary),
+                };
+                Some(super::FrameDictionary::Prepared(state, bytes))
+            }
+            None => Some(super::FrameDictionary::Bytes(
+                prefix,
+                DictionaryContentType::Raw,
+            )),
+        };
+        let mut params = ContextParameters::from_compression(self.parameters);
+        params.options = self.options;
+        params.ldm.mode = ParameterSwitch::Disable;
+        params.tuning = tuning;
+        params.allocation_policy = encoder.allocation_policy.clone();
+        encoder.compress_begin_advanced_internal(
+            dictionary,
+            DictionaryTableLoad::Fast,
+            params,
+            pledged_size,
+        )?;
+        if !self.ldm_sequences.is_empty() {
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(self.ldm_sequences.len())?;
+            raw.extend(self.ldm_sequences.iter().map(|sequence| RawSequence {
+                offset: sequence.offset,
+                literal_length: sequence.literal_length,
+                match_length: sequence.match_length,
+            }));
+            encoder.reference_external_sequences(raw)?;
+        }
+
+        let bound = CompressionParameters::compress_bound(source.len().min(CHUNK_SIZE))?;
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(bound)?;
+        scratch.resize(bound, 0);
+        let mut header_size = 0;
+        if !first {
+            encoder.compress_continue_public(&mut scratch, &[])?;
+            encoder.invalidate_rep_codes()?;
+        } else if self.last && self.options.frame.write_checksum {
+            // Keep the flag on the wire, but let the coordinator supply the trailer.
+            header_size = encoder.compress_continue_public(&mut scratch, &[])?;
+            let applied = encoder
+                .applied_parameters
+                .as_mut()
+                .ok_or(CodecError::WrongStage)?;
+            applied.options.frame.write_checksum = false;
+        }
+
+        let mut consumed = 0;
+        for chunk in source.chunks(CHUNK_SIZE) {
+            consumed += chunk.len();
+            let output = &mut scratch[header_size..];
+            let written = if self.last && consumed == source.len() {
+                encoder.compress_end_public(output, chunk)?
+            } else {
+                encoder.compress_continue_public(output, chunk)?
+            };
+            publish(consumed, &scratch[..header_size + written])?;
+            header_size = 0;
+        }
+        if self.last && source.is_empty() {
+            let written = encoder.compress_end_public(&mut scratch[header_size..], &[])?;
+            publish(0, &scratch[..header_size + written])?;
+        }
+        encoder.cctx_trace(0);
+        Ok(())
+    }
 }
 
 /// Job zero writes the frame header. Later jobs write only blocks, using the
@@ -280,63 +482,126 @@ pub(super) type LdmInitializer =
 pub(super) type LdmSequenceGenerator = dyn FnMut(&[u8]) -> Result<Vec<Sequence>> + Send;
 
 struct SerialState {
-    ldm: Option<Arc<OrderedLdm>>,
-    checksum: Xxh64,
+    ordered: Option<Arc<OrderedSerial>>,
     sequences: Arc<SequencePool>,
 }
 
 impl SerialState {
     fn new(workers: NonZeroUsize) -> Result<Self> {
         Ok(Self {
-            ldm: None,
-            checksum: Xxh64::new(0),
+            ordered: None,
             sequences: Arc::new(SequencePool::new(sequence_pool_limit(workers), 0)?),
         })
     }
 
-    fn set_sequence_capacity(
-        &self,
-        workers: NonZeroUsize,
+    fn reset(
+        &mut self,
+        params: &ContextParameters,
         section_size: usize,
-        options: LongDistanceOptions,
-        strategy: Strategy,
+        raw_dictionary: &[u8],
+        init_ldm: Option<LdmInitializer>,
     ) -> Result<()> {
-        let capacity = if options.mode == ParameterSwitch::Enable {
-            let default = if strategy >= Strategy::BtUltra {
-                DEFAULT_LDM_MIN_MATCH / 2
-            } else {
-                DEFAULT_LDM_MIN_MATCH
-            };
-            let min_match = options
-                .min_match
-                .filter(|&value| value != 0)
-                .unwrap_or(default);
-            section_size / min_match as usize
+        let mut ldm_params = params.ldm;
+        let matcher = if ldm_params.mode == ParameterSwitch::Enable {
+            ldm::adjust_parameters(&mut ldm_params, &params.compression);
+            Some(match init_ldm {
+                Some(initialize) => initialize(
+                    params.options.long_distance,
+                    params.compression,
+                    raw_dictionary,
+                )?,
+                None => Self::initialize_ldm(
+                    ldm_params,
+                    section_size,
+                    raw_dictionary,
+                    params.tuning.force_window,
+                )?,
+            })
         } else {
-            0
+            None
         };
-        self.sequences.expand(sequence_pool_limit(workers))?;
-        self.sequences.set_buffer_size(capacity)
+        self.sequences
+            .set_buffer_size(ldm::get_max_nb_seq(ldm_params, section_size))?;
+        let checksum = params.options.frame.write_checksum.then(|| Xxh64::new(0));
+        self.ordered = (matcher.is_some() || checksum.is_some())
+            .then(|| Arc::new(OrderedSerial::new(matcher, checksum)));
+        Ok(())
+    }
+
+    fn initialize_ldm(
+        params: LdmParameters,
+        section_size: usize,
+        dictionary: &[u8],
+        force_window: bool,
+    ) -> Result<Box<LdmSequenceGenerator>> {
+        let entries = 1usize << params.hash_log;
+        let buckets = entries >> params.bucket_size_log;
+        let mut state = LdmState {
+            window: Window::default(),
+            hash_table: Vec::new(),
+            loaded_dictionary_end: None,
+            bucket_offsets: Vec::new(),
+            split_indices: [0; LDM_BATCH_SIZE],
+            candidates: [LdmMatchCandidate::default(); LDM_BATCH_SIZE],
+        };
+        state.hash_table.try_reserve_exact(entries)?;
+        state.hash_table.resize(entries, Default::default());
+        state.bucket_offsets.try_reserve_exact(buckets)?;
+        state.bucket_offsets.resize(buckets, 0);
+
+        if !dictionary.is_empty() {
+            let start = u32::try_from(state.window.next_index)
+                .map_err(|_| CodecError::FrameIndexTooLarge)?;
+            state.window.update(dictionary, true, None)?;
+            ldm::fill_hash_table(&mut state, &params, start, dictionary)?;
+            if !force_window {
+                state.loaded_dictionary_end = Some(
+                    u32::try_from(state.window.next_index)
+                        .map_err(|_| CodecError::FrameIndexTooLarge)?,
+                );
+            }
+        }
+
+        let mut raw = EMPTY_RAW_SEQUENCE_STORE;
+        raw.max_sequences = ldm::get_max_nb_seq(params, section_size);
+        Ok(Box::new(move |source| {
+            let start = state.window.next_index;
+            // The window owns its history, so consecutive jobs are logically contiguous.
+            state.window.update(source, true, None)?;
+            raw.sequences.clear();
+            ldm::generate_sequences(&mut state, &mut raw, &params, start, source)?;
+            let mut sequences = Vec::new();
+            sequences.try_reserve_exact(raw.sequences.len())?;
+            sequences.extend(raw.sequences.iter().map(|sequence| Sequence {
+                offset: sequence.offset,
+                literal_length: sequence.literal_length,
+                match_length: sequence.match_length,
+                repeat: None,
+            }));
+            Ok(sequences)
+        }))
     }
 }
 
-struct OrderedLdm {
-    state: Mutex<OrderedLdmState>,
+struct OrderedSerial {
+    state: Mutex<OrderedSerialState>,
     ready: Condvar,
 }
 
-struct OrderedLdmState {
+struct OrderedSerialState {
     next_job_id: u32,
-    generate: Box<LdmSequenceGenerator>,
+    matcher: Option<Box<LdmSequenceGenerator>>,
+    checksum: Option<Xxh64>,
     failure: Option<CodecError>,
 }
 
-impl OrderedLdm {
-    fn new(generate: Box<LdmSequenceGenerator>) -> Self {
+impl OrderedSerial {
+    fn new(matcher: Option<Box<LdmSequenceGenerator>>, checksum: Option<Xxh64>) -> Self {
         Self {
-            state: Mutex::new(OrderedLdmState {
+            state: Mutex::new(OrderedSerialState {
                 next_job_id: 0,
-                generate,
+                matcher,
+                checksum,
                 failure: None,
             }),
             ready: Condvar::new(),
@@ -349,7 +614,7 @@ impl OrderedLdm {
         input: &[u8],
         pool: &Arc<SequencePool>,
     ) -> Result<PooledBuffer<Sequence>> {
-        let state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        let state = lock_mt(&self.state, "serial").map_err(|_| CodecError::WorkerFailed)?;
         let mut state = self
             .ready
             .wait_while(state, |s| s.next_job_id != id && s.failure.is_none())
@@ -358,21 +623,45 @@ impl OrderedLdm {
             return Err(error);
         }
 
-        // Waiters reacquire this lock after the turn ends, even if the matcher panics.
-        self.ready.notify_all();
         let result = (|| {
-            let mut buffer = pool.get()?;
-            let mut sequences = (state.generate)(input)?;
-            if !RESIZE_SEQPOOL && sequences.len() > buffer.capacity() {
-                return Err(CodecError::DestinationTooSmall);
+            let mut buffer = PooledBuffer::default();
+            if let Some(matcher) = &mut state.matcher {
+                buffer = pool.get()?;
+                let mut sequences = matcher(input)?;
+                if !RESIZE_SEQPOOL && sequences.len() > buffer.capacity() {
+                    return Err(CodecError::DestinationTooSmall);
+                }
+                buffer.try_reserve(sequences.len())?;
+                buffer.append(&mut sequences);
             }
-            buffer.try_reserve(sequences.len())?;
-            buffer.append(&mut sequences);
+            if let Some(checksum) = &mut state.checksum {
+                checksum.update(input);
+            }
             Ok(buffer)
         })();
         state.next_job_id = id.wrapping_add(1);
         state.failure = result.as_ref().err().copied();
+        self.ready.notify_all();
         result
+    }
+
+    fn ensure_finished(&self, id: u32, result: Result<()>) {
+        if let Err(error) = result {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.next_job_id <= id && state.failure.is_none() {
+                state.failure = Some(error);
+                self.ready.notify_all();
+            }
+        }
+    }
+
+    fn checksum(&self) -> Result<[u8; 4]> {
+        let state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        let checksum = state
+            .checksum
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?;
+        Ok((checksum.digest() as u32).to_le_bytes())
     }
 }
 
@@ -388,7 +677,7 @@ struct Slot {
     source_size: usize,
     input_range: Range<usize>,
     flushed: usize,
-    trailer: Option<[u8; 4]>,
+    frame_checksum_needed: bool,
     progress: Arc<(Mutex<JobProgress>, Condvar)>,
 }
 
@@ -408,7 +697,7 @@ pub(super) struct MtContext {
     target_prefix_size: usize,
     round_capacity: usize,
     round_pos: usize,
-    rsync_mask: Option<u64>,
+    rsync: Option<RSyncState>,
     input: Vec<u8>,
     prefix: Arc<[u8]>,
     owned_prefix_bytes: usize,
@@ -419,18 +708,23 @@ pub(super) struct MtContext {
     frame_content_size: Option<u64>,
     consumed: u64,
     produced: u64,
-    dictionary: Option<Arc<CompressionDictionary>>,
+    dictionary: Option<PreparedDictionary>,
     local_dictionary_bytes: Option<usize>,
 }
 
 impl MtContext {
     pub(super) fn new(workers: usize, factory: Option<Arc<JobPool>>) -> Result<Self> {
+        Self::new_with_allocation_policy(workers, factory, AllocationPolicy::Standard)
+    }
+
+    pub(super) fn new_with_allocation_policy(
+        workers: usize,
+        factory: Option<Arc<JobPool>>,
+        allocation_policy: AllocationPolicy,
+    ) -> Result<Self> {
         let workers =
             NonZeroUsize::new(workers.min(MAX_WORKERS)).ok_or(CodecError::ParameterOutOfBounds)?;
-        // The reference allocates the next strictly larger power of two.
-        let job_limit = (workers.get() + 3).next_power_of_two();
-        let mut jobs = VecDeque::new();
-        jobs.try_reserve_exact(job_limit)?;
+        let (jobs, job_limit) = Self::create_jobs_table(workers)?;
         let provided_factory = factory.is_some();
         let factory = match factory {
             Some(pool) => pool,
@@ -446,7 +740,7 @@ impl MtContext {
             params: None,
             encoder: None,
             serial: SerialState::new(workers)?,
-            contexts: Arc::new(CompressionContextPool::new(workers)?),
+            contexts: Arc::new(CompressionContextPool::new(workers, allocation_policy)?),
             outputs: Arc::new(BufferPool::new(
                 output_pool_limit(workers),
                 DEFAULT_BUFFER_SIZE,
@@ -455,7 +749,7 @@ impl MtContext {
             target_prefix_size: 0,
             round_capacity: 0,
             round_pos: 0,
-            rsync_mask: None,
+            rsync: None,
             input: Vec::new(),
             prefix: Arc::default(),
             owned_prefix_bytes: 0,
@@ -469,6 +763,27 @@ impl MtContext {
             dictionary: None,
             local_dictionary_bytes: None,
         })
+    }
+
+    fn create_jobs_table(workers: NonZeroUsize) -> Result<(VecDeque<Slot>, usize)> {
+        // The table has the next power of two strictly above workers + 2.
+        let limit = (workers.get() + 3).next_power_of_two();
+        let mut slots = VecDeque::new();
+        slots.try_reserve_exact(limit)?;
+        Ok((slots, limit))
+    }
+
+    fn resize(&mut self, workers: NonZeroUsize) -> Result<()> {
+        self.factory.resize(workers)?;
+        if workers.get() + 2 > self.job_limit {
+            debug_assert!(self.jobs.is_empty());
+            (self.jobs, self.job_limit) = Self::create_jobs_table(workers)?;
+        }
+        self.outputs.expand(output_pool_limit(workers))?;
+        CompressionContextPool::expand(&mut self.contexts, workers)?;
+        self.serial.sequences.expand(sequence_pool_limit(workers))?;
+        self.workers = workers;
+        Ok(())
     }
 
     pub(super) fn memory_usage(&self) -> Result<usize> {
@@ -505,7 +820,7 @@ impl MtContext {
 
     pub(super) fn init_stream(
         &mut self,
-        mut options: EncoderOptions,
+        options: EncoderOptions,
         parameters: CompressionParameters,
         dictionary: Option<FrameDictionary>,
         pledged_size: Option<u64>,
@@ -513,6 +828,49 @@ impl MtContext {
         init_ldm: Option<LdmInitializer>,
     ) -> Result<()> {
         parameters.validate()?;
+        let options = super::normalize_encoder_options(options)?;
+        let mut params = ContextParameters::from_compression(parameters);
+        params.options = options;
+        let ldm = options.long_distance;
+        params.ldm = LdmParameters {
+            mode: ldm.mode,
+            hash_log: ldm.hash_log.unwrap_or(0),
+            min_match_length: ldm.min_match.unwrap_or(0),
+            bucket_size_log: ldm.bucket_size_log.unwrap_or(0),
+            hash_rate_log: ldm.hash_rate_log.unwrap_or(0),
+            window_log: parameters.window_log,
+        };
+        self.start_stream(params, dictionary, pledged_size, encoder, init_ldm)
+    }
+
+    /// Starts a frame with the native block encoder and ordered long-distance matching.
+    pub(super) fn init_frame(
+        &mut self,
+        params: &ContextParameters,
+        dictionary: Option<FrameDictionary>,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        let tuning = params.tuning;
+        self.start_stream(
+            params.clone(),
+            dictionary,
+            pledged_size,
+            Arc::new(move |job, publish| job.compress(tuning, publish)),
+            None,
+        )
+    }
+
+    fn start_stream(
+        &mut self,
+        mut params: ContextParameters,
+        dictionary: Option<FrameDictionary>,
+        pledged_size: Option<u64>,
+        encoder: Arc<JobEncoder>,
+        init_ldm: Option<LdmInitializer>,
+    ) -> Result<()> {
+        let parameters = params.compression;
+        parameters.validate()?;
+        let options = &mut params.options;
         let workers = NonZeroUsize::new(options.workers.workers.min(MAX_WORKERS))
             .ok_or(CodecError::ParameterOutOfBounds)?;
         options.workers.workers = workers.get();
@@ -522,28 +880,15 @@ impl MtContext {
             .filter(|&size| size != 0)
             .map(|size| size.clamp(MIN_JOB_SIZE, MAX_JOB_SIZE));
         options.workers.job_size = job_size;
-        let reduction = 9 - overlap_log(options.workers.overlap_log, parameters.strategy)?;
-        let long_distance = options.long_distance.mode == ParameterSwitch::Enable;
-        let job_log = if long_distance {
-            let bt_scale = u32::from(parameters.strategy >= Strategy::BtLazy2);
-            (parameters.chain_log - bt_scale + 3).max(21)
-        } else {
-            (parameters.window_log + 2).max(20)
-        }
-        .min(MAX_JOB_LOG);
-        let prefix_log = if long_distance {
-            parameters.window_log.min(job_log - 2) - reduction
-        } else if reduction == 8 {
-            0
-        } else {
-            parameters.window_log - reduction
-        };
-        let prefix_size = if prefix_log == 0 { 0 } else { 1 << prefix_log };
-        let section_size = job_size.unwrap_or(1 << job_log);
-        let rsync_mask = options
-            .workers
-            .rsyncable
-            .then(|| (1u64 << section_size.ilog2()) - 1);
+        let long_distance = params.ldm.mode == ParameterSwitch::Enable;
+        options.long_distance.mode = params.ldm.mode;
+        let prefix_size = overlap_size(parameters, options.workers.overlap_log, long_distance)?;
+        let section_size =
+            job_size.unwrap_or_else(|| 1 << target_job_log(parameters, long_distance));
+        let rsync = options.workers.rsyncable.then(|| RSyncState {
+            hit_mask: (1u64 << section_size.ilog2()) - 1,
+            prime_power: super::rolling_hash_prime_power(RSYNC_LENGTH),
+        });
         let section_size = section_size.max(prefix_size);
         let window_size = if long_distance {
             1 << parameters.window_log
@@ -559,62 +904,45 @@ impl MtContext {
                     .and_then(|slack| base.checked_add(slack))
             })
             .ok_or(CodecError::AllocationFailed)?;
-        let (prefix, dictionary, local_dictionary_bytes) = match dictionary {
-            Some(FrameDictionary::Bytes(bytes, DictionaryContentType::Raw)) => (bytes, None, None),
-            Some(FrameDictionary::Bytes(bytes, kind)) => {
-                let len = bytes.len();
-                let prepared = CompressionDictionary::with_parameters(bytes, kind, parameters)?;
-                (Arc::default(), Some(Arc::new(prepared)), Some(len))
-            }
-            Some(FrameDictionary::Prepared(prepared)) => (Arc::default(), Some(prepared), None),
-            None => (Arc::default(), None, None),
-        };
-        let ldm = if long_distance {
-            let initialize = init_ldm.ok_or(CodecError::MissingInitialization)?;
-            Some(Arc::new(OrderedLdm::new(initialize(
-                options.long_distance,
-                parameters,
-                &prefix,
-            )?)))
-        } else {
-            None
-        };
-
         if !self.all_jobs_completed {
             self.release_frame_jobs();
         }
         self.params = None;
         if workers != self.workers {
-            let needed = workers.get() + 2;
-            if needed > self.job_limit {
-                let limit = (needed + 1).next_power_of_two();
-                self.jobs.try_reserve_exact(limit)?;
-                self.job_limit = limit;
-            }
-            self.factory.resize(workers)?;
-            self.workers = workers;
+            self.resize(workers)?;
         }
 
-        self.outputs.expand(output_pool_limit(workers))?;
+        let (prefix, dictionary, local_dictionary_bytes) = match dictionary {
+            Some(FrameDictionary::Bytes(bytes, DictionaryContentType::Raw)) => (bytes, None, None),
+            Some(FrameDictionary::Bytes(bytes, kind)) => {
+                let len = bytes.len();
+                let mut dictionary_params = ContextParameters::from_compression(parameters);
+                dictionary_params.allocation_policy = params.allocation_policy.clone();
+                let mut prepared =
+                    super::create_cdict_advanced_internal(&bytes, kind, false, &dictionary_params)
+                        .map_err(|_| CodecError::AllocationFailed)?;
+                super::init_cdict_internal(&mut prepared, dictionary_params, &bytes)
+                    .map_err(|_| CodecError::AllocationFailed)?;
+                let prepared = PreparedDictionary {
+                    state: Arc::new(prepared),
+                    backing: Some(bytes),
+                };
+                (Arc::default(), Some(prepared), Some(len))
+            }
+            Some(FrameDictionary::Prepared(prepared)) => (Arc::default(), Some(prepared), None),
+            None => (Arc::default(), None, None),
+        };
         self.outputs
             .set_buffer_size(CompressionParameters::compress_bound(section_size)?)?;
-        if workers > self.contexts.limit {
-            self.contexts = Arc::new(CompressionContextPool::new(workers)?);
-        }
-        self.serial.set_sequence_capacity(
-            workers,
-            section_size,
-            options.long_distance,
-            parameters.strategy,
-        )?;
-        self.params = Some((options, parameters));
+        self.serial
+            .reset(&params, section_size, &prefix, init_ldm)?;
+        self.params = Some((params.options, parameters));
         self.encoder = Some(encoder);
-        self.serial.ldm = ldm;
         self.target_prefix_size = prefix_size;
         self.target_section_size = section_size;
         self.round_capacity = self.round_capacity.max(round_capacity);
         self.round_pos = 0;
-        self.rsync_mask = rsync_mask;
+        self.rsync = rsync;
         self.input.clear();
         self.prefix = prefix;
         self.owned_prefix_bytes = 0;
@@ -627,7 +955,6 @@ impl MtContext {
         self.all_jobs_completed = false;
         self.consumed = 0;
         self.produced = 0;
-        self.serial.checksum.reset(0);
         Ok(())
     }
 
@@ -770,36 +1097,7 @@ impl MtContext {
             }
         }
 
-        let mut remaining = 0;
-        if self.jobs.len() > usize::from(self.job_ready.is_some()) {
-            let slot = &mut self.jobs[0];
-            let (lock, wake) = &*slot.progress;
-            let mut p = lock.lock().map_err(|_| CodecError::WorkerFailed)?;
-            if *loaded == 0 {
-                p = wake
-                    .wait_while(p, |p| p.output.len() == slot.flushed && p.result.is_none())
-                    .map_err(|_| CodecError::WorkerFailed)?;
-            }
-            if let Some(result) = p.result {
-                result?;
-                if let Some(checksum) = slot.trailer.take() {
-                    p.output.try_reserve(checksum.len())?;
-                    p.output.extend_from_slice(&checksum);
-                }
-            }
-            let available = &p.output[slot.flushed..];
-            *written = dst.len().min(available.len());
-            dst[..*written].copy_from_slice(&available[..*written]);
-            slot.flushed += *written;
-            remaining = p.output.len() - slot.flushed;
-            if remaining == 0 && p.result.is_some() {
-                self.consumed += slot.source_size as u64;
-                self.produced += p.output.len() as u64;
-                drop(p);
-                self.jobs.pop_front();
-            }
-        }
-
+        let remaining = self.flush_produced(dst, *loaded == 0, written)?;
         let pending = !self.jobs.is_empty() || !self.input.is_empty() || *loaded < src.len();
         self.all_jobs_completed = self.frame_ended && !pending;
         Ok(match directive {
@@ -814,29 +1112,92 @@ impl MtContext {
         })
     }
 
-    fn try_input_range(&mut self) -> bool {
-        // Jobs own their bytes. Keep the reference's round-buffer positions only
-        // to decide when another section would overwrite the oldest live job.
-        let in_use = self.jobs.iter().find_map(|slot| {
+    fn flush_produced(
+        &mut self,
+        dst: &mut [u8],
+        blocking: bool,
+        written: &mut usize,
+    ) -> Result<usize> {
+        let mut remaining = 0;
+        if self.jobs.len() > usize::from(self.job_ready.is_some()) {
+            let slot = &mut self.jobs[0];
+            let (lock, wake) = &*slot.progress;
+            let mut p = lock.lock().map_err(|_| CodecError::WorkerFailed)?;
+            if blocking {
+                p = wake
+                    .wait_while(p, |p| p.output.len() == slot.flushed && p.result.is_none())
+                    .map_err(|_| CodecError::WorkerFailed)?;
+            }
+            if let Some(result) = p.result {
+                result?;
+                if slot.frame_checksum_needed {
+                    let checksum = self
+                        .serial
+                        .ordered
+                        .as_ref()
+                        .ok_or(CodecError::MissingInitialization)?
+                        .checksum()?;
+                    p.output.try_reserve(checksum.len())?;
+                    p.output.extend_from_slice(&checksum);
+                    slot.frame_checksum_needed = false;
+                }
+            }
+            let available = &p.output[slot.flushed..];
+            *written = dst.len().min(available.len());
+            dst[..*written].copy_from_slice(&available[..*written]);
+            slot.flushed += *written;
+            remaining = p.output.len() - slot.flushed;
+            if remaining == 0 && p.result.is_some() {
+                self.consumed += slot.source_size as u64;
+                self.produced += p.output.len() as u64;
+                drop(p);
+                self.jobs.pop_front();
+            }
+        }
+        Ok(remaining)
+    }
+
+    fn input_data_in_use(&self) -> Option<Range<usize>> {
+        self.jobs.iter().find_map(|slot| {
             let p = slot
                 .progress
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            (p.result.is_none() && !slot.input_range.is_empty()).then_some(&slot.input_range)
-        });
-        let overlaps = |start, len| {
-            in_use.is_some_and(|range| len != 0 && start < range.end && range.start < start + len)
-        };
+            (p.result.is_none() && !slot.input_range.is_empty()).then(|| slot.input_range.clone())
+        })
+    }
 
+    fn is_overlapped(buffer: Range<usize>, in_use: Option<&Range<usize>>) -> bool {
+        in_use.is_some_and(|range| {
+            !buffer.is_empty() && buffer.start < range.end && range.start < buffer.end
+        })
+    }
+
+    fn try_input_range(&mut self) -> bool {
+        // Jobs and the LDM window own their bytes. The logical round-buffer ranges
+        // retain the worker backpressure without waiting to reuse LDM storage.
+        let in_use = self.input_data_in_use();
         if self.round_capacity - self.round_pos < self.target_section_size {
-            if overlaps(0, self.prefix.len()) {
+            if Self::is_overlapped(0..self.prefix.len(), in_use.as_ref()) {
                 return false;
             }
             self.round_pos = self.prefix.len();
             self.prefix_pos = (!self.prefix.is_empty()).then_some(0);
         }
-        !overlaps(self.round_pos, self.target_section_size)
+        !Self::is_overlapped(
+            self.round_pos..self.round_pos + self.target_section_size,
+            in_use.as_ref(),
+        )
+    }
+
+    fn write_last_empty_block(&self, progress: &mut JobProgress) -> Result<()> {
+        let mut header = [0; crate::wire::BLOCK_HEADER_SIZE];
+        let len = super::write_last_empty_block(&mut header)?;
+        progress.output = self.outputs.get()?;
+        progress.output.try_reserve(len)?;
+        progress.output.extend_from_slice(&header[..len]);
+        Ok(())
     }
 
     fn prepare_job(&mut self, last: bool) -> Result<()> {
@@ -861,25 +1222,13 @@ impl MtContext {
         } else {
             Arc::from(&self.input[source_size.saturating_sub(self.target_prefix_size)..])
         };
-        if options.frame.write_checksum {
-            self.serial.checksum.update(&self.input);
-        }
-        let trailer = (last && options.frame.write_checksum)
-            .then(|| (self.serial.checksum.digest() as u32).to_le_bytes());
-        let (worker_trailer, trailer) = if id == 0 {
-            (trailer, None)
-        } else {
-            (None, trailer)
-        };
+        let checksum_needed = last && options.frame.write_checksum;
 
         let prepared = if empty_last {
-            // After a flush, ending the frame only needs an empty last raw block.
             {
                 let mut p =
                     lock_mt(&progress.0, "job_mutex").map_err(|_| CodecError::WorkerFailed)?;
-                p.output = self.outputs.get()?;
-                p.output.extend_from_slice(&[1, 0, 0]);
-                p.result = Some(Ok(()));
+                p.result = Some(self.write_last_empty_block(&mut p));
             }
             self.next_job_id = id.wrapping_add(1);
             None
@@ -890,12 +1239,13 @@ impl MtContext {
                     .ok_or(CodecError::MissingInitialization)?,
             );
             let state = Arc::clone(&progress);
-            let ldm = self.serial.ldm.clone();
+            let ordered = self.serial.ordered.clone();
             let sequences = Arc::clone(&self.serial.sequences);
             let contexts = Arc::clone(&self.contexts);
             let outputs = Arc::clone(&self.outputs);
             options.long_distance.mode = ParameterSwitch::Disable;
             options.workers.workers = 0;
+            options.frame.write_checksum &= id == 0;
             let pledged_size = self.frame_content_size;
             let dictionary = if id == 0 {
                 self.dictionary.clone()
@@ -927,8 +1277,8 @@ impl MtContext {
                     Ok(())
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    let ldm_sequences = match ldm {
-                        Some(ldm) => ldm.generate(id, &source, &sequences)?,
+                    let ldm_sequences = match &ordered {
+                        Some(serial) => serial.generate(id, &source, &sequences)?,
                         None => PooledBuffer::default(),
                     };
                     let output = outputs.get()?;
@@ -952,14 +1302,24 @@ impl MtContext {
                     )
                 }))
                 .unwrap_or(Err(CodecError::WorkerFailed));
+                if let Some(serial) = &ordered {
+                    serial.ensure_finished(id, result);
+                }
+                let result = result.and_then(|()| {
+                    if checksum_needed && id == 0 {
+                        let checksum = ordered
+                            .as_ref()
+                            .ok_or(CodecError::MissingInitialization)?
+                            .checksum()?;
+                        final_fragment.try_reserve(checksum.len())?;
+                        final_fragment.extend_from_slice(&checksum);
+                    }
+                    Ok(())
+                });
                 let mut p = lock_mt(lock, "job_mutex").unwrap_or_else(PoisonError::into_inner);
                 let result = result.and_then(|()| {
-                    let checksum_size = worker_trailer.as_ref().map_or(0, |bytes| bytes.len());
-                    p.output.try_reserve(final_fragment.len() + checksum_size)?;
+                    p.output.try_reserve(final_fragment.len())?;
                     p.output.extend_from_slice(&final_fragment);
-                    if let Some(checksum) = worker_trailer {
-                        p.output.extend_from_slice(&checksum);
-                    }
                     Ok(())
                 });
                 p.retained_input_bytes = 0;
@@ -974,7 +1334,7 @@ impl MtContext {
             source_size,
             input_range: self.prefix_pos.unwrap_or(self.round_pos)..source_end,
             flushed: 0,
-            trailer,
+            frame_checksum_needed: checksum_needed && id != 0,
             progress,
         });
         self.round_pos = source_end;
@@ -986,20 +1346,17 @@ impl MtContext {
     }
 
     fn sync_point(&self, src: &[u8]) -> SyncPoint {
-        const WINDOW: usize = 32;
-        const PRIME: u64 = 0xCF1B_BCDC_B7A5_6463;
-        const MIN_BLOCK: usize = crate::wire::MAX_BLOCK_SIZE;
-
+        const WINDOW: usize = RSYNC_LENGTH as usize;
         let buffered = self.input.len();
         let to_load = src.len().min(self.target_section_size - buffered);
         let no_sync = SyncPoint {
             to_load,
             flush: false,
         };
-        let Some(mask) = self.rsync_mask else {
+        let Some(rsync) = &self.rsync else {
             return no_sync;
         };
-        if buffered + to_load < MIN_BLOCK {
+        if buffered + to_load < RSYNC_MIN_BLOCK_SIZE {
             return no_sync;
         }
 
@@ -1009,25 +1366,24 @@ impl MtContext {
                 .copied()
                 .unwrap_or_else(|| src[i - buffered])
         };
-        let start = buffered.max(MIN_BLOCK);
-        let mut hash = (start - WINDOW..start).fold(0u64, |hash, i| {
-            hash.wrapping_mul(PRIME)
-                .wrapping_add(u64::from(byte_at(i)) + 10)
-        });
-        if buffered >= MIN_BLOCK && hash & mask == mask {
+        let start = buffered.max(RSYNC_MIN_BLOCK_SIZE);
+        let initial: [u8; WINDOW] = std::array::from_fn(|i| byte_at(start - WINDOW + i));
+        let mut hash = super::rolling_hash_compute(&initial);
+        let hit = |hash| hash & rsync.hit_mask == rsync.hit_mask;
+        if buffered >= RSYNC_MIN_BLOCK_SIZE && hit(hash) {
             return SyncPoint {
                 to_load: 0,
                 flush: true,
             };
         }
-        let power = PRIME.wrapping_pow(WINDOW as u32 - 1);
         for i in start..buffered + to_load {
-            let remove = u64::from(byte_at(i - WINDOW)) + 10;
-            hash = hash
-                .wrapping_sub(remove.wrapping_mul(power))
-                .wrapping_mul(PRIME)
-                .wrapping_add(u64::from(byte_at(i)) + 10);
-            if hash & mask == mask {
+            hash = super::rolling_hash_rotate(
+                hash,
+                byte_at(i - WINDOW),
+                byte_at(i),
+                rsync.prime_power,
+            );
+            if hit(hash) {
                 return SyncPoint {
                     to_load: i + 1 - buffered,
                     flush: true,
@@ -1043,16 +1399,20 @@ impl MtContext {
             self.jobs.pop_back();
         }
         for slot in self.jobs.drain(..) {
-            let (lock, wake) = &*slot.progress;
-            let p = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            drop(
-                wake.wait_while(p, |p| p.result.is_none())
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            Self::wait_for_job(&slot);
         }
         self.input.clear();
-        self.serial.ldm = None;
+        self.serial.ordered = None;
         self.all_jobs_completed = true;
+    }
+
+    fn wait_for_job(slot: &Slot) {
+        let (lock, wake) = &*slot.progress;
+        let p = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            wake.wait_while(p, |p| p.result.is_none())
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
@@ -1074,7 +1434,7 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use super::*;
-    use crate::encode::{context_parameter_tests::encoder_for_option_tests, LocalDictionary};
+    use crate::encode::LocalDictionary;
 
     fn pool_and_context() -> (Arc<JobPool>, MtContext) {
         let pool = Arc::new(JobPool::new(NonZeroUsize::MIN, 4).unwrap());
@@ -1095,14 +1455,6 @@ mod tests {
     fn cached_context_memory_counts_heap_storage_and_drops_it_with_the_pool() {
         let (_, context) = pool_and_context();
         let empty = context.memory_usage().unwrap();
-        context
-            .contexts
-            .available
-            .lock()
-            .unwrap()
-            .push(encoder_for_option_tests());
-        assert_eq!(context.memory_usage().unwrap(), empty);
-
         let bytes: Arc<[u8]> = Arc::from(&b"worker dictionary"[..]);
         let retained = Arc::downgrade(&bytes);
         let byte_count = bytes.len();
@@ -1114,6 +1466,214 @@ mod tests {
         assert_eq!(context.memory_usage().unwrap(), empty + byte_count);
         drop(context);
         assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn worker_context_checkout_reuses_contexts_and_drops_overflow() -> Result<()> {
+        let mut pool = Arc::new(CompressionContextPool::new(
+            NonZeroUsize::MIN,
+            AllocationPolicy::Standard,
+        )?);
+        let mut first = pool.get()?;
+        let mut second = pool.get()?;
+        first.set_raw_prefix(Arc::from(&b"first"[..]))?;
+        let bytes: Arc<[u8]> = Arc::from(&b"overflow"[..]);
+        let overflow = Arc::downgrade(&bytes);
+        second.set_raw_prefix(bytes)?;
+        pool.release(first);
+        pool.release(second);
+        assert!(overflow.upgrade().is_none());
+        CompressionContextPool::expand(&mut pool, NonZeroUsize::MIN)?;
+        let first = pool.get()?;
+        assert_eq!(&*first.prefix_dictionary.as_ref().unwrap().bytes, b"first");
+        pool.release(first);
+
+        CompressionContextPool::expand(&mut pool, NonZeroUsize::new(2).unwrap())?;
+        let mut first = pool.get()?;
+        let mut second = pool.get()?;
+        assert!(first.prefix_dictionary.is_none());
+        first.set_raw_prefix(Arc::from(&b"first grown worker"[..]))?;
+        second.set_raw_prefix(Arc::from(&b"second grown worker"[..]))?;
+        pool.release(first);
+        pool.release(second);
+        for expected in [b"second grown worker".as_slice(), b"first grown worker"] {
+            let encoder = pool.get()?;
+            assert_eq!(&*encoder.prefix_dictionary.as_ref().unwrap().bytes, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_context_pool_reports_capacity_overflow() -> Result<()> {
+        let impossible = NonZeroUsize::new(usize::MAX).unwrap();
+        assert!(matches!(
+            CompressionContextPool::new(impossible, AllocationPolicy::Standard),
+            Err(CodecError::AllocationFailed)
+        ));
+        let mut pool = Arc::new(CompressionContextPool::new(
+            NonZeroUsize::MIN,
+            AllocationPolicy::Standard,
+        )?);
+        assert_eq!(
+            CompressionContextPool::expand(&mut pool, impossible),
+            Err(CodecError::AllocationFailed)
+        );
+        Ok(())
+    }
+
+    fn finish_native_frame(context: &mut MtContext, mut input: &[u8]) -> Result<Vec<u8>> {
+        let mut encoded = Vec::new();
+        loop {
+            let mut chunk = [0; 257];
+            let step = context.compress_stream(input, &mut chunk, EndDirective::End);
+            input = &input[step.consumed..];
+            encoded.extend_from_slice(&chunk[..step.produced]);
+            if step.status? == EncodeStatus::FrameFinished {
+                assert!(input.is_empty());
+                return Ok(encoded);
+            }
+        }
+    }
+
+    #[test]
+    fn first_worker_uses_locally_prepared_dictionary_with_separate_backing() -> Result<()> {
+        let (_, mut context) = pool_and_context();
+        let (options, parameters) = settings();
+        let mut params = ContextParameters::from_compression(parameters);
+        params.options.workers = options.workers;
+        let mut random = 0x84f5_41c9u32;
+        let bytes: Arc<[u8]> = (0..4096)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut owner = Encoder::new(options)?;
+        owner.load_dictionary(Arc::clone(&bytes), DictionaryContentType::Raw)?;
+        owner.init_local_dictionary()?;
+        let local = owner.local_dictionary.take().unwrap();
+        let state = Arc::from(local.prepared.unwrap());
+        let source = &bytes[2048..];
+        let mut decoder = crate::Decoder::new(crate::DecoderOptions::default())?;
+
+        for (policy, backing) in [
+            (DictionaryAttachPolicy::Attach, None),
+            (DictionaryAttachPolicy::Reload, Some(local.bytes)),
+            (DictionaryAttachPolicy::Reload, None),
+        ] {
+            params.tuning.dictionary_attachment = policy;
+            let missing_backing = policy == DictionaryAttachPolicy::Reload && backing.is_none();
+            let dictionary = FrameDictionary::Prepared(PreparedDictionary {
+                state: Arc::clone(&state),
+                backing,
+            });
+            context.init_frame(&params, Some(dictionary), Some(source.len() as u64))?;
+            let encoded = finish_native_frame(&mut context, source);
+            if missing_backing {
+                assert_eq!(encoded, Err(CodecError::WrongDictionary));
+            } else {
+                let encoded = encoded?;
+                assert!(encoded.len() < source.len() / 4);
+                let mut decoded = vec![0; source.len()];
+                let written = decoder.decompress_using_dict(
+                    &encoded,
+                    &mut decoded,
+                    Some(Arc::clone(&bytes)),
+                )?;
+                assert_eq!(written, source.len());
+                assert_eq!(decoded, source);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_jobs_write_a_single_checksummed_frame() -> Result<()> {
+        let (_, mut context) = pool_and_context();
+        let (options, parameters) = settings();
+        let mut params = ContextParameters::from_compression(parameters);
+        params.options.workers = options.workers;
+        params.options.workers.workers = 2;
+        params.options.workers.overlap_log = Some(8);
+        params.options.frame.write_checksum = true;
+
+        let source: Vec<u8> = (0..MIN_JOB_SIZE + 8192)
+            .map(|i| (i / 9 % 251) as u8)
+            .collect();
+        for source in [&source[..], &source[..8192], &[]] {
+            context.init_frame(&params, None, Some(source.len() as u64))?;
+            let encoded = finish_native_frame(&mut context, source)?;
+            assert_eq!(
+                encoded[encoded.len() - 4..],
+                (zstd_core::xxhash::xxh64(source, 0) as u32).to_le_bytes()
+            );
+            let mut decoded = vec![0; source.len()];
+            assert_eq!(
+                crate::decode::frame_compressed_size(&encoded)?,
+                encoded.len()
+            );
+            assert_eq!(crate::decompress(&encoded, &mut decoded)?, source.len());
+            assert_eq!(decoded, source);
+            if !source.is_empty() {
+                assert!(encoded.len() < source.len() / 4);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_ldm_matches_beyond_the_workers_overlap() -> Result<()> {
+        let (_, mut context) = pool_and_context();
+        let (options, mut parameters) = settings();
+        parameters.window_log = 21;
+        let mut params = ContextParameters::from_compression(parameters);
+        params.options.workers = options.workers;
+        params.options.workers.workers = 2;
+        params.ldm.mode = ParameterSwitch::Enable;
+        params.ldm.hash_log = 16;
+        let mut random = 0x84f5_41c9u32;
+        let mut source: Vec<u8> = (0..MIN_JOB_SIZE)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        source.extend_from_within(..);
+
+        context.init_frame(&params, None, Some(source.len() as u64))?;
+        let encoded = finish_native_frame(&mut context, &source)?;
+        assert!(encoded.len() < source.len() * 3 / 4);
+        let mut decoded = vec![0; source.len()];
+        assert_eq!(crate::decompress(&encoded, &mut decoded)?, source.len());
+        assert_eq!(decoded, source);
+        Ok(())
+    }
+
+    #[test]
+    fn rsync_retries_a_boundary_spanning_buffered_and_new_input() {
+        let (_, mut context) = pool_and_context();
+        context.target_section_size = MIN_JOB_SIZE;
+        context.rsync = Some(RSyncState {
+            hit_mask: 1,
+            prime_power: super::super::rolling_hash_prime_power(RSYNC_LENGTH),
+        });
+        context.input.resize(RSYNC_MIN_BLOCK_SIZE - 2, 0);
+
+        assert!(!context.sync_point(&[0]).flush);
+        let next = [0, 0, 1, 0];
+        let sync = context.sync_point(&next);
+        assert!(sync.flush);
+        assert_eq!(sync.to_load, 3);
+
+        context.input.extend_from_slice(&next[..sync.to_load]);
+        let retry = context.sync_point(&next[sync.to_load..]);
+        assert!(retry.flush);
+        assert_eq!(retry.to_load, 0);
     }
 
     #[test]

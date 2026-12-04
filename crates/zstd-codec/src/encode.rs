@@ -799,6 +799,7 @@ struct ContextParameters {
     ldm: LdmParameters,
     tuning: ContextTuning,
     allocation_policy: workspace::AllocationPolicy,
+    use_sequence_producer: bool,
 }
 
 // Explicit parameters have no associated compression level for tracing.
@@ -865,6 +866,7 @@ impl ContextParameters {
             },
             tuning,
             allocation_policy: workspace::AllocationPolicy::default(),
+            use_sequence_producer: false,
         }
     }
 
@@ -1453,6 +1455,12 @@ enum DictionaryTableLoad {
     Full,
 }
 
+enum FrameDictionary<'a> {
+    Bytes(&'a [u8], DictionaryContentType),
+    // Local preparations do not retain their own bytes for reloads.
+    Prepared(&'a PreparedCompressionDictionary, &'a [u8]),
+}
+
 /// Counts the dictionary's owned workspace, without counting an in-arena header twice.
 pub(crate) fn sizeof_cdict(
     workspace_capacity: Option<usize>,
@@ -1781,7 +1789,6 @@ impl ContextLayout {
         params: &ContextParameters,
         pledged_size: Option<u64>,
         buffering: BufferingPolicy,
-        use_sequence_producer: bool,
     ) -> Result<Self> {
         let window_size = 1u64 << params.compression.window_log;
         let window_size = window_size.min(pledged_size.unwrap_or(u64::MAX)).max(1) as usize;
@@ -1792,10 +1799,10 @@ impl ContextLayout {
             sequences: max_nb_seq(
                 block_size,
                 params.compression.min_match,
-                use_sequence_producer,
+                params.use_sequence_producer,
             ),
             ldm_sequences: ldm::get_max_nb_seq(params.ldm, block_size),
-            external_sequences: if use_sequence_producer {
+            external_sequences: if params.use_sequence_producer {
                 sequence_bound(block_size)
             } else {
                 0
@@ -1882,9 +1889,9 @@ fn estimate_context_with_options(
         ldm,
         tuning,
         allocation_policy: workspace::AllocationPolicy::Standard,
+        use_sequence_producer,
     };
-    ContextLayout::new(&params, None, buffering, use_sequence_producer)?
-        .workspace_size(&params, true)
+    ContextLayout::new(&params, None, buffering)?.workspace_size(&params, true)
 }
 
 fn estimate_context_with_c_params(
@@ -2000,8 +2007,8 @@ pub fn compress_bound(source_size: usize) -> Result<usize> {
 }
 
 /// Encodes one frame with the given level and library frame defaults.
-pub fn compress(_src: &[u8], _dst: &mut [u8], _level: i32) -> Result<usize> {
-    todo!()
+pub fn compress(src: &[u8], dst: &mut [u8], level: i32) -> Result<usize> {
+    Encoder::new(EncoderOptions::default())?.compress_cctx(src, dst, level)
 }
 
 /// Writes one skippable frame (variant 0 through 15) and returns its total size.
@@ -2096,9 +2103,17 @@ struct StableInputCursor {
     positions: Range<usize>,
 }
 
+enum AppliedSequenceProducer {
+    None,
+    // The requested registration still owns the producer selected for this frame.
+    Requested,
+    Retained(Box<dyn SequenceProducer>),
+}
+
 pub struct Encoder {
     options: EncoderOptions,
-    _producer: Option<Box<dyn SequenceProducer>>,
+    requested_producer: Option<Box<dyn SequenceProducer>>,
+    applied_producer: AppliedSequenceProducer,
     stage: CompressionStage,
     parameters_changed: bool,
     tuning: ContextTuning,
@@ -2167,7 +2182,7 @@ impl Encoder {
         if pledged_size.is_none() {
             params.options.frame.write_content_size = false;
         }
-        let layout = ContextLayout::new(&params, pledged_size, buffering, self.has_ext_seq_prod())?;
+        let layout = ContextLayout::new(&params, pledged_size, buffering)?;
         let fixed = self.workspace.fixed_storage().is_some();
         let needed = layout.workspace_size(&params, fixed)?;
         let mut reset_indexes = !self.initialized
@@ -2327,6 +2342,11 @@ impl Encoder {
         self.output_buffer.try_reserve_exact(layout.output_buffer)?;
         self.output_flushed = 0;
         self.frame_ended = false;
+        self.applied_producer = if params.use_sequence_producer {
+            AppliedSequenceProducer::Requested
+        } else {
+            AppliedSequenceProducer::None
+        };
         self.applied_parameters = Some(params);
         self.reference_external_sequences(Vec::new())?;
         debug_assert!(self.workspace.estimated_space_within_bounds(needed));
@@ -2476,6 +2496,7 @@ impl Encoder {
                 ..self.tuning
             },
             allocation_policy: self.allocation_policy.clone(),
+            use_sequence_producer: self.has_ext_seq_prod(),
         };
         self.reset_cctx_internal(
             params,
@@ -3059,7 +3080,8 @@ impl Encoder {
         let (options, tuning) = init_requested_parameters(default_compression_level());
         Self {
             options,
-            _producer: None,
+            requested_producer: None,
+            applied_producer: AppliedSequenceProducer::None,
             stage: CompressionStage::Created,
             parameters_changed: false,
             tuning,
@@ -3587,9 +3609,17 @@ impl Encoder {
         todo!()
     }
 
-    /// Registration persists across sessions. A producer is incompatible with workers or LDM.
+    /// Registration takes effect on the next frame and persists across sessions.
+    /// A producer is incompatible with workers or LDM.
     pub fn set_sequence_producer(&mut self, producer: Option<Box<dyn SequenceProducer>>) {
-        register_sequence_producer(&mut self._producer, producer);
+        if matches!(self.applied_producer, AppliedSequenceProducer::Requested) {
+            let applied = self
+                .requested_producer
+                .take()
+                .expect("frame uses the requested producer");
+            self.applied_producer = AppliedSequenceProducer::Retained(applied);
+        }
+        register_sequence_producer(&mut self.requested_producer, producer);
     }
 
     /// Returns full sequences, including a trailing-literal delimiter for each block.
@@ -5273,7 +5303,7 @@ struct BlockSummary {
 
 impl Encoder {
     fn has_ext_seq_prod(&self) -> bool {
-        self._producer.is_some()
+        self.requested_producer.is_some()
     }
 
     fn in_buffer_for_end_flush(&self) -> Option<StableInputCursor> {
@@ -6458,7 +6488,8 @@ mod context_parameter_tests {
         // The frame encoder's constructor is owned by a later migration task.
         Encoder {
             options: EncoderOptions::default(),
-            _producer: None,
+            requested_producer: None,
+            applied_producer: AppliedSequenceProducer::None,
             stage: CompressionStage::Created,
             parameters_changed: false,
             tuning: ContextTuning {
@@ -6770,6 +6801,7 @@ mod context_parameter_tests {
             },
             tuning: encoder.tuning,
             allocation_policy: workspace::AllocationPolicy::default(),
+            use_sequence_producer: encoder.has_ext_seq_prod(),
         }
     }
 
@@ -7553,10 +7585,19 @@ impl Encoder {
         let block_end = block_start
             .checked_add(src.len() as u32)
             .ok_or(CodecError::FrameIndexTooLarge)?;
+        let producer = match &mut self.applied_producer {
+            AppliedSequenceProducer::None => None,
+            AppliedSequenceProducer::Requested => Some(
+                self.requested_producer
+                    .as_mut()
+                    .expect("frame uses the requested producer"),
+            ),
+            AppliedSequenceProducer::Retained(producer) => Some(producer),
+        };
         let trailing = if self.external_sequences.position < self.external_sequences.sequences.len()
         {
             debug_assert_ne!(params.ldm.mode, ParameterSwitch::Enable);
-            if self._producer.is_some() {
+            if producer.is_some() {
                 return Err(CodecError::UnsupportedParameterCombination);
             }
             ldm::block_compress(
@@ -7569,7 +7610,7 @@ impl Encoder {
                 src,
             )?
         } else if params.ldm.mode == ParameterSwitch::Enable {
-            if self._producer.is_some() {
+            if producer.is_some() {
                 return Err(CodecError::UnsupportedParameterCombination);
             }
             let ldm_state = self
@@ -7600,7 +7641,7 @@ impl Encoder {
             debug_assert_eq!(raw.position, raw.sequences.len());
             trailing
         } else {
-            if let Some(producer) = self._producer.as_mut() {
+            if let Some(producer) = producer {
                 let output = &mut self.producer_output;
                 let capacity = sequence_bound(self.block_size_max.max(src.len()));
                 if output.len() < capacity {
@@ -8994,6 +9035,247 @@ fn compress_insert_dictionary(
 const USE_CDICT_PARAMS_SOURCE_SIZE_CUTOFF: u64 = 128 * 1024;
 const USE_CDICT_PARAMS_DICTIONARY_SIZE_MULTIPLIER: u64 = 6;
 
+fn normalize_legacy_level(level: i32) -> i32 {
+    if level == 0 {
+        default_compression_level()
+    } else {
+        level
+    }
+}
+
+fn use_cdict_parameters(dictionary: &PreparedCompressionDictionary, pledge: Option<u64>) -> bool {
+    dictionary.compression_level.is_none()
+        || pledge.is_none_or(|size| {
+            size < USE_CDICT_PARAMS_SOURCE_SIZE_CUTOFF
+                || size
+                    < (dictionary.content_size as u64)
+                        .saturating_mul(USE_CDICT_PARAMS_DICTIONARY_SIZE_MULTIPLIER)
+        })
+}
+
+impl Encoder {
+    fn compress_begin_internal(
+        &mut self,
+        dictionary: Option<FrameDictionary<'_>>,
+        table_load: DictionaryTableLoad,
+        params: ContextParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        let pledged_size = pledged_size.filter(|&size| size != u64::MAX);
+        let (bytes, kind) = match dictionary {
+            Some(FrameDictionary::Prepared(dictionary, bytes)) => {
+                if dictionary.content_size != 0
+                    && use_cdict_parameters(dictionary, pledged_size)
+                    && params.tuning.dictionary_attachment != DictionaryAttachPolicy::Reload
+                {
+                    return self.reset_cctx_using_cdict(
+                        dictionary,
+                        params,
+                        pledged_size,
+                        buffering,
+                    );
+                }
+                (
+                    dictionary.retained_bytes.as_deref().unwrap_or(bytes),
+                    dictionary.content_type,
+                )
+            }
+            Some(FrameDictionary::Bytes(bytes, kind)) => (bytes, kind),
+            None => (&[][..], DictionaryContentType::Auto),
+        };
+        self.reset_cctx_internal(
+            params,
+            pledged_size,
+            bytes.len(),
+            CompressionResetPolicy::MakeClean,
+            buffering,
+        )?;
+        let block = self
+            .block_state
+            .as_mut()
+            .expect("reset initializes the block state");
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .expect("reset applies parameters");
+        self.dictionary_id = compress_insert_dictionary(
+            (&mut block.previous, &mut block.match_state),
+            self.ldm_state.as_deref_mut(),
+            &mut self.workspace,
+            params,
+            bytes,
+            kind,
+            (table_load, TableFillPurpose::Context),
+        )?;
+        self.dictionary_content_size = bytes.len();
+        Ok(())
+    }
+
+    fn compress_begin_advanced_internal(
+        &mut self,
+        dictionary: Option<FrameDictionary<'_>>,
+        table_load: DictionaryTableLoad,
+        params: ContextParameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        validate_parameters(params.compression)?;
+        self.compress_begin_internal(
+            dictionary,
+            table_load,
+            params,
+            pledged_size,
+            BufferingPolicy::Direct,
+        )
+    }
+
+    /// Starts a direct frame with explicit parameters and an optional raw or formatted dictionary.
+    pub fn compress_begin_advanced(
+        &mut self,
+        dictionary: &[u8],
+        params: Parameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        self.compress_begin_advanced_internal(
+            Some(FrameDictionary::Bytes(
+                dictionary,
+                DictionaryContentType::Auto,
+            )),
+            DictionaryTableLoad::Fast,
+            ContextParameters::init_advanced(params)?,
+            pledged_size,
+        )
+    }
+
+    fn compress_begin_using_dict_deprecated(
+        &mut self,
+        dictionary: &[u8],
+        level: i32,
+    ) -> Result<()> {
+        let params = get_params_internal(
+            level,
+            None,
+            dictionary.len(),
+            CompressionParameterMode::NoAttach,
+        );
+        self.compress_begin_internal(
+            Some(FrameDictionary::Bytes(
+                dictionary,
+                DictionaryContentType::Auto,
+            )),
+            DictionaryTableLoad::Fast,
+            ContextParameters::init_internal(params, normalize_legacy_level(level)),
+            None,
+            BufferingPolicy::Direct,
+        )
+    }
+
+    /// Starts a direct frame with an unknown source size.
+    pub fn compress_begin_using_dict(&mut self, dictionary: &[u8], level: i32) -> Result<()> {
+        self.compress_begin_using_dict_deprecated(dictionary, level)
+    }
+
+    pub fn compress_begin(&mut self, level: i32) -> Result<()> {
+        self.compress_begin_using_dict_deprecated(&[], level)
+    }
+
+    fn write_epilogue(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if self.stage == CompressionStage::Created {
+            return Err(CodecError::WrongStage);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let mut written = 0;
+        if self.stage == CompressionStage::Init {
+            written = write_frame_header(dst, params, Some(0), 0)?;
+            self.stage = CompressionStage::Ongoing;
+        }
+        if self.stage != CompressionStage::Ending {
+            written += write_last_empty_block(&mut dst[written..])?;
+        }
+        if params.options.frame.write_checksum {
+            let checksum = (self.checksum.digest() as u32).to_le_bytes();
+            dst[written..]
+                .get_mut(..FRAME_CHECKSUM_SIZE)
+                .ok_or(CodecError::DestinationTooSmall)?
+                .copy_from_slice(&checksum);
+            written += FRAME_CHECKSUM_SIZE;
+        }
+        self.stage = CompressionStage::Created;
+        self.applied_producer = AppliedSequenceProducer::None;
+        Ok(written)
+    }
+
+    // The reference disables its weak-symbol trace hooks on macOS.
+    fn cctx_trace(&self, _extra_compressed_size: usize) {}
+
+    fn compress_end_public(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
+        let written = self.compress_continue_internal(dst, src, true, true)?;
+        let epilogue = self.write_epilogue(&mut dst[written..])?;
+        if self
+            .pledged_size
+            .is_some_and(|size| size != self.consumed_size)
+        {
+            return Err(CodecError::WrongSourceSize);
+        }
+        self.cctx_trace(epilogue);
+        Ok(written + epilogue)
+    }
+
+    /// Encodes the last input and closes an initialized direct frame.
+    pub fn compress_end(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        self.compress_end_public(dst, src)
+    }
+
+    fn compress_advanced_internal(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &[u8],
+        params: ContextParameters,
+    ) -> Result<usize> {
+        self.compress_begin_internal(
+            Some(FrameDictionary::Bytes(
+                dictionary,
+                DictionaryContentType::Auto,
+            )),
+            DictionaryTableLoad::Fast,
+            params,
+            Some(src.len() as u64),
+            BufferingPolicy::Direct,
+        )?;
+        self.compress_end_public(dst, src)
+    }
+
+    /// One-shot compression with library frame defaults and dictionary bytes.
+    pub fn compress_using_dict(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &[u8],
+        level: i32,
+    ) -> Result<usize> {
+        let params = get_params_internal(
+            level,
+            Some(src.len() as u64),
+            dictionary.len(),
+            CompressionParameterMode::NoAttach,
+        );
+        self.compress_advanced_internal(
+            src,
+            dst,
+            dictionary,
+            ContextParameters::init_internal(params, normalize_legacy_level(level)),
+        )
+    }
+
+    fn compress_cctx(&mut self, src: &[u8], dst: &mut [u8], level: i32) -> Result<usize> {
+        self.compress_using_dict(src, dst, &[], level)
+    }
+}
+
 fn init_cdict_internal(
     dictionary: &mut PreparedCompressionDictionary,
     mut params: ContextParameters,
@@ -9180,6 +9462,1010 @@ fn prepare_cdict_with_options(
         create_cdict_advanced_internal(bytes, content_type, copy_content, &params)?;
     init_cdict_internal(&mut dictionary, params, bytes)?;
     Ok(dictionary)
+}
+
+/// Estimates the workspace for a prepared dictionary, including dedicated row search.
+pub fn estimate_cdict_size_advanced(
+    size: usize,
+    params: CompressionParameters,
+    copy_content: bool,
+) -> Result<usize> {
+    validate_parameters(params)?;
+    let row_mode = resolve_row_match_finder_mode(ParameterSwitch::Auto, &params);
+    let match_size = sizeof_match_state(&params, row_mode, true, ResetTarget::PreparedDictionary)?;
+    let content_size = if copy_content { size } else { 0 };
+    let aligned_content = workspace::aligned_alloc_size(content_size, size_of::<usize>())?;
+    if aligned_content < content_size {
+        return Err(CodecError::AllocationFailed);
+    }
+    let header = workspace::aligned_alloc_size(
+        size_of::<PreparedCompressionDictionary>(),
+        size_of::<usize>(),
+    )?;
+    let scratch = workspace::aligned_alloc_size(huffman::WORKSPACE_SIZE, size_of::<usize>())?;
+    header
+        .checked_add(scratch)
+        .and_then(|size| size.checked_add(match_size))
+        .and_then(|size| size.checked_add(aligned_content))
+        .ok_or(CodecError::AllocationFailed)
+}
+
+pub fn estimate_cdict_size(size: usize, level: i32) -> Result<usize> {
+    let params = get_c_params_internal(
+        level,
+        None,
+        size,
+        CompressionParameterMode::CreateDictionary,
+    );
+    estimate_cdict_size_advanced(size, params, true)
+}
+
+pub(crate) fn create_cdict_advanced(
+    bytes: Arc<[u8]>,
+    copy_content: bool,
+    kind: DictionaryContentType,
+    params: CompressionParameters,
+    allocator: Option<Arc<dyn EncoderAllocator>>,
+) -> Result<PreparedCompressionDictionary> {
+    let options = normalize_encoder_options(EncoderOptions {
+        search: params.into(),
+        ..EncoderOptions::default()
+    })?;
+    create_cdict_advanced2(
+        bytes,
+        kind,
+        copy_content,
+        options,
+        ContextTuning::default(),
+        allocator,
+    )
+}
+
+fn create_cdict_at_level(
+    bytes: Arc<[u8]>,
+    copy_content: bool,
+    level: i32,
+) -> Result<PreparedCompressionDictionary> {
+    let params = get_c_params_internal(
+        level,
+        None,
+        bytes.len(),
+        CompressionParameterMode::CreateDictionary,
+    );
+    let mut dictionary = create_cdict_advanced(
+        bytes,
+        copy_content,
+        DictionaryContentType::Auto,
+        params,
+        None,
+    )?;
+    dictionary.compression_level = std::num::NonZeroI32::new(normalize_legacy_level(level));
+    Ok(dictionary)
+}
+
+pub(crate) fn create_cdict(bytes: Arc<[u8]>, level: i32) -> Result<PreparedCompressionDictionary> {
+    create_cdict_at_level(bytes, true, level)
+}
+
+pub(crate) fn create_cdict_by_reference(
+    bytes: Arc<[u8]>,
+    level: i32,
+) -> Result<PreparedCompressionDictionary> {
+    create_cdict_at_level(bytes, false, level)
+}
+
+pub(crate) fn init_static_cdict(
+    storage: (Box<[u32]>, Box<[u8]>, usize),
+    bytes: Arc<[u8]>,
+    copy_content: bool,
+    kind: DictionaryContentType,
+    compression: CompressionParameters,
+) -> Result<PreparedCompressionDictionary> {
+    let required = estimate_cdict_size_advanced(bytes.len(), compression, copy_content)?;
+    let (tables, backing, origin) = storage;
+    let mut workspace = workspace::Workspace::fixed(tables, backing, origin)?;
+    if workspace.capacity() < required {
+        return Err(CodecError::AllocationFailed);
+    }
+    workspace.reserve_object(size_of::<PreparedCompressionDictionary>())?;
+    let content_size = bytes.len();
+    let retained_bytes = if copy_content && !bytes.is_empty() {
+        workspace.reserve_object(content_size)?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(content_size)?;
+        copy.extend_from_slice(&bytes);
+        Arc::from(copy)
+    } else {
+        bytes
+    };
+    let entropy_workspace = workspace.reserve_object(huffman::WORKSPACE_SIZE)?;
+    let params = ContextParameters::init_advanced(Parameters {
+        compression,
+        frame: FrameParameters::default(),
+    })?;
+    let mut dictionary = PreparedCompressionDictionary {
+        retained_bytes: Some(retained_bytes),
+        content_size,
+        content_type: kind,
+        entropy_workspace,
+        workspace,
+        match_state: Arc::new(MatchState {
+            window: Window::default(),
+            loaded_dictionary_end: None,
+            next_to_update: WINDOW_START_INDEX,
+            hash_log3: 0,
+            row_hash_log: 0,
+            tags: Vec::new(),
+            hash_cache: [0; ROW_HASH_CACHE_SIZE],
+            hash_salt: 0,
+            hash_salt_entropy: 0,
+            hash_table: Vec::new(),
+            hash_table3: Vec::new(),
+            chain_table: Vec::new(),
+            force_non_contiguous: false,
+            dedicated_dictionary_search: false,
+            optimal: None,
+            dictionary_match_state: None,
+            parameters: compression,
+            ldm_sequences: None,
+            prefetch_dictionary_tables: false,
+            lazy_skipping: false,
+        }),
+        block_state: CompressedBlockState::default(),
+        allocation_policy: workspace::AllocationPolicy::Standard,
+        id: 0,
+        compression_level: None,
+        row_match_finder: params.options.row_match_finder,
+    };
+    init_cdict_internal(&mut dictionary, params, &[])?;
+    Ok(dictionary)
+}
+
+impl Encoder {
+    fn compress_begin_using_cdict_internal(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+        frame: FrameParameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        let pledged_size = pledged_size.filter(|&size| size != u64::MAX);
+        let level = dictionary
+            .compression_level
+            .map_or(NO_COMPRESSION_LEVEL, |level| level.get());
+        let compression = if use_cdict_parameters(dictionary, pledged_size) {
+            get_c_params_from_cdict(&dictionary.match_state)
+        } else {
+            parameters_for_level(level, pledged_size, dictionary.content_size).compression
+        };
+        let mut params = ContextParameters::init_internal(Parameters { compression, frame }, level);
+        // Accommodate the known input without increasing the window past level 1's limit.
+        if let Some(size) = pledged_size {
+            let size = size.min(1 << 19) as u32;
+            let required_log = (u32::BITS - size.saturating_sub(1).leading_zeros()).max(1);
+            params.compression.window_log = params.compression.window_log.max(required_log);
+        }
+        self.compress_begin_internal(
+            Some(FrameDictionary::Prepared(dictionary, &[])),
+            DictionaryTableLoad::Fast,
+            params,
+            pledged_size,
+            BufferingPolicy::Direct,
+        )
+    }
+
+    fn compress_begin_using_cdict_advanced(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+        frame: FrameParameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        self.compress_begin_using_cdict_internal(dictionary, frame, pledged_size)
+    }
+
+    fn compress_begin_using_cdict_deprecated(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+    ) -> Result<()> {
+        self.compress_begin_using_cdict_internal(
+            dictionary,
+            FrameParameters {
+                write_content_size: false,
+                ..FrameParameters::default()
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn compress_begin_using_cdict(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+    ) -> Result<()> {
+        self.compress_begin_using_cdict_deprecated(dictionary)
+    }
+
+    fn compress_using_cdict_internal(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &PreparedCompressionDictionary,
+        frame: FrameParameters,
+    ) -> Result<usize> {
+        self.compress_begin_using_cdict_advanced(dictionary, frame, Some(src.len() as u64))?;
+        self.compress_end_public(dst, src)
+    }
+
+    pub(crate) fn compress_using_cdict_advanced(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &PreparedCompressionDictionary,
+        frame: FrameParameters,
+    ) -> Result<usize> {
+        self.compress_using_cdict_internal(src, dst, dictionary, frame)
+    }
+
+    pub(crate) fn compress_using_cdict(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &PreparedCompressionDictionary,
+    ) -> Result<usize> {
+        self.compress_using_cdict_internal(src, dst, dictionary, FrameParameters::default())
+    }
+}
+
+pub const fn compression_stream_out_size() -> usize {
+    RECOMMENDED_OUTPUT_SIZE
+}
+
+fn get_c_param_mode(
+    dictionary: Option<&PreparedCompressionDictionary>,
+    params: &ContextParameters,
+    pledged_size: Option<u64>,
+) -> CompressionParameterMode {
+    let pledged_size = pledged_size.filter(|&size| size != u64::MAX);
+    if dictionary
+        .is_some_and(|dictionary| should_attach_dict(&dictionary.match_state, params, pledged_size))
+    {
+        CompressionParameterMode::Attach
+    } else {
+        CompressionParameterMode::NoAttach
+    }
+}
+
+impl Encoder {
+    pub fn create_cstream() -> Result<Self> {
+        Self::new(EncoderOptions::default())
+    }
+
+    pub fn init_static_cstream(
+        tables: Box<[u32]>,
+        bytes: Box<[u8]>,
+        origin: usize,
+    ) -> Result<Self> {
+        Self::new_with_fixed_workspace(tables, bytes, origin)
+    }
+
+    pub fn create_cstream_advanced(
+        allocator: Arc<impl EncoderAllocator + 'static>,
+    ) -> Result<Self> {
+        Self::new_with_allocation_policy(EncoderOptions::default(), allocator)
+    }
+
+    pub fn free_cstream(self) {
+        drop(self);
+    }
+
+    /// Resets frame progress, retaining settings and any sticky dictionary.
+    /// The legacy stream API treats a zero pledge as unknown.
+    pub fn reset_cstream(&mut self, pledge: Option<u64>) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_pledged_size(pledge.filter(|&size| size != 0))
+    }
+
+    fn init_cstream_internal(
+        &mut self,
+        dictionary: Option<&[u8]>,
+        prepared: Option<Arc<CompressionDictionary>>,
+        params: &ContextParameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_pledged_size(pledged_size)?;
+        self.options = params.options;
+        self.tuning = params.tuning;
+        match dictionary {
+            Some(bytes) if prepared.is_none() => {
+                self.load_dictionary_copy(bytes, DictionaryContentType::Auto)
+            }
+            Some(_) => Err(CodecError::WrongDictionary),
+            None => self.set_dictionary(prepared),
+        }
+    }
+
+    pub fn init_cstream_using_cdict_advanced(
+        &mut self,
+        dictionary: Option<Arc<CompressionDictionary>>,
+        frame: FrameParameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_pledged_size(pledged_size)?;
+        self.options.frame = frame;
+        self.set_dictionary(dictionary)
+    }
+
+    pub fn init_cstream_using_cdict(
+        &mut self,
+        dictionary: Option<Arc<CompressionDictionary>>,
+    ) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_dictionary(dictionary)
+    }
+
+    pub fn init_cstream_advanced(
+        &mut self,
+        dictionary: &[u8],
+        params: Parameters,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        let pledge = pledged_size.filter(|&size| size != 0 || params.frame.write_content_size);
+        self.set_pledged_size(pledge)?;
+        validate_parameters(params.compression)?;
+        self.options.search = params.compression.into();
+        self.options.frame = params.frame;
+        self.options.level = NO_COMPRESSION_LEVEL;
+        self.load_dictionary_copy(dictionary, DictionaryContentType::Auto)
+    }
+
+    pub fn init_cstream_using_dict(&mut self, dictionary: &[u8], level: i32) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_parameter(EncoderParameter::CompressionLevel, level)?;
+        self.load_dictionary_copy(dictionary, DictionaryContentType::Auto)
+    }
+
+    pub fn init_cstream_src_size(&mut self, level: i32, pledged_size: Option<u64>) -> Result<()> {
+        self.init_cstream(level)?;
+        self.set_pledged_size(pledged_size.filter(|&size| size != 0))
+    }
+
+    pub fn init_cstream(&mut self, level: i32) -> Result<()> {
+        self.reset(ResetDirective::Session)?;
+        self.set_dictionary(None)?;
+        self.set_parameter(EncoderParameter::CompressionLevel, level)?;
+        Ok(())
+    }
+
+    /// Drives the initialized serial stream. The returned hint is for input,
+    /// not the amount of output still buffered.
+    fn compress_stream_generic(
+        &mut self,
+        src: &[u8],
+        input_pos: &mut usize,
+        dst: &mut [u8],
+        output_pos: &mut usize,
+        directive: EndDirective,
+    ) -> Result<usize> {
+        if self.stream_stage == StreamStage::Init {
+            return Err(CodecError::MissingInitialization);
+        }
+        if *input_pos > src.len() {
+            return Err(CodecError::WrongSourceSize);
+        }
+        if *output_pos > dst.len() {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?;
+        let input_buffered = params.tuning.input_buffer_mode == BufferMode::Buffered;
+        let output_stable = params.tuning.output_buffer_mode == BufferMode::Stable;
+        let layout = ContextLayout::new(params, self.pledged_size, self.buffering_policy)?;
+        if !input_buffered {
+            *input_pos = input_pos
+                .checked_sub(self.stable_input_not_consumed)
+                .ok_or(CodecError::StabilityConditionViolated)?;
+            self.stable_input_not_consumed = 0;
+        }
+        let (mut ip, mut op) = (*input_pos, *output_pos);
+
+        loop {
+            match self.stream_stage {
+                StreamStage::Init => return Err(CodecError::MissingInitialization),
+                StreamStage::Load => {
+                    if directive == EndDirective::End
+                        && self.input_buffer.is_empty()
+                        && (output_stable
+                            || compress_bound(src.len() - ip)
+                                .is_ok_and(|bound| dst.len() - op >= bound))
+                    {
+                        op += self.compress_end_public(&mut dst[op..], &src[ip..])?;
+                        ip = src.len();
+                        self.frame_ended = true;
+                        self.reset(ResetDirective::Session)?;
+                        break;
+                    }
+
+                    let block_size = if input_buffered {
+                        let load =
+                            (self.input_target - self.input_buffer.len()).min(src.len() - ip);
+                        self.input_buffer.extend_from_slice(&src[ip..ip + load]);
+                        ip += load;
+                        let pending = self.input_buffer.len() - self.input_to_compress;
+                        if (directive == EndDirective::Continue
+                            && self.input_buffer.len() < self.input_target)
+                            || (directive == EndDirective::Flush && pending == 0)
+                        {
+                            break;
+                        }
+                        pending
+                    } else {
+                        let available = src.len() - ip;
+                        if directive == EndDirective::Continue && available < self.block_size_max {
+                            self.stable_input_not_consumed = available;
+                            ip = src.len();
+                            break;
+                        }
+                        if directive == EndDirective::Flush && available == 0 {
+                            break;
+                        }
+                        available.min(self.block_size_max)
+                    };
+                    let input_end = if input_buffered { ip } else { ip + block_size };
+                    let last = directive == EndDirective::End && input_end == src.len();
+                    let into_dst = output_stable || dst.len() - op >= compress_bound(block_size)?;
+                    // The compression window retains its own history. Move the staging buffers
+                    // out temporarily so neither aliases the mutable context during encoding.
+                    let buffered_input =
+                        input_buffered.then(|| std::mem::take(&mut self.input_buffer));
+                    let input = match &buffered_input {
+                        Some(buffer) => &buffer[self.input_to_compress..],
+                        None => &src[ip..input_end],
+                    };
+                    let encode = if last {
+                        Self::compress_end_public
+                    } else {
+                        Self::compress_continue_public
+                    };
+                    let written = if into_dst {
+                        encode(self, &mut dst[op..], input)
+                    } else {
+                        let mut buffer = std::mem::take(&mut self.output_buffer);
+                        buffer.resize(layout.output_buffer, 0);
+                        let written = encode(self, &mut buffer, input);
+                        match written {
+                            Ok(size) => buffer.truncate(size),
+                            Err(_) => buffer.clear(),
+                        }
+                        self.output_buffer = buffer;
+                        written
+                    };
+                    if let Some(buffer) = buffered_input {
+                        self.input_buffer = buffer;
+                    }
+                    let written = written?;
+                    ip = input_end;
+                    self.frame_ended = last;
+                    if input_buffered {
+                        self.input_target = self.input_buffer.len() + self.block_size_max;
+                        if self.input_target > layout.input_buffer {
+                            self.input_buffer.clear();
+                            self.input_target = self.block_size_max;
+                        }
+                        self.input_to_compress = self.input_buffer.len();
+                    }
+                    if into_dst {
+                        op += written;
+                        if last {
+                            self.reset(ResetDirective::Session)?;
+                            break;
+                        }
+                    } else {
+                        self.output_flushed = 0;
+                        self.stream_stage = StreamStage::Flush;
+                    }
+                }
+                StreamStage::Flush => {
+                    let pending = &self.output_buffer[self.output_flushed..];
+                    let flush = pending.len().min(dst.len() - op);
+                    dst[op..op + flush].copy_from_slice(&pending[..flush]);
+                    op += flush;
+                    self.output_flushed += flush;
+                    if flush != pending.len() {
+                        break;
+                    }
+                    self.output_buffer.clear();
+                    self.output_flushed = 0;
+                    if self.frame_ended {
+                        self.reset(ResetDirective::Session)?;
+                        break;
+                    }
+                    self.stream_stage = StreamStage::Load;
+                }
+            }
+        }
+
+        *input_pos = ip;
+        *output_pos = op;
+        Ok(if self.frame_ended {
+            0
+        } else {
+            self.next_input_size_hint()
+        })
+    }
+}
+
+#[cfg(test)]
+mod compression_session_tests {
+    use super::*;
+    use crate::decode::{block::block_header, decompress, frame_content_size};
+    use crate::wire::BlockType;
+
+    #[test]
+    fn initialized_frame_keeps_its_sequence_producer() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProducer(Arc<AtomicUsize>);
+
+        impl SequenceProducer for CountingProducer {
+            fn produce(
+                &mut self,
+                src: &[u8],
+                _: &[u8],
+                _: i32,
+                _: usize,
+                sequences: &mut [Sequence],
+            ) -> Result<usize> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                sequences[0] = Sequence {
+                    literal_length: src.len() as u32,
+                    ..Sequence::default()
+                };
+                Ok(1)
+            }
+        }
+
+        let src = b"direct frame producer".repeat(75);
+        let (head, tail) = src.split_at(src.len() / 2);
+        let mut frame = vec![0; compress_bound(head.len())? + compress_bound(tail.len())?];
+        let mut source = Encoder::create_cstream()?;
+        source.compress_begin(3)?;
+        let mut encoder = Encoder::create_cstream()?;
+
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        encoder.set_sequence_producer(Some(Box::new(CountingProducer(Arc::clone(&first)))));
+        encoder.copy_from_initialized(&source, None)?;
+        encoder.set_sequence_producer(Some(Box::new(CountingProducer(Arc::clone(&second)))));
+        let written = encoder.compress_continue(head, &mut frame)?;
+        encoder.compress_end(tail, &mut frame[written..])?;
+        assert_eq!(first.load(Ordering::Relaxed), 2);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&first), 1);
+
+        encoder.copy_from_initialized(&source, None)?;
+        encoder.set_sequence_producer(None);
+        encoder.compress_end(&src, &mut frame)?;
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+
+        encoder.copy_from_initialized(&source, None)?;
+        encoder.compress_end(&src, &mut frame)?;
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_direct_frames_ignore_a_registered_sequence_producer() -> Result<()> {
+        struct FailingProducer;
+
+        impl SequenceProducer for FailingProducer {
+            fn produce(
+                &mut self,
+                _: &[u8],
+                _: &[u8],
+                _: i32,
+                _: usize,
+                _: &mut [Sequence],
+            ) -> Result<usize> {
+                Err(CodecError::SequenceProducerFailed)
+            }
+        }
+
+        let dictionary = b"direct dictionary history";
+        let src = dictionary.repeat(75);
+        let mut baseline = Encoder::create_cstream()?;
+        let mut expected = vec![0; compress_bound(src.len())?];
+        let expected_size = baseline.compress_using_dict(&src, &mut expected, dictionary, 3)?;
+
+        let mut encoder = Encoder::create_cstream()?;
+        encoder.set_sequence_producer(Some(Box::new(FailingProducer)));
+        let mut frame = vec![0; expected.len()];
+        let size = encoder.compress_using_dict(&src, &mut frame, dictionary, 3)?;
+        assert_eq!(&frame[..size], &expected[..expected_size]);
+
+        encoder.compress_begin_using_dict(dictionary, 3)?;
+        assert!(encoder.compress_end(&src, &mut frame)? > 0);
+
+        let pledge = Some(src.len() as u64);
+        let params = ContextParameters {
+            use_sequence_producer: encoder.has_ext_seq_prod(),
+            ..ContextParameters::from_compression(parameters_for_level(3, pledge, 0).compression)
+        };
+        encoder.compress_begin_internal(
+            None,
+            DictionaryTableLoad::Fast,
+            params,
+            pledge,
+            BufferingPolicy::Direct,
+        )?;
+        assert_eq!(
+            encoder.compress_end(&src, &mut frame),
+            Err(CodecError::SequenceProducerFailed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_shot_and_direct_end_write_complete_frames() -> Result<()> {
+        let mut frame = vec![0; compress_bound(2048)?];
+        let size = compress(&[], &mut frame, 0)?;
+        assert_eq!(&frame[..size], b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00");
+
+        let src = b"direct frame checksum".repeat(75);
+        for level in [1, 3, 9] {
+            let size = compress(&src, &mut frame, level)?;
+            let mut decoded = vec![0; src.len()];
+            assert_eq!(decompress(&frame[..size], &mut decoded)?, src.len());
+            assert_eq!(decoded, src);
+        }
+
+        let mut encoder = Encoder::create_cstream()?;
+        assert_eq!(
+            encoder.compress_end(&[], &mut frame),
+            Err(CodecError::WrongStage)
+        );
+        let mut params = parameters_for_level(3, Some(src.len() as u64), 0);
+        params.frame.write_checksum = true;
+        encoder.compress_begin_advanced(&[], params, Some(src.len() as u64))?;
+        let header = encoder.compress_continue(&[], &mut frame)?;
+        let size = header + encoder.compress_end(&src, &mut frame[header..])?;
+        let block = block_header(&frame[header..size])?;
+        assert_eq!(block.block_type, BlockType::Compressed);
+        assert!(block.last);
+        let mut hash = Xxh64::new(0);
+        hash.update(&src);
+        assert_eq!(
+            &frame[size - 4..size],
+            &(hash.digest() as u32).to_le_bytes()
+        );
+
+        encoder.compress_begin_advanced(&[], params, Some(src.len() as u64 + 1))?;
+        assert_eq!(
+            encoder.compress_end(&src, &mut frame),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(encoder.stage, CompressionStage::Created);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_frame_can_end_without_more_input() -> Result<()> {
+        let src = b"all input arrives before the end call".repeat(32);
+        let pledge = Some(src.len() as u64);
+        let mut params = parameters_for_level(3, pledge, 0);
+        params.frame.write_checksum = true;
+        const TRAILER_SIZE: usize = BLOCK_HEADER_SIZE + FRAME_CHECKSUM_SIZE;
+        let mut frame = vec![0; compress_bound(src.len())? + TRAILER_SIZE];
+        let mut encoder = Encoder::create_cstream()?;
+
+        encoder.compress_begin_advanced(&[], params, pledge)?;
+        encoder.compress_continue(&src, &mut frame)?;
+        assert_eq!(
+            encoder.compress_end(&[], &mut [0; TRAILER_SIZE - 1]),
+            Err(CodecError::DestinationTooSmall)
+        );
+
+        encoder.compress_begin_advanced(&[], params, pledge)?;
+        let written = encoder.compress_continue(&src, &mut frame)?;
+        let ended = encoder.compress_end(&[], &mut frame[written..written + TRAILER_SIZE])?;
+        assert_eq!(ended, TRAILER_SIZE);
+        assert_eq!(&frame[written..written + BLOCK_HEADER_SIZE], &[1, 0, 0]);
+        let mut decoded = vec![0; src.len()];
+        assert_eq!(
+            decompress(&frame[..written + ended], &mut decoded)?,
+            src.len()
+        );
+        assert_eq!(decoded, src);
+        assert_eq!(
+            encoder.compress_end(&[], &mut frame),
+            Err(CodecError::WrongStage)
+        );
+
+        encoder.compress_begin_advanced(&[], params, Some(0))?;
+        let size = encoder.compress_end(&[], &mut frame)?;
+        assert_eq!(
+            &frame[..size],
+            b"\x28\xb5\x2f\xfd\x24\x00\x01\x00\x00\x99\xe9\xd8\x51"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_begin_validates_parameters_and_replaces_dictionary_history() -> Result<()> {
+        use crate::{Decoder, DecoderOptions};
+
+        let mut encoder = Encoder::create_cstream()?;
+        let mut params = parameters_for_level(3, None, 0);
+        params.compression.window_log = 0;
+        assert_eq!(
+            encoder.compress_begin_advanced(&[], params, None),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+
+        let mut truncated_dictionary = [0; 8];
+        truncated_dictionary[..4].copy_from_slice(&crate::wire::DICTIONARY_MAGIC.to_le_bytes());
+        assert_eq!(
+            encoder.compress_begin_using_dict(&truncated_dictionary, 0),
+            Err(CodecError::CorruptedDictionary)
+        );
+
+        let mut random = 0x84f5_41c9u32;
+        let dictionary: Arc<[u8]> = (0..4096)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let src = dictionary[2048..].to_vec();
+        let mut frame = vec![0; compress_bound(src.len())?];
+        let mut decoded = vec![0; src.len()];
+        encoder.compress_begin_using_dict(&dictionary, 0)?;
+        let size = encoder.compress_end(&src, &mut frame)?;
+        assert_eq!(frame_content_size(&frame[..size])?, None);
+        assert!(decompress(&frame[..size], &mut decoded).is_err());
+        let mut decoder = Decoder::new(DecoderOptions::default())?;
+        assert_eq!(
+            decoder.decompress_using_dict(&frame[..size], &mut decoded, Some(dictionary))?,
+            src.len()
+        );
+        assert_eq!(decoded, src);
+
+        encoder.compress_begin(0)?;
+        let size = encoder.compress_end(&src, &mut frame)?;
+        decoded.fill(0);
+        assert_eq!(decompress(&frame[..size], &mut decoded)?, src.len());
+        assert_eq!(decoded, src);
+        Ok(())
+    }
+
+    #[test]
+    fn serial_flush_drains_without_finishing_and_end_drains_the_trailer() -> Result<()> {
+        let src = b"two directives share one frame".repeat(63);
+        let mut encoder = Encoder::create_cstream()?;
+        let mut params =
+            ContextParameters::from_compression(parameters_for_level(3, None, 0).compression);
+        params.options.frame.write_checksum = true;
+        encoder.compress_begin_internal(
+            None,
+            DictionaryTableLoad::Fast,
+            params,
+            None,
+            BufferingPolicy::Buffered,
+        )?;
+        encoder.stream_stage = StreamStage::Load;
+        let (mut input_pos, mut output_pos) = (0, 0);
+        encoder.compress_stream_generic(
+            &src,
+            &mut input_pos,
+            &mut [],
+            &mut output_pos,
+            EndDirective::Continue,
+        )?;
+        assert_eq!((input_pos, output_pos), (src.len(), 0));
+
+        let frame_limit = compress_bound(src.len())? + BLOCK_HEADER_SIZE + FRAME_CHECKSUM_SIZE;
+        let mut frame = Vec::new();
+        for directive in [EndDirective::Flush, EndDirective::End] {
+            loop {
+                let mut byte = [0];
+                output_pos = 0;
+                let hint = encoder.compress_stream_generic(
+                    &src,
+                    &mut input_pos,
+                    &mut byte,
+                    &mut output_pos,
+                    directive,
+                )?;
+                frame.extend_from_slice(&byte[..output_pos]);
+                assert!(frame.len() <= frame_limit);
+                if encoder.stream_stage != StreamStage::Flush {
+                    if directive == EndDirective::End {
+                        assert_eq!(hint, 0);
+                        assert_eq!(encoder.stream_stage, StreamStage::Init);
+                    } else {
+                        assert_ne!(hint, 0);
+                        assert_eq!(encoder.stream_stage, StreamStage::Load);
+                    }
+                    break;
+                }
+                assert_eq!(output_pos, 1);
+            }
+        }
+        let mut decoded = vec![0; src.len()];
+        assert_eq!(decompress(&frame, &mut decoded)?, src.len());
+        assert_eq!(decoded, src);
+        Ok(())
+    }
+
+    #[test]
+    fn stable_input_rewinds_the_deferred_tail_before_ending() -> Result<()> {
+        let src = b"stable input".repeat(32);
+        let mut encoder = Encoder::create_cstream()?;
+        let mut params =
+            ContextParameters::from_compression(parameters_for_level(3, None, 0).compression);
+        params.tuning.input_buffer_mode = BufferMode::Stable;
+        params.tuning.output_buffer_mode = BufferMode::Stable;
+        encoder.compress_begin_internal(
+            None,
+            DictionaryTableLoad::Fast,
+            params,
+            None,
+            BufferingPolicy::Buffered,
+        )?;
+        encoder.stream_stage = StreamStage::Load;
+        let mut frame = vec![0; compress_bound(src.len())?];
+        let (mut input_pos, mut output_pos) = (0, 0);
+        encoder.compress_stream_generic(
+            &src[..10],
+            &mut input_pos,
+            &mut frame,
+            &mut output_pos,
+            EndDirective::Continue,
+        )?;
+        assert_eq!((input_pos, output_pos), (10, 0));
+        assert_eq!(
+            encoder.compress_stream_generic(
+                &src,
+                &mut input_pos,
+                &mut frame,
+                &mut output_pos,
+                EndDirective::End,
+            )?,
+            0
+        );
+        let mut decoded = vec![0; src.len()];
+        assert_eq!(decompress(&frame[..output_pos], &mut decoded)?, src.len());
+        assert_eq!(decoded, src);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_dictionary_can_be_attached_reloaded_or_built_in_fixed_storage() -> Result<()> {
+        let bytes: Arc<[u8]> = Arc::from(b"immutable compression dictionary".repeat(16));
+        let shared = create_cdict_by_reference(Arc::clone(&bytes), 0)?;
+        let copied = create_cdict(Arc::clone(&bytes), 0)?;
+        assert!(Arc::ptr_eq(shared.retained_bytes.as_ref().unwrap(), &bytes));
+        assert!(!Arc::ptr_eq(
+            copied.retained_bytes.as_ref().unwrap(),
+            &bytes
+        ));
+
+        let compression = shared.match_state.parameters;
+        let required = estimate_cdict_size_advanced(bytes.len(), compression, true)?;
+        let build_fixed = |size| {
+            init_static_cdict(
+                (Box::new([]), vec![0; size].into_boxed_slice(), 0),
+                Arc::clone(&bytes),
+                true,
+                DictionaryContentType::Raw,
+                compression,
+            )
+        };
+        assert_eq!(
+            build_fixed(required - 1).unwrap_err(),
+            CodecError::AllocationFailed
+        );
+        let fixed = build_fixed(required)?;
+        assert!(fixed.compression_level.is_none());
+
+        let mut encoder = Encoder::create_cstream()?;
+        encoder.compress_begin_using_cdict(&shared)?;
+        let state = &encoder.block_state.as_ref().unwrap().match_state;
+        assert!(state.dictionary_match_state.is_some());
+        let mut params = ContextParameters::from_compression(compression);
+        params.tuning.dictionary_attachment = DictionaryAttachPolicy::Reload;
+        encoder.compress_begin_internal(
+            Some(FrameDictionary::Prepared(&shared, &[])),
+            DictionaryTableLoad::Fast,
+            params,
+            None,
+            BufferingPolicy::Direct,
+        )?;
+        let state = &encoder.block_state.as_ref().unwrap().match_state;
+        assert!(state.dictionary_match_state.is_none());
+        assert_eq!(state.window.prefix.as_slice(), bytes.as_ref());
+
+        let src = &bytes[20..300];
+        let mut frame = vec![0; compress_bound(src.len())?];
+        let size = encoder.compress_using_cdict(src, &mut frame, &fixed)?;
+        assert_eq!(frame_content_size(&frame[..size])?, Some(src.len() as u64));
+        assert!(size < src.len());
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_dictionary_derives_defaults_for_zero_overrides() -> Result<()> {
+        let bytes: Arc<[u8]> = Arc::from(&b"raw dictionary history"[..]);
+        let prepare = |params| {
+            create_cdict_advanced(
+                bytes.clone(),
+                true,
+                DictionaryContentType::Raw,
+                params,
+                None,
+            )
+        };
+        let defaults = get_c_params_internal(
+            0,
+            None,
+            bytes.len(),
+            CompressionParameterMode::CreateDictionary,
+        );
+        let overrides = CompressionParameters {
+            window_log: 0,
+            chain_log: 0,
+            hash_log: 0,
+            search_log: 4,
+            min_match: 0,
+            target_length: 0,
+            strategy: defaults.strategy,
+        };
+        let expected = prepare(CompressionParameters {
+            search_log: overrides.search_log,
+            ..defaults
+        })?;
+        let dictionary = prepare(overrides)?;
+        assert_eq!(
+            dictionary.match_state.parameters,
+            expected.match_state.parameters
+        );
+        assert_eq!(dictionary.match_state.parameters.search_log, 4);
+        assert_eq!(dictionary.match_state.window.prefix, bytes.as_ref());
+        assert_eq!(
+            prepare(CompressionParameters {
+                window_log: *CompressionParameters::WINDOW_LOG_RANGE.end() + 1,
+                ..overrides
+            })
+            .unwrap_err(),
+            CodecError::ParameterOutOfBounds
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_initializers_distinguish_legacy_zero_from_known_empty() -> Result<()> {
+        let mut encoder = Encoder::create_cstream()?;
+        let mut params = parameters_for_level(3, None, 0);
+        encoder.init_cstream_advanced(&[], params, Some(0))?;
+        assert_eq!(encoder.pledged_size, Some(0));
+        params.frame.write_content_size = false;
+        encoder.init_cstream_advanced(&[], params, Some(0))?;
+        assert_eq!(encoder.pledged_size, None);
+        encoder.init_cstream_using_dict(b"dictionary", 5)?;
+        encoder.reset_cstream(Some(0))?;
+        assert!(encoder.copied_local_dictionary.is_some());
+        assert_eq!(encoder.pledged_size, None);
+        encoder.init_cstream_using_cdict_advanced(None, params.frame, Some(0))?;
+        assert!(encoder.copied_local_dictionary.is_none());
+        assert_eq!(encoder.pledged_size, Some(0));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
