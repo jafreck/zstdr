@@ -8,8 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 pub use options::{
-    adjust_parameters, BlockDelimiters, EncoderOptions, LongDistanceOptions, SearchOverrides,
-    WorkerOptions,
+    BlockDelimiters, EncoderOptions, LongDistanceOptions, SearchOverrides, WorkerOptions,
 };
 pub use zstd_core::common::allocations::Allocation as EncoderAllocation;
 pub use zstd_core::pool::JobPool;
@@ -72,21 +71,33 @@ struct PrefixDictionary {
     content_type: DictionaryContentType,
 }
 
-struct LocalDictionary {
-    bytes: Arc<[u8]>,
+struct LocalDictionary<Bytes = Arc<[u8]>> {
+    bytes: Bytes,
     content_type: DictionaryContentType,
-    prepared: Option<Arc<CompressionDictionary>>,
+    prepared: Option<Box<PreparedCompressionDictionary>>,
 }
 
-/// Encoder-side state for the public dictionary handle. The shared byte slice
-/// carries the original content length, including any formatted header.
+impl<Bytes> LocalDictionary<Bytes> {
+    fn prepared(&self) -> Option<&PreparedCompressionDictionary> {
+        self.prepared.as_deref()
+    }
+}
+
+enum DictionaryLoad<'a> {
+    Shared(Arc<[u8]>),
+    Copy(&'a [u8]),
+}
+
+/// Encoder-side prepared dictionary state. Local registrations retain their
+/// backing in the encoder; standalone dictionaries retain their own bytes.
 #[derive(Debug)]
 pub(crate) struct PreparedCompressionDictionary {
-    bytes: Arc<[u8]>,
+    retained_bytes: Option<Arc<[u8]>>,
+    content_size: usize,
     content_type: DictionaryContentType,
     entropy_workspace: workspace::Reservation,
     workspace: workspace::Workspace,
-    match_state: MatchState,
+    match_state: Arc<MatchState>,
     block_state: CompressedBlockState,
     allocation_policy: workspace::AllocationPolicy,
     id: u32,
@@ -398,6 +409,9 @@ struct Window {
     /// Retained prefix bytes ending at `next_index` in the logical window.
     prefix: Vec<u8>,
     external_dictionary: Vec<u8>,
+    // Addresses are used only to compare source ranges, never to read history.
+    prefix_source_end: Option<usize>,
+    dictionary_source_end: Option<usize>,
     /// The registered segment may extend beyond the block-local index range.
     next_index: u64,
     dictionary_limit: u32,
@@ -410,6 +424,8 @@ impl Default for Window {
         Self {
             prefix: Vec::new(),
             external_dictionary: Vec::new(),
+            prefix_source_end: None,
+            dictionary_source_end: None,
             next_index: u64::from(WINDOW_START_INDEX),
             dictionary_limit: WINDOW_START_INDEX,
             low_limit: WINDOW_START_INDEX,
@@ -748,7 +764,7 @@ struct SequenceCollector {
 
 /// Internal controls that are not part of the public `EncoderOptions` contract.
 #[derive(Clone, Copy, Debug)]
-struct ContextTuning {
+pub(crate) struct ContextTuning {
     force_window: bool,
     dictionary_attachment: DictionaryAttachPolicy,
     input_buffer_mode: BufferMode,
@@ -1335,6 +1351,35 @@ fn clamp_typed_parameter(parameter: EncoderParameter, value: u32) -> u32 {
     clamp_parameter(parameter, value as i32) as u32
 }
 
+fn clamp_compression_parameters(mut parameters: CompressionParameters) -> CompressionParameters {
+    use EncoderParameter::*;
+
+    parameters.window_log = clamp_typed_parameter(WindowLog, parameters.window_log);
+    parameters.chain_log = clamp_typed_parameter(ChainLog, parameters.chain_log);
+    parameters.hash_log = clamp_typed_parameter(HashLog, parameters.hash_log);
+    parameters.search_log = clamp_typed_parameter(SearchLog, parameters.search_log);
+    parameters.min_match = clamp_typed_parameter(MinMatch, parameters.min_match);
+    parameters.target_length = clamp_typed_parameter(TargetLength, parameters.target_length);
+    // Strategy is already an in-range enum.
+    parameters
+}
+
+/// Clamps concrete settings before adjusting them for the given sizes.
+/// A zero source-size hint, like `None`, is unknown.
+pub fn adjust_parameters(
+    parameters: CompressionParameters,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+) -> CompressionParameters {
+    adjust_compression_parameters(
+        clamp_compression_parameters(parameters),
+        source_size.filter(|&size| size != 0),
+        dictionary_size,
+        CompressionParameterMode::Unknown,
+        ParameterSwitch::Auto,
+    )
+}
+
 pub(super) fn cycle_log(log: u32, strategy: Strategy) -> u32 {
     log.wrapping_sub(u32::from(strategy >= Strategy::BtLazy2))
 }
@@ -1713,6 +1758,190 @@ fn get_c_params_from_context_options(
     )
 }
 
+fn max_nb_seq(block_size: usize, min_match: u32, use_sequence_producer: bool) -> usize {
+    let min_sequence_size = if min_match == 3 || use_sequence_producer {
+        3
+    } else {
+        4
+    };
+    block_size / min_sequence_size
+}
+
+struct ContextLayout {
+    block_size: usize,
+    sequences: usize,
+    ldm_sequences: usize,
+    external_sequences: usize,
+    input_buffer: usize,
+    output_buffer: usize,
+}
+
+impl ContextLayout {
+    fn new(
+        params: &ContextParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+        use_sequence_producer: bool,
+    ) -> Result<Self> {
+        let window_size = 1u64 << params.compression.window_log;
+        let window_size = window_size.min(pledged_size.unwrap_or(u64::MAX)).max(1) as usize;
+        let block_size = resolve_max_block_size(params.tuning.max_block_size).min(window_size);
+        let buffered = buffering == BufferingPolicy::Buffered;
+        Ok(Self {
+            block_size,
+            sequences: max_nb_seq(
+                block_size,
+                params.compression.min_match,
+                use_sequence_producer,
+            ),
+            ldm_sequences: ldm::get_max_nb_seq(params.ldm, block_size),
+            external_sequences: if use_sequence_producer {
+                sequence_bound(block_size)
+            } else {
+                0
+            },
+            input_buffer: if buffered && params.tuning.input_buffer_mode == BufferMode::Buffered {
+                window_size + block_size
+            } else {
+                0
+            },
+            output_buffer: if buffered && params.tuning.output_buffer_mode == BufferMode::Buffered {
+                compress_bound(block_size)? + 1
+            } else {
+                0
+            },
+        })
+    }
+
+    fn workspace_size(&self, params: &ContextParameters, fixed: bool) -> Result<usize> {
+        let aligned = workspace::aligned64_alloc_size;
+        let bytes = workspace::alloc_size;
+        let object = |size| workspace::aligned_alloc_size(size, size_of::<usize>());
+        [
+            if fixed {
+                object(size_of::<Encoder>())?
+            } else {
+                0
+            },
+            object(TMP_WORKSPACE_SIZE)?,
+            2 * object(size_of::<CompressedBlockState>())?,
+            ldm::get_table_size(params.ldm),
+            aligned(self.ldm_sequences * size_of::<RawSequence>())?,
+            sizeof_match_state(
+                &params.compression,
+                params.options.row_match_finder,
+                false,
+                ResetTarget::Context,
+            )?,
+            bytes(self.block_size + crate::wire::WILDCOPY_OVERLENGTH),
+            aligned(self.sequences * size_of::<SequenceDef>())?,
+            3 * bytes(self.sequences),
+            bytes(self.input_buffer),
+            bytes(self.output_buffer),
+            aligned(self.external_sequences * size_of::<Sequence>())?,
+        ]
+        .into_iter()
+        .try_fold(0usize, |total, size| {
+            total.checked_add(size).ok_or(CodecError::AllocationFailed)
+        })
+    }
+}
+
+fn estimate_context_with_options(
+    mut options: EncoderOptions,
+    tuning: ContextTuning,
+    mut ldm: LdmParameters,
+    buffering: BufferingPolicy,
+    use_sequence_producer: bool,
+) -> Result<usize> {
+    if options.workers.workers != 0 {
+        return Err(CodecError::Generic);
+    }
+    let concrete =
+        get_c_params_from_context_options(&options, None, 0, CompressionParameterMode::NoAttach);
+    // Streaming estimates resolve the row matcher from requested (not derived) settings.
+    let row_parameters = if buffering == BufferingPolicy::Buffered {
+        CompressionParameters {
+            strategy: options.search.strategy.unwrap_or(Strategy::Fast),
+            window_log: options.search.window_log.unwrap_or(0),
+            ..concrete
+        }
+    } else {
+        concrete
+    };
+    options.row_match_finder =
+        resolve_row_match_finder_mode(options.row_match_finder, &row_parameters);
+    // The reference estimates from requested fields unless a zero minimum
+    // would make its sequence bound undefined. Keep a safe budget in that case.
+    if ldm.mode == ParameterSwitch::Enable && ldm.min_match_length == 0 {
+        ldm::adjust_parameters(&mut ldm, &concrete);
+    }
+    let params = ContextParameters {
+        options,
+        compression: concrete,
+        ldm,
+        tuning,
+        allocation_policy: workspace::AllocationPolicy::Standard,
+    };
+    ContextLayout::new(&params, None, buffering, use_sequence_producer)?
+        .workspace_size(&params, true)
+}
+
+fn estimate_context_with_c_params(
+    compression: CompressionParameters,
+    buffering: BufferingPolicy,
+) -> Result<usize> {
+    validate_parameters(compression)?;
+    let params = ContextParameters::from_compression(compression);
+    let mut options = params.options;
+    if row_match_finder_supported(compression.strategy) {
+        options.row_match_finder = ParameterSwitch::Disable;
+        let no_rows =
+            estimate_context_with_options(options, params.tuning, params.ldm, buffering, false)?;
+        options.row_match_finder = ParameterSwitch::Enable;
+        let rows =
+            estimate_context_with_options(options, params.tuning, params.ldm, buffering, false)?;
+        Ok(no_rows.max(rows))
+    } else {
+        estimate_context_with_options(options, params.tuning, params.ldm, buffering, false)
+    }
+}
+
+/// Estimates a fixed, single-threaded, one-shot context for concrete search settings.
+pub fn estimate_context_size_using_c_params(compression: CompressionParameters) -> Result<usize> {
+    estimate_context_with_c_params(compression, BufferingPolicy::Direct)
+}
+
+/// Estimates a fixed, single-threaded stream with buffered input and output.
+pub fn estimate_stream_size_using_c_params(compression: CompressionParameters) -> Result<usize> {
+    estimate_context_with_c_params(compression, BufferingPolicy::Buffered)
+}
+
+/// Estimates the largest one-shot context over all size tiers and levels up to `level`.
+pub fn estimate_context_size(level: i32) -> Result<usize> {
+    let level = level.clamp(MIN_COMPRESSION_LEVEL, MAX_COMPRESSION_LEVEL);
+    let mut budget = 0;
+    for level in level.min(1)..=level {
+        for size in [Some(16 << 10), Some(128 << 10), Some(256 << 10), None] {
+            let compression =
+                get_c_params_internal(level, size, 0, CompressionParameterMode::NoAttach);
+            budget = budget.max(estimate_context_size_using_c_params(compression)?);
+        }
+    }
+    Ok(budget)
+}
+
+/// Estimates the largest buffered stream over all levels up to `level`.
+pub fn estimate_stream_size(level: i32) -> Result<usize> {
+    let level = level.clamp(MIN_COMPRESSION_LEVEL, MAX_COMPRESSION_LEVEL);
+    let mut budget = 0;
+    for level in level.min(1)..=level {
+        let compression = get_c_params_internal(level, None, 0, CompressionParameterMode::NoAttach);
+        budget = budget.max(estimate_stream_size_using_c_params(compression)?);
+    }
+    Ok(budget)
+}
+
 /// Selects concrete search settings. A zero size hint, like `None`, is unknown.
 pub fn compression_parameters_for_level(
     level: i32,
@@ -1776,8 +2005,25 @@ pub fn compress(_src: &[u8], _dst: &mut [u8], _level: i32) -> Result<usize> {
 }
 
 /// Writes one skippable frame (variant 0 through 15) and returns its total size.
-pub fn write_skippable_frame(_variant: u8, _payload: &[u8], _dst: &mut [u8]) -> Result<usize> {
-    todo!()
+pub fn write_skippable_frame(variant: u8, payload: &[u8], dst: &mut [u8]) -> Result<usize> {
+    use crate::wire::{FrameHeader, SKIPPABLE_MAGIC_START};
+    use zstd_core::bytes::ByteWriter;
+
+    let size = payload
+        .len()
+        .checked_add(FrameHeader::SKIPPABLE_HEADER_SIZE)
+        .filter(|&size| size <= dst.len())
+        .ok_or(CodecError::DestinationTooSmall)?;
+    let payload_size = u32::try_from(payload.len()).map_err(|_| CodecError::WrongSourceSize)?;
+    if variant > 15 {
+        return Err(CodecError::ParameterOutOfBounds);
+    }
+
+    let mut writer = ByteWriter::new(dst);
+    writer.write(&(SKIPPABLE_MAGIC_START + u32::from(variant)).to_le_bytes())?;
+    writer.write(&payload_size.to_le_bytes())?;
+    writer.write(payload)?;
+    Ok(size)
 }
 
 /// Snapshot for progress reporting or adaptive compression, not per-call cursor deltas.
@@ -1890,12 +2136,789 @@ pub struct Encoder {
     stable_input_not_consumed: usize,
     expected_output_remaining: Option<usize>,
     local_dictionary: Option<LocalDictionary>,
+    copied_local_dictionary: Option<LocalDictionary<workspace::Workspace>>,
     prepared_dictionary: Option<Arc<CompressionDictionary>>,
     prefix_dictionary: Option<PrefixDictionary>,
     mt_context: Option<Box<mt::MtContext>>,
     block_split_context: Option<Box<BlockSplitContext>>,
     producer_output: Vec<Sequence>,
     context_storage: workspace::Workspace,
+}
+
+impl Encoder {
+    fn reset_cctx_internal(
+        &mut self,
+        mut params: ContextParameters,
+        pledged_size: Option<u64>,
+        loaded_dictionary_size: usize,
+        compression_reset: CompressionResetPolicy,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        validate_parameters(params.compression)?;
+        debug_assert_ne!(params.options.row_match_finder, ParameterSwitch::Auto);
+        debug_assert_ne!(params.tuning.post_block_splitter, ParameterSwitch::Auto);
+        debug_assert_ne!(params.ldm.mode, ParameterSwitch::Auto);
+
+        self.first_block = true;
+        if params.ldm.mode == ParameterSwitch::Enable {
+            ldm::adjust_parameters(&mut params.ldm, &params.compression);
+        }
+        let pledged_size = pledged_size.filter(|&size| size != u64::MAX);
+        if pledged_size.is_none() {
+            params.options.frame.write_content_size = false;
+        }
+        let layout = ContextLayout::new(&params, pledged_size, buffering, self.has_ext_seq_prod())?;
+        let fixed = self.workspace.fixed_storage().is_some();
+        let needed = layout.workspace_size(&params, fixed)?;
+        let mut reset_indexes = !self.initialized
+            || dict_too_big(loaded_dictionary_size)
+            || self
+                .block_state
+                .as_ref()
+                .is_some_and(|block| index_too_close_to_max(&block.match_state.window));
+
+        if !fixed {
+            self.workspace.bump_oversized_duration(0);
+        }
+        if self.workspace.capacity() < needed || self.workspace.check_wasteful(needed) {
+            if fixed {
+                return Err(CodecError::AllocationFailed);
+            }
+            reset_indexes = true;
+            self.workspace.free();
+            self.fixed_scratch = None;
+            let mut workspace =
+                workspace::Workspace::dynamic(needed, self.allocation_policy.clone())?;
+            workspace.reserve_object(size_of::<CompressedBlockState>())?;
+            workspace.reserve_object(size_of::<CompressedBlockState>())?;
+            self.fixed_scratch = Some(workspace.reserve_object(TMP_WORKSPACE_SIZE)?);
+            self.workspace = workspace;
+        }
+        self.workspace.clear();
+
+        self.pledged_size = pledged_size;
+        self.consumed_size = 0;
+        self.produced_size = 0;
+        self.block_size_max = layout.block_size;
+        self.checksum = Xxh64::new(0);
+        self.stage = CompressionStage::Init;
+        self.dictionary_id = 0;
+        self.dictionary_content_size = 0;
+
+        let block = self.block_state.get_or_insert_with(|| BlockState {
+            previous: CompressedBlockState::default(),
+            candidate: CompressedBlockState::default(),
+            match_state: MatchState {
+                window: Window::default(),
+                loaded_dictionary_end: None,
+                next_to_update: WINDOW_START_INDEX,
+                hash_log3: 0,
+                row_hash_log: 0,
+                tags: Vec::new(),
+                hash_cache: [0; ROW_HASH_CACHE_SIZE],
+                hash_salt: 0,
+                hash_salt_entropy: 0,
+                hash_table: Vec::new(),
+                hash_table3: Vec::new(),
+                chain_table: Vec::new(),
+                force_non_contiguous: false,
+                dedicated_dictionary_search: false,
+                optimal: None,
+                dictionary_match_state: None,
+                parameters: params.compression,
+                ldm_sequences: None,
+                prefetch_dictionary_tables: false,
+                lazy_skipping: false,
+            },
+        });
+        block.match_state.prefetch_dictionary_tables =
+            params.tuning.prefetch_dictionary_tables == ParameterSwitch::Enable;
+        block.match_state.ldm_sequences = None;
+        reset_compressed_block_state(&mut block.previous);
+        reset_match_state(
+            &mut block.match_state,
+            &mut self.workspace,
+            &params.compression,
+            params.options.row_match_finder,
+            compression_reset,
+            if reset_indexes {
+                IndexResetPolicy::Reset
+            } else {
+                IndexResetPolicy::Continue
+            },
+            ResetTarget::Context,
+        )?;
+
+        self.workspace
+            .reserve_aligned64(layout.sequences * size_of::<SequenceDef>())?;
+        let ldm_bucket_count = if params.ldm.mode == ParameterSwitch::Enable {
+            let entries = 1usize << params.ldm.hash_log;
+            let buckets = entries >> params.ldm.bucket_size_log;
+            self.workspace
+                .reserve_aligned64(entries * size_of::<LdmEntry>())?;
+            self.workspace
+                .reserve_aligned64(layout.ldm_sequences * size_of::<RawSequence>())?;
+            let ldm = self.ldm_state.get_or_insert_with(|| {
+                Box::new(LdmState {
+                    window: Window::default(),
+                    hash_table: Vec::new(),
+                    loaded_dictionary_end: None,
+                    bucket_offsets: Vec::new(),
+                    split_indices: [0; LDM_BATCH_SIZE],
+                    candidates: [LdmMatchCandidate::default(); LDM_BATCH_SIZE],
+                })
+            });
+            ldm.window = Window::default();
+            ldm.loaded_dictionary_end = None;
+            ldm.hash_table.clear();
+            ldm.hash_table.try_reserve_exact(entries)?;
+            ldm.hash_table.resize(entries, LdmEntry::default());
+            ldm.bucket_offsets.clear();
+            ldm.bucket_offsets.try_reserve_exact(buckets)?;
+            ldm.bucket_offsets.resize(buckets, 0);
+            buckets
+        } else {
+            0
+        };
+        self.workspace
+            .reserve_aligned64(layout.external_sequences * size_of::<Sequence>())?;
+
+        let store = &mut self.sequence_store;
+        reset_seq_store(store);
+        store.max_literals = layout.block_size;
+        store.max_sequences = layout.sequences;
+        let literal_bytes = layout.block_size + crate::wire::WILDCOPY_OVERLENGTH;
+        self.workspace.reserve_buffer(literal_bytes)?;
+        store.literals.try_reserve_exact(literal_bytes)?;
+        store.sequences.try_reserve_exact(layout.sequences)?;
+        self.workspace.reserve_buffer(layout.input_buffer)?;
+        self.workspace.reserve_buffer(layout.output_buffer)?;
+        self.workspace.reserve_buffer(ldm_bucket_count)?;
+        for codes in [
+            &mut store.literal_length_codes,
+            &mut store.match_length_codes,
+            &mut store.offset_codes,
+        ] {
+            self.workspace.reserve_buffer(layout.sequences)?;
+            codes.clear();
+            codes.try_reserve_exact(layout.sequences)?;
+        }
+        self.ldm_sequences.sequences.clear();
+        self.ldm_sequences
+            .sequences
+            .try_reserve_exact(layout.ldm_sequences)?;
+        self.ldm_sequences.max_sequences = layout.ldm_sequences;
+        self.ldm_sequences.position = 0;
+        self.ldm_sequences.position_in_sequence = 0;
+        self.producer_output.clear();
+        self.producer_output
+            .try_reserve_exact(layout.external_sequences)?;
+        self.entropy_scratch.clear();
+        self.entropy_scratch
+            .try_reserve_exact(TMP_WORKSPACE_SIZE.div_ceil(size_of::<u32>()))?;
+        self.entropy_scratch
+            .resize(TMP_WORKSPACE_SIZE.div_ceil(size_of::<u32>()), 0);
+        self.buffering_policy = buffering;
+        self.input_buffer.clear();
+        self.input_buffer.try_reserve_exact(layout.input_buffer)?;
+        self.input_to_compress = 0;
+        self.input_target = layout.block_size;
+        self.output_buffer.clear();
+        self.output_buffer.try_reserve_exact(layout.output_buffer)?;
+        self.output_flushed = 0;
+        self.frame_ended = false;
+        self.applied_parameters = Some(params);
+        self.reference_external_sequences(Vec::new())?;
+        debug_assert!(self.workspace.estimated_space_within_bounds(needed));
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn reset_cctx_by_attaching_cdict(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+        mut params: ContextParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        let window_log = params.compression.window_log;
+        let mut dictionary_parameters = dictionary.match_state.parameters;
+        if dictionary.match_state.dedicated_dictionary_search {
+            options::dedicated_dict_search_revert_cparams(&mut dictionary_parameters);
+        }
+        params.compression = adjust_compression_parameters(
+            dictionary_parameters,
+            pledged_size,
+            dictionary.content_size,
+            CompressionParameterMode::Attach,
+            params.options.row_match_finder,
+        );
+        params.compression.window_log = window_log;
+        params.options.row_match_finder = dictionary.row_match_finder;
+        self.reset_cctx_internal(
+            params,
+            pledged_size,
+            0,
+            CompressionResetPolicy::MakeClean,
+            buffering,
+        )?;
+
+        let block = self
+            .block_state
+            .as_mut()
+            .expect("reset initializes block state");
+        let window = &dictionary.match_state.window;
+        let dictionary_end =
+            u32::try_from(window.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+        if dictionary_end > window.dictionary_limit {
+            let state = &mut block.match_state;
+            if state.window.dictionary_limit < dictionary_end {
+                state.window.next_index = u64::from(dictionary_end);
+                state.window.clear();
+            }
+            state.loaded_dictionary_end = Some(state.window.dictionary_limit);
+            state.dictionary_match_state = Some(Arc::clone(&dictionary.match_state));
+        }
+        self.dictionary_id = dictionary.id;
+        self.dictionary_content_size = dictionary.content_size;
+        block.previous = dictionary.block_state.clone();
+        Ok(())
+    }
+
+    fn reset_cctx_by_copying_cdict(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+        mut params: ContextParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        let from = &dictionary.match_state;
+        debug_assert!(!from.dedicated_dictionary_search);
+        params.compression = CompressionParameters {
+            window_log: params.compression.window_log,
+            ..from.parameters
+        };
+        params.options.row_match_finder = dictionary.row_match_finder;
+        self.reset_cctx_internal(
+            params,
+            pledged_size,
+            0,
+            CompressionResetPolicy::LeaveDirty,
+            buffering,
+        )?;
+
+        let block = self
+            .block_state
+            .as_mut()
+            .expect("reset initializes block state");
+        let to = &mut block.match_state;
+        self.workspace.mark_tables_dirty();
+        copy_cdict_table_into_cctx(&mut to.hash_table, &from.hash_table, &from.parameters);
+        if !to.chain_table.is_empty() {
+            copy_cdict_table_into_cctx(&mut to.chain_table, &from.chain_table, &from.parameters);
+        }
+        if row_match_finder_used(from.parameters.strategy, dictionary.row_match_finder) {
+            to.tags.copy_from_slice(&from.tags);
+            to.hash_salt = from.hash_salt;
+        }
+        debug_assert_eq!(from.hash_log3, 0);
+        to.hash_table3.fill(0);
+        self.workspace.mark_tables_clean();
+
+        copy_dictionary_window(to, from)?;
+        self.dictionary_id = dictionary.id;
+        self.dictionary_content_size = dictionary.content_size;
+        block.previous = dictionary.block_state.clone();
+        Ok(())
+    }
+
+    fn reset_cctx_using_cdict(
+        &mut self,
+        dictionary: &PreparedCompressionDictionary,
+        params: ContextParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        let pledged_size = pledged_size.filter(|&size| size != u64::MAX);
+        if should_attach_dict(&dictionary.match_state, &params, pledged_size) {
+            self.reset_cctx_by_attaching_cdict(dictionary, params, pledged_size, buffering)
+        } else {
+            self.reset_cctx_by_copying_cdict(dictionary, params, pledged_size, buffering)
+        }
+    }
+
+    fn copy_cctx_internal(
+        &mut self,
+        source: &Self,
+        frame: FrameParameters,
+        pledged_size: Option<u64>,
+        buffering: BufferingPolicy,
+    ) -> Result<()> {
+        if source.stage != CompressionStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        let source_params = source
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let source_block = source.block_state.as_ref().ok_or(CodecError::WrongStage)?;
+        self.allocation_policy = source.allocation_policy.clone();
+        let mut options = self.options;
+        options.row_match_finder = source_params.options.row_match_finder;
+        options.frame = frame;
+        let params = ContextParameters {
+            options,
+            compression: source_params.compression,
+            ldm: source_params.ldm,
+            tuning: ContextTuning {
+                post_block_splitter: source_params.tuning.post_block_splitter,
+                max_block_size: source_params.tuning.max_block_size,
+                ..self.tuning
+            },
+            allocation_policy: self.allocation_policy.clone(),
+        };
+        self.reset_cctx_internal(
+            params,
+            pledged_size,
+            0,
+            CompressionResetPolicy::LeaveDirty,
+            buffering,
+        )?;
+
+        let block = self
+            .block_state
+            .as_mut()
+            .expect("reset initializes block state");
+        let to = &mut block.match_state;
+        let from = &source_block.match_state;
+        self.workspace.mark_tables_dirty();
+        to.hash_table.copy_from_slice(&from.hash_table);
+        to.chain_table.copy_from_slice(&from.chain_table);
+        to.hash_table3.copy_from_slice(&from.hash_table3);
+        self.workspace.mark_tables_clean();
+        copy_dictionary_window(to, from)?;
+        self.dictionary_id = source.dictionary_id;
+        self.dictionary_content_size = source.dictionary_content_size;
+        block.previous = source_block.previous.clone();
+        Ok(())
+    }
+
+    /// Copies a prepared context before its first compress call. Zero means no size pledge.
+    pub fn copy_from_initialized(
+        &mut self,
+        source: &Self,
+        pledged_size: Option<u64>,
+    ) -> Result<()> {
+        let pledged_size = pledged_size.filter(|&size| size != 0 && size != u64::MAX);
+        self.copy_cctx_internal(
+            source,
+            FrameParameters {
+                write_content_size: pledged_size.is_some(),
+                ..FrameParameters::default()
+            },
+            pledged_size,
+            source.buffering_policy,
+        )
+    }
+}
+
+fn copy_dictionary_window(to: &mut MatchState, from: &MatchState) -> Result<()> {
+    let window = &from.window;
+    let copy_history = |history: &[u8]| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(history.len())?;
+        bytes.extend_from_slice(history);
+        Ok(bytes)
+    };
+    to.window = Window {
+        prefix: copy_history(&window.prefix)?,
+        external_dictionary: copy_history(&window.external_dictionary)?,
+        prefix_source_end: window.prefix_source_end,
+        dictionary_source_end: window.dictionary_source_end,
+        next_index: window.next_index,
+        dictionary_limit: window.dictionary_limit,
+        low_limit: window.low_limit,
+        overflow_corrections: window.overflow_corrections,
+    };
+    to.next_to_update = from.next_to_update;
+    to.loaded_dictionary_end = from.loaded_dictionary_end;
+    Ok(())
+}
+
+#[cfg(test)]
+mod context_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_replacements_leave_the_worker_pool_attached() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        let pool = Arc::new(JobPool::new(std::num::NonZeroUsize::MIN, 1)?);
+        encoder.set_worker_pool(Some(Arc::clone(&pool)))?;
+
+        let bytes: Arc<[u8]> = Arc::from(&b"dictionary history"[..]);
+        encoder.set_prefix(Arc::clone(&bytes), DictionaryContentType::Full)?;
+        assert_eq!(
+            encoder.prefix_dictionary.as_ref().unwrap().content_type,
+            DictionaryContentType::Full
+        );
+        encoder.set_dictionary(None)?;
+        assert!(encoder.prefix_dictionary.is_none());
+
+        encoder.load_dictionary_copy(&bytes, DictionaryContentType::Raw)?;
+        encoder.set_prefix(Arc::from([]), DictionaryContentType::Full)?;
+        assert!(encoder.copied_local_dictionary.is_none());
+        assert!(encoder.prefix_dictionary.is_none());
+        assert!(Arc::ptr_eq(encoder.worker_pool.as_ref().unwrap(), &pool));
+
+        encoder.set_worker_pool(None)?;
+        assert!(encoder.worker_pool.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_registration_is_lazy_and_stage_checked() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        let bytes: Arc<[u8]> = Arc::from(&b"a raw dictionary payload"[..]);
+        encoder.load_dictionary(Arc::clone(&bytes), DictionaryContentType::Raw)?;
+        assert!(encoder
+            .local_dictionary
+            .as_ref()
+            .unwrap()
+            .prepared()
+            .is_none());
+        encoder.init_local_dictionary()?;
+        let local = encoder.local_dictionary.as_ref().unwrap();
+        let prepared = local.prepared().unwrap();
+        assert!(Arc::ptr_eq(&local.bytes, &bytes));
+        let match_state = Arc::clone(&prepared.match_state);
+        encoder.init_local_dictionary()?;
+        let prepared = encoder
+            .local_dictionary
+            .as_ref()
+            .unwrap()
+            .prepared()
+            .unwrap();
+        assert!(Arc::ptr_eq(&prepared.match_state, &match_state));
+
+        encoder.stream_stage = StreamStage::Flush;
+        assert_eq!(
+            encoder.set_raw_prefix(Arc::clone(&bytes)),
+            Err(CodecError::WrongStage)
+        );
+        assert_eq!(encoder.set_dictionary(None), Err(CodecError::WrongStage));
+        assert_eq!(encoder.set_worker_pool(None), Err(CodecError::WrongStage));
+        assert!(encoder.local_dictionary.is_some());
+        encoder.reset(ResetDirective::Session)?;
+        encoder.set_raw_prefix(Arc::clone(&bytes))?;
+        assert!(encoder.local_dictionary.is_none());
+        assert_eq!(
+            encoder.prefix_dictionary.as_ref().unwrap().content_type,
+            DictionaryContentType::Raw
+        );
+
+        let mut source = *b"not a formatted dictionary";
+        encoder.load_dictionary_copy(&source, DictionaryContentType::Raw)?;
+        assert!(encoder.prefix_dictionary.is_none());
+        assert!(encoder.local_prepared_dictionary().is_none());
+        let backing = encoder
+            .copied_local_dictionary
+            .as_mut()
+            .unwrap()
+            .bytes
+            .dynamic_bytes()
+            .unwrap();
+        let backing_end = std::ptr::NonNull::from(&backing[0]).addr().get() + backing.len();
+        source.fill(0);
+        encoder.init_local_dictionary()?;
+        let copied = encoder.local_prepared_dictionary().unwrap();
+        assert_eq!(
+            copied.match_state.window.prefix,
+            b"not a formatted dictionary"
+        );
+        assert_eq!(
+            copied.match_state.window.prefix_source_end,
+            Some(backing_end)
+        );
+
+        encoder.load_dictionary(Arc::clone(&bytes), DictionaryContentType::Full)?;
+        assert_eq!(
+            encoder.init_local_dictionary(),
+            Err(CodecError::AllocationFailed)
+        );
+        assert!(encoder
+            .local_dictionary
+            .as_ref()
+            .unwrap()
+            .prepared()
+            .is_none());
+        encoder.load_dictionary(Arc::from([]), DictionaryContentType::Auto)?;
+        assert!(encoder.local_dictionary.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_copy_prepares_from_custom_storage_and_releases_it_on_replacement() -> Result<()> {
+        use std::{ptr::NonNull, sync::Mutex};
+
+        const DICTIONARY: &[u8] = b"custom allocator dictionary";
+        const PADDING: usize = 8;
+
+        #[derive(Default)]
+        struct Allocator {
+            dictionary_address: Mutex<Option<usize>>,
+            released_dictionary: Mutex<Option<EncoderAllocation<'static>>>,
+        }
+
+        impl EncoderAllocator for Allocator {
+            fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)> {
+                if size != DICTIONARY.len() {
+                    return Ok((EncoderAllocation::Owned(vec![0; size]), 0));
+                }
+                let mut address = self.dictionary_address.lock().unwrap();
+                if address.is_some() {
+                    return Err(CodecError::AllocationFailed);
+                }
+                let allocation = EncoderAllocation::Owned(vec![0xa5; size + PADDING]);
+                *address = Some(NonNull::from(&allocation[0]).addr().get());
+                Ok((allocation, 0))
+            }
+
+            fn release(&self, allocation: EncoderAllocation<'static>) {
+                let address = allocation.first().map(|byte| NonNull::from(byte).addr());
+                let expected = *self.dictionary_address.lock().unwrap();
+                if address.is_some_and(|address| Some(address.get()) == expected) {
+                    assert!(self
+                        .released_dictionary
+                        .lock()
+                        .unwrap()
+                        .replace(allocation)
+                        .is_none());
+                }
+            }
+        }
+
+        let allocator = Arc::new(Allocator::default());
+        let mut encoder =
+            Encoder::new_with_allocation_policy(EncoderOptions::default(), Arc::clone(&allocator))?;
+        encoder.load_dictionary_copy(DICTIONARY, DictionaryContentType::Raw)?;
+        assert!(encoder.local_prepared_dictionary().is_none());
+        encoder.init_local_dictionary()?;
+        let prepared = encoder.local_prepared_dictionary().unwrap();
+        let address = allocator.dictionary_address.lock().unwrap().unwrap();
+        assert_eq!(prepared.match_state.window.prefix, DICTIONARY);
+        assert_eq!(
+            prepared.match_state.window.prefix_source_end,
+            Some(address + DICTIONARY.len())
+        );
+        assert!(allocator.released_dictionary.lock().unwrap().is_none());
+
+        assert_eq!(
+            encoder.load_dictionary_copy(DICTIONARY, DictionaryContentType::Raw),
+            Err(CodecError::AllocationFailed)
+        );
+        assert!(encoder.copied_local_dictionary.is_none());
+        let released = allocator.released_dictionary.lock().unwrap();
+        let bytes = released.as_deref().unwrap();
+        assert_eq!(&bytes[..DICTIONARY.len()], DICTIONARY);
+        assert_eq!(&bytes[DICTIONARY.len()..], &[0xa5; PADDING]);
+        Ok(())
+    }
+
+    #[test]
+    fn options_estimate_ldm_tables_from_requested_bucket_log() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions {
+            long_distance: LongDistanceOptions {
+                mode: ParameterSwitch::Enable,
+                hash_log: Some(20),
+                min_match: Some(64),
+                ..LongDistanceOptions::default()
+            },
+            ..EncoderOptions::default()
+        })?;
+        let default_context = encoder.estimate_context_size_using_options()?;
+        let default_stream = encoder.estimate_stream_size_using_options()?;
+
+        encoder.set_parameter(EncoderParameter::LdmBucketSizeLog, 2)?;
+        let bucket_bytes_saved = (1 << 20) - (1 << (20 - 2));
+        assert_eq!(
+            encoder.estimate_context_size_using_options()?,
+            default_context - bucket_bytes_saved
+        );
+        assert_eq!(
+            encoder.estimate_stream_size_using_options()?,
+            default_stream - bucket_bytes_saved
+        );
+
+        encoder.set_parameter(EncoderParameter::LdmMinMatch, 0)?;
+        assert!(encoder.estimate_context_size_using_options()? > 0);
+        assert!(encoder.estimate_stream_size_using_options()? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn estimate_covers_fixed_reset_and_distinguishes_stream_modes() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        let direct = encoder.estimate_context_size_using_options()?;
+        assert!(encoder.estimate_stream_size_using_options()? > direct);
+        encoder.set_parameter(EncoderParameter::StableInput, 1)?;
+        encoder.set_parameter(EncoderParameter::StableOutput, 1)?;
+        assert_eq!(encoder.estimate_stream_size_using_options()?, direct);
+        encoder.set_parameter(EncoderParameter::Workers, 1)?;
+        assert_eq!(
+            encoder.estimate_context_size_using_options(),
+            Err(CodecError::Generic)
+        );
+        assert_eq!(
+            encoder.estimate_stream_size_using_options(),
+            Err(CodecError::Generic)
+        );
+        assert!(estimate_context_size(9)? >= estimate_context_size(8)?);
+        assert!(estimate_stream_size(9)? >= estimate_stream_size(8)?);
+
+        let compression = compression_parameters_for_level(3, None, 0);
+        let params = ContextParameters::from_compression(compression);
+        let budget = estimate_context_size_using_c_params(compression)?;
+        let mut fixed =
+            Encoder::new_with_fixed_workspace(Box::new([]), vec![0; budget].into_boxed_slice(), 0)?;
+        fixed.reset_cctx_internal(
+            params.clone(),
+            None,
+            0,
+            CompressionResetPolicy::MakeClean,
+            BufferingPolicy::Direct,
+        )?;
+        assert!(
+            !fixed
+                .applied_parameters
+                .as_ref()
+                .unwrap()
+                .options
+                .frame
+                .write_content_size
+        );
+        assert_eq!(
+            fixed.load_dictionary_copy(b"dictionary", DictionaryContentType::Raw),
+            Err(CodecError::AllocationFailed)
+        );
+        fixed.reset_cctx_internal(
+            params,
+            Some(0),
+            0,
+            CompressionResetPolicy::MakeClean,
+            BufferingPolicy::Direct,
+        )?;
+        assert_eq!(fixed.block_size_max, 1);
+        assert!(
+            fixed
+                .applied_parameters
+                .as_ref()
+                .unwrap()
+                .options
+                .frame
+                .write_content_size
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_reuses_dictionary_tables_by_attachment_or_copy() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        let bytes: Arc<[u8]> = Arc::from(&b"the quick brown fox jumps over the lazy dog"[..]);
+        encoder.load_dictionary(Arc::clone(&bytes), DictionaryContentType::Raw)?;
+        encoder.init_local_dictionary()?;
+        let local = encoder.local_dictionary.take().unwrap();
+        let prepared = local.prepared().unwrap();
+        let mut params =
+            ContextParameters::from_compression(compression_parameters_for_level(3, None, 0));
+        let window_log = params.compression.window_log;
+        encoder.reset_cctx_using_cdict(
+            prepared,
+            params.clone(),
+            Some(256),
+            BufferingPolicy::Direct,
+        )?;
+        let state = &encoder.block_state.as_ref().unwrap().match_state;
+        assert!(Arc::ptr_eq(
+            state.dictionary_match_state.as_ref().unwrap(),
+            &prepared.match_state
+        ));
+        assert_eq!(state.parameters.window_log, window_log);
+        assert_eq!(
+            state.loaded_dictionary_end,
+            Some(state.window.dictionary_limit)
+        );
+        assert!(state.window.next_index >= prepared.match_state.window.next_index);
+
+        params.tuning.dictionary_attachment = DictionaryAttachPolicy::Copy;
+        encoder.reset_cctx_using_cdict(prepared, params, Some(256), BufferingPolicy::Direct)?;
+        let state = &encoder.block_state.as_ref().unwrap().match_state;
+        assert!(state.dictionary_match_state.is_none());
+        assert_eq!(state.window.prefix.as_slice(), bytes.as_ref());
+        assert!(state.hash_table.iter().any(|&entry| entry != 0));
+        for (&stored, &tagged) in state
+            .hash_table
+            .iter()
+            .zip(&prepared.match_state.hash_table)
+        {
+            assert_eq!(stored, tagged >> SHORT_CACHE_TAG_BITS);
+        }
+
+        let mut copy = Encoder::new(EncoderOptions::default())?;
+        copy.copy_from_initialized(&encoder, Some(0))?;
+        let copied = &copy.block_state.as_ref().unwrap().match_state;
+        assert_eq!(copied.hash_table, state.hash_table);
+        assert_eq!(copied.window.prefix, state.window.prefix);
+        assert_eq!(copy.dictionary_content_size, bytes.len());
+        assert_eq!(copy.pledged_size, None);
+        encoder.stage = CompressionStage::Ongoing;
+        assert_eq!(
+            copy.copy_from_initialized(&encoder, None),
+            Err(CodecError::WrongStage)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn public_adjustment_clamps_signed_fields_and_treats_zero_as_unknown() {
+        let compression = CompressionParameters {
+            window_log: 31,
+            hash_log: u32::MAX,
+            min_match: 0,
+            ..compression_parameters_for_level(3, None, 0)
+        };
+        let unknown = adjust_parameters(compression, None, 0);
+        assert_eq!(adjust_parameters(compression, Some(0), 0), unknown);
+        assert_eq!(
+            unknown.hash_log,
+            *CompressionParameters::HASH_LOG_RANGE.start()
+        );
+        assert_eq!(unknown.min_match, 3);
+        assert_eq!(adjust_parameters(compression, Some(16), 0).window_log, 10);
+    }
+
+    #[test]
+    fn serial_progress_counts_buffered_input_but_not_pending_flush() -> Result<()> {
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        encoder.consumed_size = 100;
+        encoder.produced_size = 53;
+        encoder.input_buffer.resize(10, 0);
+        encoder.input_to_compress = 6;
+        encoder.output_buffer.resize(20, 0);
+        assert_eq!(
+            encoder.frame_progression(),
+            FrameProgression {
+                ingested: 104,
+                consumed: 100,
+                produced: 53,
+                flushed: 53,
+                current_job_id: 0,
+                active_workers: 0,
+                ready_to_flush: 0,
+            }
+        );
+        assert_eq!(encoder.to_flush_now(), 0);
+        Ok(())
+    }
 }
 
 impl Encoder {
@@ -1966,9 +2989,12 @@ impl Encoder {
         if let Some(dictionary) = &self.local_dictionary {
             bytes += dictionary.bytes.len()
                 + dictionary
-                    .prepared
-                    .as_deref()
+                    .prepared()
                     .map_or(0, std::mem::size_of_val);
+        }
+        if let Some(dictionary) = &self.copied_local_dictionary {
+            bytes += dictionary.bytes.capacity()
+                + dictionary.prepared().map_or(0, std::mem::size_of_val);
         }
         Ok(bytes + self.mt_memory_usage()?)
     }
@@ -1985,6 +3011,7 @@ impl Encoder {
 
     fn clear_all_dictionaries(&mut self) {
         self.local_dictionary = None;
+        self.copied_local_dictionary = None;
         self.prefix_dictionary = None;
         self.prepared_dictionary = None;
     }
@@ -2070,6 +3097,7 @@ impl Encoder {
             stable_input_not_consumed: 0,
             expected_output_remaining: None,
             local_dictionary: None,
+            copied_local_dictionary: None,
             prepared_dictionary: None,
             prefix_dictionary: None,
             mt_context: None,
@@ -2212,10 +3240,7 @@ impl Encoder {
     ) -> Result<()> {
         if self.stream_stage != StreamStage::Init
             || self.prepared_dictionary.is_some()
-            || self
-                .local_dictionary
-                .as_ref()
-                .is_some_and(|dictionary| dictionary.prepared.is_some())
+            || self.local_prepared_dictionary().is_some()
         {
             return Err(CodecError::WrongStage);
         }
@@ -2263,33 +3288,198 @@ impl Encoder {
     }
 
     /// Retains bytes for a local dictionary; frame settings, not a CDict's level, apply.
-    pub fn load_dictionary(
+    pub fn load_dictionary(&mut self, bytes: Arc<[u8]>, kind: DictionaryContentType) -> Result<()> {
+        self.load_dictionary_advanced(DictionaryLoad::Shared(bytes), kind)
+    }
+
+    /// Copies dictionary bytes into storage owned by this context.
+    pub fn load_dictionary_copy(
         &mut self,
-        _bytes: Arc<[u8]>,
-        _kind: DictionaryContentType,
+        bytes: &[u8],
+        kind: DictionaryContentType,
     ) -> Result<()> {
-        todo!()
+        self.load_dictionary_advanced(DictionaryLoad::Copy(bytes), kind)
+    }
+
+    fn load_dictionary_advanced(
+        &mut self,
+        load: DictionaryLoad<'_>,
+        content_type: DictionaryContentType,
+    ) -> Result<()> {
+        if self.stream_stage != StreamStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        self.clear_all_dictionaries();
+        match load {
+            DictionaryLoad::Shared(bytes) if !bytes.is_empty() => {
+                self.local_dictionary = Some(LocalDictionary {
+                    bytes,
+                    content_type,
+                    prepared: None,
+                });
+            }
+            DictionaryLoad::Copy(bytes) if !bytes.is_empty() => {
+                if self.workspace.fixed_storage().is_some() {
+                    return Err(CodecError::AllocationFailed);
+                }
+                let mut storage =
+                    workspace::Workspace::dynamic(bytes.len(), self.allocation_policy.clone())?;
+                storage
+                    .dynamic_bytes()
+                    .expect("copied dictionary has dynamic storage")
+                    .copy_from_slice(bytes);
+                self.copied_local_dictionary = Some(LocalDictionary {
+                    bytes: storage,
+                    content_type,
+                    prepared: None,
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn local_prepared_dictionary(&self) -> Option<&PreparedCompressionDictionary> {
+        self.local_dictionary
+            .as_ref()
+            .and_then(LocalDictionary::prepared)
+            .or_else(|| {
+                self.copied_local_dictionary
+                    .as_ref()
+                    .and_then(LocalDictionary::prepared)
+            })
+    }
+
+    fn init_local_dictionary(&mut self) -> Result<()> {
+        let (bytes, content_type, prepared) = if let Some(local) = &mut self.local_dictionary {
+            (&*local.bytes, local.content_type, &mut local.prepared)
+        } else if let Some(local) = &mut self.copied_local_dictionary {
+            let bytes = local
+                .bytes
+                .dynamic_bytes()
+                .expect("copied dictionary has dynamic storage");
+            (&*bytes, local.content_type, &mut local.prepared)
+        } else {
+            return Ok(());
+        };
+        if prepared.is_some() {
+            return Ok(());
+        }
+        debug_assert!(self.prepared_dictionary.is_none() && self.prefix_dictionary.is_none());
+
+        let dictionary = prepare_cdict_with_options(
+            bytes,
+            content_type,
+            false,
+            self.options,
+            self.tuning,
+            self.allocation_policy.clone(),
+        )
+        // The local-dictionary initializer treats any failed preparation as allocation failure.
+        .map_err(|_| CodecError::AllocationFailed)?;
+        *prepared = Some(Box::new(dictionary));
+        Ok(())
     }
 
     /// Shares prepared state across frames. `None` detaches the active dictionary.
-    pub fn set_dictionary(
-        &mut self,
-        _dictionary: Option<Arc<CompressionDictionary>>,
-    ) -> Result<()> {
-        todo!()
+    pub fn set_dictionary(&mut self, dictionary: Option<Arc<CompressionDictionary>>) -> Result<()> {
+        if self.stream_stage != StreamStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        self.clear_all_dictionaries();
+        self.prepared_dictionary = dictionary;
+        Ok(())
     }
 
     /// Replaces the dictionary with history for the next frame only.
-    pub fn set_prefix(&mut self, _bytes: Arc<[u8]>, _kind: DictionaryContentType) -> Result<()> {
-        todo!()
+    pub fn set_prefix(&mut self, bytes: Arc<[u8]>, kind: DictionaryContentType) -> Result<()> {
+        if self.stream_stage != StreamStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        self.clear_all_dictionaries();
+        if !bytes.is_empty() {
+            self.prefix_dictionary = Some(PrefixDictionary {
+                bytes,
+                content_type: kind,
+            });
+        }
+        Ok(())
     }
 
-    pub fn set_worker_pool(&mut self, _pool: Option<Arc<JobPool>>) -> Result<()> {
-        todo!()
+    /// Replaces the dictionary with raw history for the next frame only.
+    pub fn set_raw_prefix(&mut self, bytes: Arc<[u8]>) -> Result<()> {
+        self.set_prefix(bytes, DictionaryContentType::Raw)
+    }
+
+    pub fn set_worker_pool(&mut self, pool: Option<Arc<JobPool>>) -> Result<()> {
+        if self.stream_stage != StreamStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        self.worker_pool = pool;
+        Ok(())
     }
 
     pub fn frame_progression(&self) -> FrameProgression {
-        todo!()
+        if let Some(worker) = self.active_mt_context() {
+            return worker.frame_progression();
+        }
+        let buffered = self.input_buffer.len() - self.input_to_compress;
+        debug_assert!(buffered <= MAX_BLOCK_SIZE);
+        FrameProgression {
+            ingested: self.consumed_size + buffered as u64,
+            consumed: self.consumed_size,
+            produced: self.produced_size,
+            // Like ZSTD_getFrameProgression, serial progress does not subtract pending output.
+            flushed: self.produced_size,
+            current_job_id: 0,
+            active_workers: 0,
+            ready_to_flush: 0,
+        }
+    }
+
+    /// Returns bytes currently ready in the oldest parallel job. Serial streams return zero.
+    pub fn to_flush_now(&self) -> usize {
+        self.active_mt_context()
+            .map_or(0, mt::MtContext::to_flush_now)
+    }
+
+    fn active_mt_context(&self) -> Option<&mt::MtContext> {
+        self.applied_parameters
+            .as_ref()
+            .filter(|params| params.options.workers.workers != 0)
+            .map(|_| {
+                self.mt_context
+                    .as_deref()
+                    .expect("applied worker settings require an initialized MT context")
+            })
+    }
+
+    /// Estimates fixed workspace for one-shot compression with the requested settings.
+    pub fn estimate_context_size_using_options(&self) -> Result<usize> {
+        self.estimate_size_using_options(BufferingPolicy::Direct)
+    }
+
+    /// Estimates fixed workspace for streaming with the requested buffer modes.
+    pub fn estimate_stream_size_using_options(&self) -> Result<usize> {
+        self.estimate_size_using_options(BufferingPolicy::Buffered)
+    }
+
+    fn estimate_size_using_options(&self, buffering: BufferingPolicy) -> Result<usize> {
+        let ldm = self.options.long_distance;
+        estimate_context_with_options(
+            self.options,
+            self.tuning,
+            LdmParameters {
+                mode: ldm.mode,
+                hash_log: ldm.hash_log.unwrap_or(0),
+                bucket_size_log: ldm.bucket_size_log.unwrap_or(0),
+                min_match_length: ldm.min_match.unwrap_or(0),
+                hash_rate_log: ldm.hash_rate_log.unwrap_or(0),
+                window_log: 0,
+            },
+            buffering,
+            self.has_ext_seq_prod(),
+        )
     }
 
     /// Abandons any unfinished session and encodes one frame using the requested settings.
@@ -2892,6 +4082,44 @@ impl Window {
                 *state = None;
             }
         }
+    }
+
+    fn update_from_source(&mut self, input: &[u8], force_non_contiguous: bool) -> Result<bool> {
+        let Some(first) = input.first() else {
+            return Ok(true);
+        };
+        let source_start = std::ptr::NonNull::from(first).addr().get();
+        let source_end = source_start
+            .checked_add(input.len())
+            .ok_or(CodecError::WrongSourceBuffer)?;
+        let contiguous = !force_non_contiguous && self.prefix_source_end == Some(source_start);
+        let (dictionary_source_end, dictionary_end, dictionary_size) = if contiguous {
+            (
+                self.dictionary_source_end,
+                self.dictionary_limit,
+                self.external_dictionary.len(),
+            )
+        } else {
+            // A segment break makes the old prefix, not the old dictionary, the history.
+            (
+                self.prefix_source_end,
+                u32::try_from(self.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?,
+                self.prefix.len(),
+            )
+        };
+        let overwritten = dictionary_source_end.and_then(|end| {
+            let overlap_start = source_start.max(end - dictionary_size);
+            let overlap_end = source_end.min(end);
+            (overlap_start < overlap_end).then(|| {
+                let index = |address| dictionary_end - (end - address) as u32;
+                index(overlap_start)..index(overlap_end)
+            })
+        });
+
+        self.update(input, contiguous, overwritten)?;
+        self.prefix_source_end = Some(source_end);
+        self.dictionary_source_end = dictionary_source_end;
+        Ok(contiguous)
     }
 
     /// `overwritten` identifies reused backing storage in the dictionary's logical coordinates.
@@ -4082,12 +5310,8 @@ impl Encoder {
         if params.options.validate_sequences {
             let dictionary_size = if self.prepared_dictionary.is_some() {
                 self.dictionary_content_size
-            } else if let Some(local) = self
-                .local_dictionary
-                .as_ref()
-                .filter(|dict| dict.prepared.is_some())
-            {
-                local.bytes.len()
+            } else if let Some(dictionary) = self.local_prepared_dictionary() {
+                dictionary.content_size
             } else {
                 self.prefix_dictionary
                     .as_ref()
@@ -5034,7 +6258,7 @@ mod compression_internal_tests {
             next_index: u64::from(current + 4),
             dictionary_limit: current,
             low_limit: current - 8,
-            overflow_corrections: 0,
+            ..Window::default()
         };
         assert!(!window.can_overflow_correct(4, 32, Some(24), 56));
         assert!(window.can_overflow_correct(4, 32, Some(24), 57));
@@ -5282,6 +6506,7 @@ mod context_parameter_tests {
             stable_input_not_consumed: 0,
             expected_output_remaining: None,
             local_dictionary: None,
+            copied_local_dictionary: None,
             prepared_dictionary: None,
             prefix_dictionary: None,
             mt_context: None,
@@ -7168,3 +8393,1193 @@ impl Encoder {
     }
 }
 pub mod superblock;
+
+fn overflow_correct_if_needed(
+    state: &mut MatchState,
+    workspace: &mut workspace::Workspace,
+    params: &ContextParameters,
+    start: u32,
+    end: u32,
+) -> u32 {
+    let search = params.compression;
+    let cycle = cycle_log(search.chain_log, search.strategy);
+    let max_distance = 1u32 << search.window_log;
+    if !state.window.need_overflow_correction(
+        cycle,
+        max_distance,
+        state.loaded_dictionary_end,
+        start,
+        end,
+    ) {
+        return start;
+    }
+
+    let correction = state.window.correct_overflow(cycle, max_distance, start);
+    workspace.mark_tables_dirty();
+    reduce_index(state, params, correction);
+    workspace.mark_tables_clean();
+    state.next_to_update = state.next_to_update.saturating_sub(correction);
+    state.loaded_dictionary_end = None;
+    state.dictionary_match_state = None;
+    start - correction
+}
+
+fn write_frame_header(
+    dst: &mut [u8],
+    params: &ContextParameters,
+    pledged_size: Option<u64>,
+    dictionary_id: u32,
+) -> Result<usize> {
+    use crate::wire::{DICTIONARY_ID_FIELD_SIZES, FRAME_MAGIC, MAX_FRAME_HEADER_SIZE};
+    use zstd_core::bytes::ByteWriter;
+
+    if dst.len() < MAX_FRAME_HEADER_SIZE {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let frame = params.options.frame;
+    let window_log = params.compression.window_log;
+    let content_size = pledged_size.filter(|_| frame.write_content_size);
+    let single_segment = content_size.is_some_and(|size| size <= (1u64 << window_log));
+    let dict_code = if frame.write_dictionary_id {
+        u8::from(dictionary_id > 0)
+            + u8::from(dictionary_id >= 256)
+            + u8::from(dictionary_id >= 65_536)
+    } else {
+        0
+    };
+    let fcs_code = content_size.map_or(0, |size| {
+        u8::from(size >= 256)
+            + u8::from(size >= 65_536 + 256)
+            + u8::from(size >= u64::from(u32::MAX))
+    });
+    let descriptor = dict_code
+        | (u8::from(frame.write_checksum) << 2)
+        | (u8::from(single_segment) << 5)
+        | (fcs_code << 6);
+
+    let mut writer = ByteWriter::new(dst);
+    if params.options.format == FrameFormat::Standard {
+        writer.write(&FRAME_MAGIC.to_le_bytes())?;
+    }
+    writer.write(&[descriptor])?;
+    if !single_segment {
+        writer.write(&[((window_log - u32::from(MIN_WINDOW_LOG)) as u8) << 3])?;
+    }
+    let dict_width = DICTIONARY_ID_FIELD_SIZES[usize::from(dict_code)];
+    writer.write(&dictionary_id.to_le_bytes()[..dict_width])?;
+    if let Some(size) = content_size {
+        match fcs_code {
+            0 if single_segment => writer.write(&[size as u8])?,
+            0 => {}
+            1 => writer.write(&((size - 256) as u16).to_le_bytes())?,
+            2 => writer.write(&(size as u32).to_le_bytes())?,
+            _ => writer.write(&size.to_le_bytes())?,
+        }
+    }
+    Ok(writer.position())
+}
+
+pub(crate) fn write_last_empty_block(dst: &mut [u8]) -> Result<usize> {
+    no_compress_block(dst, &[], true)
+}
+
+impl Encoder {
+    fn compress_block_target_c_block_size_body(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        outcome: BuildSeqStore,
+        last: bool,
+    ) -> Result<usize> {
+        if outcome == BuildSeqStore::Compress {
+            if !self.first_block && maybe_rle(&self.sequence_store) && is_rle(src) {
+                return rle_compress_block(dst, src[0], src.len(), last);
+            }
+
+            let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+            let params = self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::WrongStage)?;
+            let candidate = superblock::compress_super_block(
+                dst,
+                src,
+                &mut self.sequence_store,
+                (&block.previous, &mut block.candidate),
+                params,
+                last,
+                &mut self.entropy_scratch,
+            );
+            let limit =
+                src.len() - min_gain(src.len(), params.compression.strategy) + BLOCK_HEADER_SIZE;
+            match candidate {
+                Ok(Some(size)) if size < limit => {
+                    confirm_repcodes_and_entropy_tables(block);
+                    return Ok(size);
+                }
+                Ok(_) | Err(CodecError::DestinationTooSmall) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        no_compress_block(dst, src, last)
+    }
+
+    fn compress_block_target_c_block_size(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        block_start: u32,
+        last: bool,
+    ) -> Result<usize> {
+        let outcome = self.build_seq_store(src, block_start)?;
+        let size = self.compress_block_target_c_block_size_body(dst, src, outcome, last)?;
+        recheck_offset_table(self.block_state.as_mut().ok_or(CodecError::WrongStage)?);
+        Ok(size)
+    }
+
+    fn optimal_block_size(&mut self, src: &[u8], savings: i128) -> Result<usize> {
+        let limit = src.len().min(self.block_size_max);
+        if limit < MAX_BLOCK_SIZE {
+            return Ok(limit);
+        }
+        if savings < BLOCK_HEADER_SIZE as i128 {
+            return Ok(MAX_BLOCK_SIZE);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        const SPLIT_LEVELS: [u32; Strategy::BtUltra2 as usize] = [0, 1, 2, 2, 3, 3, 4, 4, 4];
+        let level = match params.options.pre_block_split_level.unwrap_or(0) {
+            0 => SPLIT_LEVELS[params.compression.strategy as usize - 1],
+            1 => return Ok(MAX_BLOCK_SIZE),
+            level => level - 2,
+        };
+        presplit::split_block(
+            &src[..MAX_BLOCK_SIZE],
+            level,
+            self.presplit_scratch.get_or_insert_with(Default::default),
+        )
+    }
+
+    /// Compresses input already registered in the history window.
+    fn compress_frame_chunk(
+        &mut self,
+        dst: &mut [u8],
+        mut src: &[u8],
+        mut block_start: u32,
+        last_chunk: bool,
+    ) -> Result<usize> {
+        use crate::wire::MIN_COMPRESSED_BLOCK_SIZE;
+
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let max_distance = 1u32 << params.compression.window_log;
+        let use_target = use_target_c_block_size(params);
+        let use_splitter = block_splitter_enabled(params);
+        if params.options.frame.write_checksum && !src.is_empty() {
+            self.checksum.update(src);
+        }
+        let mut written = 0;
+        let mut savings = i128::from(self.consumed_size) - i128::from(self.produced_size);
+        while !src.is_empty() {
+            let size = self.optimal_block_size(src, savings)?;
+            let (block_src, rest) = src.split_at(size);
+            let last = last_chunk && rest.is_empty();
+            let out = &mut dst[written..];
+            if out.len() < BLOCK_HEADER_SIZE + MIN_COMPRESSED_BLOCK_SIZE + 1 {
+                return Err(CodecError::DestinationTooSmall);
+            }
+
+            let params = self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::WrongStage)?;
+            let state = &mut self
+                .block_state
+                .as_mut()
+                .ok_or(CodecError::WrongStage)?
+                .match_state;
+            let end = block_start
+                .checked_add(size as u32)
+                .ok_or(CodecError::FrameIndexTooLarge)?;
+            block_start =
+                overflow_correct_if_needed(state, &mut self.workspace, params, block_start, end);
+            state.check_dict_validity(block_start + size as u32, max_distance);
+            state.window.enforce_max_distance(
+                block_start,
+                max_distance,
+                &mut state.loaded_dictionary_end,
+                Some(&mut state.dictionary_match_state),
+            );
+            state.next_to_update = state.next_to_update.max(state.window.low_limit);
+
+            let block_size = if use_target {
+                self.compress_block_target_c_block_size(out, block_src, block_start, last)?
+            } else if use_splitter {
+                self.compress_block_split_block(out, block_src, block_start, last)?
+            } else {
+                match self.compress_block_internal(
+                    &mut out[BLOCK_HEADER_SIZE..],
+                    block_src,
+                    block_start,
+                    true,
+                )? {
+                    Some(payload) => {
+                        write_block_header(out, payload, size, last)?;
+                        BLOCK_HEADER_SIZE + payload
+                    }
+                    None => no_compress_block(out, block_src, last)?,
+                }
+            };
+            written += block_size;
+            savings += size as i128 - block_size as i128;
+            src = rest;
+            block_start += size as u32;
+            self.first_block = false;
+        }
+
+        if last_chunk && written != 0 {
+            self.stage = CompressionStage::Ending;
+        }
+        Ok(written)
+    }
+
+    fn reference_external_sequences(&mut self, sequences: Vec<RawSequence>) -> Result<()> {
+        if self.stage != CompressionStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        if !sequences.is_empty()
+            && self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::WrongStage)?
+                .ldm
+                .mode
+                == ParameterSwitch::Enable
+        {
+            return Err(CodecError::UnsupportedParameterCombination);
+        }
+        self.external_sequences = RawSequenceStore {
+            max_sequences: sequences.len(),
+            sequences,
+            position: 0,
+            position_in_sequence: 0,
+        };
+        Ok(())
+    }
+
+    fn compress_continue_internal(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        frame: bool,
+        last_chunk: bool,
+    ) -> Result<usize> {
+        if self.stage == CompressionStage::Created {
+            return Err(CodecError::WrongStage);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let header_size = if frame && self.stage == CompressionStage::Init {
+            let size = write_frame_header(dst, params, self.pledged_size, self.dictionary_id)?;
+            self.stage = CompressionStage::Ongoing;
+            size
+        } else {
+            0
+        };
+        if src.is_empty() {
+            return Ok(header_size);
+        }
+
+        let state = &mut self
+            .block_state
+            .as_mut()
+            .ok_or(CodecError::WrongStage)?
+            .match_state;
+        let mut start =
+            u32::try_from(state.window.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+        if !state
+            .window
+            .update_from_source(src, state.force_non_contiguous)?
+        {
+            state.force_non_contiguous = false;
+            state.next_to_update = state.window.dictionary_limit;
+        }
+        if params.ldm.mode == ParameterSwitch::Enable {
+            let ldm = self
+                .ldm_state
+                .as_deref_mut()
+                .ok_or(CodecError::WrongStage)?;
+            ldm.window.update_from_source(src, false)?;
+        }
+        if !frame {
+            let end = u32::try_from(state.window.next_index)
+                .map_err(|_| CodecError::FrameIndexTooLarge)?;
+            start = overflow_correct_if_needed(state, &mut self.workspace, params, start, end);
+        }
+        let out = &mut dst[header_size..];
+        let written = if frame {
+            self.compress_frame_chunk(out, src, start, last_chunk)?
+        } else {
+            self.compress_block_internal(out, src, start, false)?
+                .unwrap_or(0)
+        } + header_size;
+        self.consumed_size += src.len() as u64;
+        self.produced_size += written as u64;
+        if self
+            .pledged_size
+            .is_some_and(|size| self.consumed_size > size)
+        {
+            return Err(CodecError::WrongSourceSize);
+        }
+        Ok(written)
+    }
+
+    fn compress_continue_public(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
+        self.compress_continue_internal(dst, src, true, false)
+    }
+
+    /// Continues an initialized frame without writing its epilogue.
+    pub fn compress_continue(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        self.compress_continue_public(dst, src)
+    }
+
+    fn get_block_size_deprecated(&self) -> Result<usize> {
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        Ok(resolve_max_block_size(params.tuning.max_block_size)
+            .min(1usize << params.compression.window_log))
+    }
+
+    pub fn get_block_size(&self) -> Result<usize> {
+        self.get_block_size_deprecated()
+    }
+
+    fn compress_block_deprecated(&mut self, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>> {
+        if src.len() > self.get_block_size_deprecated()? {
+            return Err(CodecError::WrongSourceSize);
+        }
+        let size = self.compress_continue_internal(dst, src, false, false)?;
+        Ok((size != 0).then_some(size))
+    }
+
+    /// Encodes one headerless block; `None` means the input must be stored raw.
+    pub fn compress_block(&mut self, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>> {
+        self.compress_block_deprecated(src, dst)
+    }
+}
+
+fn load_dictionary_content(
+    state: &mut MatchState,
+    ldm_state: Option<&mut LdmState>,
+    workspace: &mut workspace::Workspace,
+    params: &ContextParameters,
+    content: &[u8],
+    (load, purpose): (DictionaryTableLoad, TableFillPurpose),
+) -> Result<()> {
+    let search = params.compression;
+    assert_equal_compression_parameters(search, state.parameters);
+    let ldm_state = ldm_state.filter(|_| params.ldm.mode == ParameterSwitch::Enable);
+    let mut max_size = CURRENT_MAX - WINDOW_START_INDEX;
+    if purpose == TableFillPurpose::PreparedDictionary && cdict_indices_are_tagged(&search) {
+        max_size = max_size.min((1 << (u32::BITS - SHORT_CACHE_TAG_BITS)) - WINDOW_START_INDEX);
+        debug_assert!(ldm_state.is_none());
+    }
+    let content = &content[content.len().saturating_sub(max_size as usize)..];
+    if content.len() > CHUNKSIZE_MAX as usize {
+        debug_assert!(state.window.is_empty());
+        debug_assert!(ldm_state.as_ref().is_none_or(|ldm| ldm.window.is_empty()));
+    }
+    state.window.update_from_source(content, false)?;
+
+    if let Some(ldm) = ldm_state {
+        let start =
+            u32::try_from(ldm.window.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+        ldm.window.update_from_source(content, false)?;
+        let end =
+            u32::try_from(ldm.window.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+        ldm.loaded_dictionary_end = (!params.tuning.force_window).then_some(end);
+        ldm::fill_hash_table(ldm, &params.ldm, start, content)?;
+    }
+
+    let indexable = 1u32 << (search.hash_log + 3).max(search.chain_log + 1).min(31);
+    let size = (content.len() as u32).min(indexable);
+    let end = u32::try_from(state.window.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+    let start = end - size;
+    state.next_to_update = start;
+    state.loaded_dictionary_end = (!params.tuning.force_window).then_some(end);
+    state.force_non_contiguous = params.tuning.deterministic_ref_prefix;
+    if size as usize <= HASH_READ_SIZE {
+        return Ok(());
+    }
+
+    let corrected = overflow_correct_if_needed(state, workspace, params, start, end);
+    let end = end - (start - corrected);
+    let target = end - HASH_READ_SIZE as u32;
+    match search.strategy {
+        Strategy::Fast => fast::fill_hash_table(state, end, load, purpose)?,
+        Strategy::DoubleFast => double_fast::fill_double_hash_table(state, end, load, purpose)?,
+        Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+            if state.dedicated_dictionary_search {
+                lazy::dedicated_dict_search_lazy_load_dictionary(state, target);
+            } else if row_match_finder_used(search.strategy, params.options.row_match_finder) {
+                state.tags.fill(0);
+                lazy::row_update(state, target);
+            } else {
+                lazy::insert_and_find_first_index(state, target);
+            }
+        }
+        Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+            opt::update_tree(state, target, end);
+        }
+    }
+    state.next_to_update = end;
+    Ok(())
+}
+
+fn dict_ncount_repeat(counts: &[i16], max_symbol: u8, table: fse::EncodeTable) -> FseEncodingTable {
+    match counts.get(..=usize::from(max_symbol)) {
+        Some(needed) if !needed.contains(&0) => FseEncodingTable::Valid(table),
+        _ => FseEncodingTable::Check(table),
+    }
+}
+
+fn load_c_entropy(state: &mut CompressedBlockState, dictionary: &[u8]) -> Result<usize> {
+    use zstd_core::bytes::ByteReader;
+
+    const PREFIX_SIZE: usize = 2 * size_of::<u32>();
+    let corrupt = |_| CodecError::CorruptedDictionary;
+    let mut reader = ByteReader::new(
+        dictionary
+            .get(PREFIX_SIZE..)
+            .ok_or(CodecError::CorruptedDictionary)?,
+    );
+    let (weights, size) = huffman::read_weights(reader.remaining()).map_err(corrupt)?;
+    reader.take(size).map_err(corrupt)?;
+    let huffman_table = huffman::EncodeTable::from_weights(&weights).map_err(corrupt)?;
+    let huffman = HuffmanEncodingTables {
+        table: if weights.weights.len() == 256 && !weights.weights.contains(&0) {
+            RepeatTable::Valid(huffman_table)
+        } else {
+            RepeatTable::Check(huffman_table)
+        },
+    };
+
+    let mut read_counts = |alphabet: SequenceAlphabet| {
+        let (counts, size) = fse::read_ncount(
+            reader.remaining(),
+            alphabet.max_symbol(),
+            alphabet.max_table_log(),
+        )
+        .map_err(corrupt)?;
+        reader.take(size).map_err(corrupt)?;
+        Ok::<_, CodecError>(counts)
+    };
+    let offset_alphabet = SequenceAlphabet::Offset;
+    let mut offsets = read_counts(offset_alphabet)?;
+    offsets
+        .counts
+        .resize(usize::from(offset_alphabet.max_symbol()) + 1, 0);
+    let offset_table = fse::EncodeTable::from_counts(&offsets).map_err(corrupt)?;
+    let match_alphabet = SequenceAlphabet::MatchLength;
+    let matches = read_counts(match_alphabet)?;
+    let match_length = dict_ncount_repeat(
+        &matches.counts,
+        match_alphabet.max_symbol(),
+        fse::EncodeTable::from_counts(&matches).map_err(corrupt)?,
+    );
+    let literal_alphabet = SequenceAlphabet::LiteralLength;
+    let literals = read_counts(literal_alphabet)?;
+    let literal_length = dict_ncount_repeat(
+        &literals.counts,
+        literal_alphabet.max_symbol(),
+        fse::EncodeTable::from_counts(&literals).map_err(corrupt)?,
+    );
+
+    let mut repeat_offsets = [0; REPEAT_OFFSET_COUNT];
+    for offset in &mut repeat_offsets {
+        *offset = u32::from_le_bytes(reader.read_array().map_err(corrupt)?);
+    }
+    let content_size = reader.remaining().len();
+    if repeat_offsets
+        .iter()
+        .any(|&offset| offset == 0 || offset as usize > content_size)
+    {
+        return Err(CodecError::CorruptedDictionary);
+    }
+    let max_offset_symbol = offset_alphabet.max_symbol();
+    let needed = content_size
+        .checked_add(MAX_BLOCK_SIZE)
+        .and_then(|max| u32::try_from(max).ok())
+        .map_or(max_offset_symbol, |max| {
+            max_offset_symbol.min(max.ilog2() as u8)
+        });
+    let offset = dict_ncount_repeat(&offsets.counts, needed, offset_table);
+    *state = CompressedBlockState {
+        entropy: CompressionEntropyTables {
+            huffman,
+            fse: FseEncodingTables {
+                offset,
+                match_length,
+                literal_length,
+            },
+        },
+        repeat_offsets,
+    };
+    Ok(PREFIX_SIZE + reader.position())
+}
+
+fn load_zstd_dictionary(
+    (block, state): (&mut CompressedBlockState, &mut MatchState),
+    workspace: &mut workspace::Workspace,
+    params: &ContextParameters,
+    dictionary: &[u8],
+    fill: (DictionaryTableLoad, TableFillPurpose),
+) -> Result<u32> {
+    let history_start = load_c_entropy(block, dictionary)?;
+    // Formatted dictionaries seed the block match finder, not the LDM table.
+    load_dictionary_content(
+        state,
+        None,
+        workspace,
+        params,
+        &dictionary[history_start..],
+        fill,
+    )?;
+    Ok(if params.options.frame.write_dictionary_id {
+        crate::dictionary::id(dictionary)
+    } else {
+        0
+    })
+}
+
+fn compress_insert_dictionary(
+    (block, state): (&mut CompressedBlockState, &mut MatchState),
+    ldm_state: Option<&mut LdmState>,
+    workspace: &mut workspace::Workspace,
+    params: &ContextParameters,
+    dictionary: &[u8],
+    kind: DictionaryContentType,
+    fill: (DictionaryTableLoad, TableFillPurpose),
+) -> Result<u32> {
+    use crate::wire::DICTIONARY_MAGIC;
+
+    if dictionary.len() < 2 * size_of::<u32>() {
+        return if kind == DictionaryContentType::Full {
+            Err(CodecError::WrongDictionary)
+        } else {
+            Ok(0)
+        };
+    }
+    reset_compressed_block_state(block);
+    if kind == DictionaryContentType::Raw
+        || !dictionary.starts_with(&DICTIONARY_MAGIC.to_le_bytes())
+    {
+        if kind == DictionaryContentType::Full {
+            return Err(CodecError::WrongDictionary);
+        }
+        load_dictionary_content(state, ldm_state, workspace, params, dictionary, fill)?;
+        return Ok(0);
+    }
+    load_zstd_dictionary((block, state), workspace, params, dictionary, fill)
+}
+
+const USE_CDICT_PARAMS_SOURCE_SIZE_CUTOFF: u64 = 128 * 1024;
+const USE_CDICT_PARAMS_DICTIONARY_SIZE_MULTIPLIER: u64 = 6;
+
+fn init_cdict_internal(
+    dictionary: &mut PreparedCompressionDictionary,
+    mut params: ContextParameters,
+    bytes: &[u8],
+) -> Result<()> {
+    reset_compressed_block_state(&mut dictionary.block_state);
+    let match_state = Arc::get_mut(&mut dictionary.match_state)
+        .expect("dictionary match tables are uniquely owned during preparation");
+    reset_match_state(
+        match_state,
+        &mut dictionary.workspace,
+        &params.compression,
+        dictionary.row_match_finder,
+        CompressionResetPolicy::MakeClean,
+        IndexResetPolicy::Reset,
+        ResetTarget::PreparedDictionary,
+    )?;
+
+    params.options.level = default_compression_level();
+    params.options.frame.write_content_size = true;
+    dictionary.id = compress_insert_dictionary(
+        (&mut dictionary.block_state, match_state),
+        None,
+        &mut dictionary.workspace,
+        &params,
+        dictionary.retained_bytes.as_deref().unwrap_or(bytes),
+        dictionary.content_type,
+        (
+            DictionaryTableLoad::Full,
+            TableFillPurpose::PreparedDictionary,
+        ),
+    )?;
+    Ok(())
+}
+
+fn create_cdict_advanced_internal(
+    bytes: &[u8],
+    content_type: DictionaryContentType,
+    copy_content: bool,
+    params: &ContextParameters,
+) -> Result<PreparedCompressionDictionary> {
+    let compression = params.compression;
+    let row_match_finder = params.options.row_match_finder;
+    let dedicated = params.options.dedicated_dictionary_search;
+    let mut capacity = sizeof_match_state(
+        &compression,
+        row_match_finder,
+        dedicated,
+        ResetTarget::PreparedDictionary,
+    )?;
+    let content_capacity = if copy_content { bytes.len() } else { 0 };
+    for size in [
+        size_of::<PreparedCompressionDictionary>(),
+        huffman::WORKSPACE_SIZE,
+        content_capacity,
+    ] {
+        let rounded = workspace::aligned_alloc_size(size, size_of::<usize>())?;
+        capacity = capacity
+            .checked_add(rounded)
+            .filter(|_| rounded >= size)
+            .ok_or(CodecError::AllocationFailed)?;
+    }
+
+    let allocation_policy = params.allocation_policy.clone();
+    let mut workspace = workspace::Workspace::dynamic(capacity, allocation_policy.clone())?;
+    workspace.reserve_object(size_of::<PreparedCompressionDictionary>())?;
+    let retained_bytes = if copy_content && !bytes.is_empty() {
+        workspace.reserve_object(bytes.len())?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())?;
+        copy.extend_from_slice(bytes);
+        Some(Arc::from(copy))
+    } else {
+        None
+    };
+    let entropy_workspace = workspace.reserve_object(huffman::WORKSPACE_SIZE)?;
+    Ok(PreparedCompressionDictionary {
+        retained_bytes,
+        content_size: bytes.len(),
+        content_type,
+        entropy_workspace,
+        workspace,
+        match_state: Arc::new(MatchState {
+            window: Window::default(),
+            loaded_dictionary_end: None,
+            next_to_update: WINDOW_START_INDEX,
+            hash_log3: 0,
+            row_hash_log: 0,
+            tags: Vec::new(),
+            hash_cache: [0; ROW_HASH_CACHE_SIZE],
+            hash_salt: 0,
+            hash_salt_entropy: 0,
+            hash_table: Vec::new(),
+            hash_table3: Vec::new(),
+            chain_table: Vec::new(),
+            force_non_contiguous: false,
+            dedicated_dictionary_search: dedicated,
+            optimal: None,
+            dictionary_match_state: None,
+            parameters: compression,
+            ldm_sequences: None,
+            prefetch_dictionary_tables: false,
+            lazy_skipping: false,
+        }),
+        block_state: CompressedBlockState::default(),
+        allocation_policy,
+        id: 0,
+        compression_level: None,
+        row_match_finder,
+    })
+}
+
+pub(crate) fn create_cdict_advanced2(
+    bytes: Arc<[u8]>,
+    content_type: DictionaryContentType,
+    copy_content: bool,
+    options: EncoderOptions,
+    tuning: ContextTuning,
+    allocator: Option<Arc<dyn EncoderAllocator>>,
+) -> Result<PreparedCompressionDictionary> {
+    struct DictionaryAllocator(Arc<dyn EncoderAllocator>);
+
+    impl workspace::WorkspaceAllocator for DictionaryAllocator {
+        fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)> {
+            self.0.allocate(size)
+        }
+
+        fn release(&self, allocation: EncoderAllocation<'static>) {
+            self.0.release(allocation);
+        }
+    }
+
+    let allocation_policy = allocator.map_or(workspace::AllocationPolicy::Standard, |allocator| {
+        workspace::AllocationPolicy::Custom(Arc::new(DictionaryAllocator(allocator)))
+    });
+    let mut dictionary = prepare_cdict_with_options(
+        &bytes,
+        content_type,
+        copy_content,
+        options,
+        tuning,
+        allocation_policy,
+    )?;
+    if dictionary.retained_bytes.is_none() {
+        dictionary.retained_bytes = Some(bytes);
+    }
+    Ok(dictionary)
+}
+
+fn prepare_cdict_with_options(
+    bytes: &[u8],
+    content_type: DictionaryContentType,
+    copy_content: bool,
+    mut options: EncoderOptions,
+    tuning: ContextTuning,
+    allocation_policy: workspace::AllocationPolicy,
+) -> Result<PreparedCompressionDictionary> {
+    let dedicated = options.dedicated_dictionary_search.then(|| {
+        let mut params = dedicated_dict_search_get_c_params(options.level, bytes.len());
+        override_compression_parameters(&mut params, options.search);
+        params
+    });
+    let compression = match dedicated.filter(options::dedicated_dict_search_is_supported) {
+        Some(params) => params,
+        None => {
+            options.dedicated_dictionary_search = false;
+            get_c_params_from_context_options(
+                &options,
+                None,
+                bytes.len(),
+                CompressionParameterMode::CreateDictionary,
+            )
+        }
+    };
+    validate_parameters(compression)?;
+    options.row_match_finder =
+        resolve_row_match_finder_mode(options.row_match_finder, &compression);
+
+    let mut params = ContextParameters::from_compression(compression);
+    params.options = options;
+    params.tuning = tuning;
+    params.allocation_policy = allocation_policy;
+    let mut dictionary =
+        create_cdict_advanced_internal(bytes, content_type, copy_content, &params)?;
+    init_cdict_internal(&mut dictionary, params, bytes)?;
+    Ok(dictionary)
+}
+
+#[cfg(test)]
+mod frame_chunk_tests {
+    use super::*;
+    use crate::decode::block::block_header;
+    use crate::wire::{BlockType, MAX_FRAME_HEADER_SIZE};
+
+    fn initialized_encoder() -> Result<Encoder> {
+        let mut encoder = Encoder::new_with_fixed_workspace(
+            Box::new([]),
+            vec![0; 1 << 20].into_boxed_slice(),
+            0,
+        )?;
+        let params = ContextParameters::from_compression(CompressionParameters {
+            window_log: 17,
+            chain_log: 9,
+            hash_log: 9,
+            search_log: 4,
+            min_match: 4,
+            target_length: 0,
+            strategy: Strategy::DoubleFast,
+        });
+        reset_match_state(
+            &mut encoder.block_state.as_mut().unwrap().match_state,
+            &mut encoder.workspace,
+            &params.compression,
+            params.options.row_match_finder,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )?;
+        encoder.applied_parameters = Some(params);
+        encoder.stage = CompressionStage::Init;
+        encoder.sequence_store.max_sequences = sequence_bound(MAX_BLOCK_SIZE);
+        encoder.sequence_store.max_literals = MAX_BLOCK_SIZE;
+        Ok(encoder)
+    }
+
+    #[test]
+    fn frame_headers_keep_known_empty_and_unknown_distinct() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        let params = encoder.applied_parameters.as_mut().unwrap();
+        params.options.frame.write_checksum = true;
+        let mut dst = [0; MAX_FRAME_HEADER_SIZE];
+        params.options.format = FrameFormat::Magicless;
+        let len = write_frame_header(&mut dst, params, Some(0), 256)?;
+        assert_eq!(&dst[..len], &[0x26, 0, 1, 0]);
+        let len = write_frame_header(&mut dst, params, None, 0)?;
+        assert_eq!(&dst[..len], &[0x04, 0x38]);
+        let len = write_frame_header(&mut dst, params, Some(256), 0)?;
+        assert_eq!(&dst[..len], &[0x64, 0, 0]);
+        let len = write_frame_header(&mut dst, params, Some(u32::MAX.into()), 0)?;
+        assert_eq!(
+            &dst[..len],
+            &[0xc4, 0x38, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            write_frame_header(&mut dst[..17], params, Some(0), 0),
+            Err(CodecError::DestinationTooSmall)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skippable_and_last_empty_blocks_keep_their_distinct_headers() -> Result<()> {
+        let mut dst = [0; 10];
+        assert_eq!(
+            write_skippable_frame(16, b"ab", &mut dst[..9]),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(
+            write_skippable_frame(16, b"ab", &mut dst),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+        assert_eq!(write_skippable_frame(15, b"ab", &mut dst)?, 10);
+        assert_eq!(&dst, &[0x5f, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, b'a', b'b']);
+        assert_eq!(write_skippable_frame(0, b"", &mut dst[..8])?, 8);
+        assert_eq!(&dst[..8], &[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+        assert_eq!(
+            write_last_empty_block(&mut dst[..2]),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(write_last_empty_block(&mut dst)?, 3);
+        assert_eq!(&dst[..3], &[1, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn target_size_path_stores_distinct_bytes_raw_and_later_runs_as_rle() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        let params = encoder.applied_parameters.as_mut().unwrap();
+        params.options.target_compressed_block_size = Some(1024);
+        params.tuning.post_block_splitter = ParameterSwitch::Disable;
+
+        let mut dst = [0; 512];
+        let header = encoder.compress_continue(&[], &mut dst)?;
+        let distinct: Vec<_> = (0..=u8::MAX).collect();
+        let raw_end = header + encoder.compress_continue(&distinct, &mut dst[header..])?;
+        let raw = block_header(&dst[header..raw_end])?;
+        assert_eq!(raw.block_type, BlockType::Raw);
+        assert!(!raw.last);
+        assert_eq!(raw.size as usize, distinct.len());
+        assert_eq!(&dst[header + BLOCK_HEADER_SIZE..raw_end], distinct);
+
+        let run = [b'x'; 256];
+        let rle_size = encoder.compress_continue_internal(&mut dst[raw_end..], &run, true, true)?;
+        let rle = block_header(&dst[raw_end..raw_end + rle_size])?;
+        assert_eq!(rle.block_type, BlockType::Rle);
+        assert!(rle.last);
+        assert_eq!(rle.size as usize, run.len());
+        assert_eq!(&dst[raw_end + BLOCK_HEADER_SIZE..raw_end + rle_size], b"x");
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_rejects_missing_initialization_and_an_exceeded_pledge() -> Result<()> {
+        let mut dst = [0; 128];
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        assert_eq!(
+            encoder.compress_continue(b"a", &mut dst),
+            Err(CodecError::WrongStage)
+        );
+
+        let mut encoder = initialized_encoder()?;
+        encoder.applied_parameters.as_mut().unwrap().tuning.post_block_splitter =
+            ParameterSwitch::Disable;
+        encoder.set_pledged_size(Some(2))?;
+        encoder.compress_continue(b"ab", &mut dst)?;
+        assert_eq!(
+            encoder.compress_continue(b"c", &mut dst),
+            Err(CodecError::WrongSourceSize)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frame_chunk_dispatches_compressed_blocks_and_updates_the_checksum() -> Result<()> {
+        let input = b"zstandard frame chunk".repeat(7_000);
+        for (split, target) in [
+            (ParameterSwitch::Disable, None),
+            (ParameterSwitch::Enable, None),
+            (ParameterSwitch::Disable, Some(1024)),
+        ] {
+            let mut encoder = initialized_encoder()?;
+            let params = encoder.applied_parameters.as_mut().unwrap();
+            params.options.frame.write_checksum = true;
+            params.tuning.post_block_splitter = split;
+            params.options.target_compressed_block_size = target;
+            encoder.pledged_size = Some(input.len() as u64 + 2);
+
+            let mut dst = vec![0; compress_bound(input.len() + 2)?];
+            let header = encoder.compress_continue(&[], &mut dst)?;
+            assert_ne!(header, 0);
+            assert_eq!(encoder.compress_continue(&[], &mut dst[header..])?, 0);
+            let raw = encoder.compress_continue(b"ab", &mut dst[header..])?;
+            let last =
+                encoder.compress_continue_internal(&mut dst[header + raw..], &input, true, true)?;
+            assert_eq!(encoder.stage, CompressionStage::Ending);
+            assert!(last < input.len() / 4);
+
+            let mut pos = header;
+            let end = header + raw + last;
+            let mut saw_compressed = false;
+            while pos < end {
+                let block = block_header(&dst[pos..end])?;
+                pos += BLOCK_HEADER_SIZE;
+                saw_compressed |= block.block_type == BlockType::Compressed;
+                pos += if block.block_type == BlockType::Rle {
+                    1
+                } else {
+                    block.size as usize
+                };
+                assert_eq!(block.last, pos == end);
+            }
+            assert!(saw_compressed);
+            let checksum = encoder.checksum.digest() as u32;
+            dst[end..end + FRAME_CHECKSUM_SIZE].copy_from_slice(&checksum.to_le_bytes());
+
+            let mut restored = vec![0; input.len() + 2];
+            assert_eq!(
+                crate::decode::decompress(&dst[..end + FRAME_CHECKSUM_SIZE], &mut restored)?,
+                input.len() + 2
+            );
+            assert_eq!(&restored[..2], b"ab");
+            assert_eq!(&restored[2..], &input);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_tracks_adjacent_disjoint_and_reused_source_ranges() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        encoder.applied_parameters.as_mut().unwrap().ldm.mode = ParameterSwitch::Enable;
+        encoder.ldm_state = Some(Box::new(LdmState {
+            window: Window::default(),
+            hash_table: Vec::new(),
+            loaded_dictionary_end: None,
+            bucket_offsets: Vec::new(),
+            split_indices: [0; LDM_BATCH_SIZE],
+            candidates: [LdmMatchCandidate::default(); LDM_BATCH_SIZE],
+        }));
+        let source: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let mut dst = [0; 128];
+
+        for (input, prefix, dictionary, dictionary_index) in [
+            (16..22, 16..22, 0..0, 0),
+            (22..28, 16..28, 0..0, 0),
+            (8..12, 8..12, 16..28, 12),
+            (12..18, 8..18, 18..28, 12),
+            (11..15, 11..15, 15..18, 22),
+        ] {
+            encoder.compress_continue(&source[input], &mut dst)?;
+            let state = &encoder.block_state.as_ref().unwrap().match_state;
+            let dictionary_limit = WINDOW_START_INDEX + dictionary_index;
+            assert_eq!(state.next_to_update, dictionary_limit);
+            for window in [&state.window, &encoder.ldm_state.as_ref().unwrap().window] {
+                assert_eq!(window.prefix, source[prefix.clone()]);
+                assert_eq!(window.external_dictionary, source[dictionary.clone()]);
+                assert_eq!(window.dictionary_limit, dictionary_limit);
+                assert_eq!(window.low_limit, dictionary_limit - dictionary.len() as u32);
+            }
+        }
+
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        state.force_non_contiguous = true;
+        encoder.compress_continue(&source[15..16], &mut dst)?;
+        let state = &encoder.block_state.as_ref().unwrap().match_state;
+        assert!(!state.force_non_contiguous);
+        assert_eq!(state.next_to_update, WINDOW_START_INDEX + 26);
+        assert_eq!(state.window.prefix, source[15..16]);
+        let ldm_window = &encoder.ldm_state.as_ref().unwrap().window;
+        assert_eq!(ldm_window.prefix, source[11..16]);
+        assert_eq!(ldm_window.external_dictionary, source[16..18]);
+        Ok(())
+    }
+
+    #[test]
+    fn block_presplitting_requires_savings_and_honors_the_off_switch() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        encoder
+            .applied_parameters
+            .as_mut()
+            .unwrap()
+            .options
+            .pre_block_split_level = Some(2);
+        let mut input = vec![b'a'; MAX_BLOCK_SIZE];
+        input[MAX_BLOCK_SIZE / 2..].fill(b'b');
+        assert_eq!(encoder.optimal_block_size(&input, 2)?, MAX_BLOCK_SIZE);
+        assert_eq!(encoder.optimal_block_size(&input, 3)?, MAX_BLOCK_SIZE / 2);
+        encoder
+            .applied_parameters
+            .as_mut()
+            .unwrap()
+            .options
+            .pre_block_split_level = Some(1);
+        assert_eq!(encoder.optimal_block_size(&input, 3)?, MAX_BLOCK_SIZE);
+        Ok(())
+    }
+
+    #[test]
+    fn block_only_compression_consumes_external_matches_without_a_frame_header() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        assert_eq!(encoder.get_block_size()?, MAX_BLOCK_SIZE);
+        let src = b"abc".repeat(32);
+        encoder.reference_external_sequences(vec![RawSequence {
+            offset: 3,
+            literal_length: 3,
+            match_length: src.len() as u32 - 3,
+        }])?;
+        let mut dst = [0; 128];
+        let size = encoder.compress_block(&src, &mut dst)?.unwrap();
+        assert!(size < src.len());
+        assert_eq!(encoder.external_sequences.position, 1);
+        assert_eq!(encoder.stage, CompressionStage::Init);
+        encoder.compress_continue(&[], &mut dst)?;
+        assert_eq!(
+            encoder.reference_external_sequences(Vec::new()),
+            Err(CodecError::WrongStage)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_matches_conflict_with_enabled_long_distance_matching() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        encoder.applied_parameters.as_mut().unwrap().ldm.mode = ParameterSwitch::Enable;
+        encoder.reference_external_sequences(Vec::new())?;
+        assert_eq!(
+            encoder.reference_external_sequences(vec![RawSequence {
+                offset: 3,
+                literal_length: 3,
+                match_length: 93,
+            }]),
+            Err(CodecError::UnsupportedParameterCombination)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn block_overflow_rebases_live_indexes_and_invalidates_the_dictionary() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        let params = encoder.applied_parameters.as_ref().unwrap();
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let start = CURRENT_MAX - 8;
+        let end = CURRENT_MAX + 8;
+        state.window.next_index = u64::from(end);
+        state.hash_table[..2].copy_from_slice(&[start - 17, 1]);
+        state.next_to_update = start - 13;
+        state.loaded_dictionary_end = Some(start - 3);
+
+        let corrected =
+            overflow_correct_if_needed(state, &mut encoder.workspace, params, start, end);
+        assert!(corrected < start);
+        assert_eq!(state.window.next_index, u64::from(corrected + 16));
+        assert_eq!(&state.hash_table[..2], &[corrected - 17, 0]);
+        assert_eq!(state.next_to_update, corrected - 13);
+        assert_eq!(state.loaded_dictionary_end, None);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_dictionary_seeds_repeat_offsets_and_indexes_only_history() -> Result<()> {
+        use crate::wire::DICTIONARY_MAGIC;
+
+        let mut bytes = DICTIONARY_MAGIC.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&123u32.to_le_bytes());
+        bytes.extend([128, 0x10]);
+        for _ in 0..3 {
+            let mut header = [0; 16];
+            let size = fse::write_ncount(
+                &fse::NormalizedCounts {
+                    table_log: 5,
+                    counts: vec![16, 16],
+                },
+                &mut header,
+            )?;
+            bytes.extend_from_slice(&header[..size]);
+        }
+        for offset in [3u32, 2, 1] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        let history = b"zstandard dictionary history";
+        bytes.extend_from_slice(history);
+        let prepared = create_cdict_advanced2(
+            Arc::from(bytes.as_slice()),
+            DictionaryContentType::Auto,
+            false,
+            EncoderOptions::default(),
+            ContextTuning::default(),
+            None,
+        )?;
+        assert_eq!(prepared.id, 123);
+        assert_eq!(prepared.block_state.repeat_offsets, [3, 2, 1]);
+        assert!(matches!(
+            prepared.block_state.entropy.fse.offset,
+            FseEncodingTable::Check(_)
+        ));
+        assert_eq!(prepared.match_state.window.prefix, history);
+        assert!(prepared
+            .match_state
+            .hash_table
+            .iter()
+            .any(|&entry| entry != 0));
+
+        bytes.truncate(bytes.len() - history.len() + 2);
+        assert!(matches!(
+            create_cdict_advanced2(
+                Arc::from(bytes),
+                DictionaryContentType::Auto,
+                true,
+                EncoderOptions::default(),
+                ContextTuning::default(),
+                None,
+            ),
+            Err(CodecError::CorruptedDictionary)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_dictionary_preserves_the_requested_force_window_policy() -> Result<()> {
+        let mut encoder = initialized_encoder()?;
+        let bytes: Arc<[u8]> = Arc::from(&b"raw dictionary history"[..]);
+        for force_window in [false, true] {
+            encoder.set_parameter(EncoderParameter::ForceMaxWindow, i32::from(force_window))?;
+            let prepared = create_cdict_advanced2(
+                bytes.clone(),
+                DictionaryContentType::Raw,
+                false,
+                *encoder.options(),
+                encoder.tuning,
+                None,
+            )?;
+            assert_eq!(
+                prepared.match_state.loaded_dictionary_end,
+                (!force_window).then_some(WINDOW_START_INDEX + bytes.len() as u32)
+            );
+            assert_eq!(prepared.match_state.window.prefix, bytes.as_ref());
+        }
+        Ok(())
+    }
+}
