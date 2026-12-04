@@ -333,6 +333,47 @@ struct OptimalState {
     literal_compression: ParameterSwitch,
 }
 
+// A boxed one-element array allows fallible allocation on stable Rust.
+trait OptimalStateStorage: std::fmt::Debug + Send + Sync {
+    fn state(&self) -> &OptimalState;
+    fn state_mut(&mut self) -> &mut OptimalState;
+}
+
+impl OptimalStateStorage for [OptimalState; 1] {
+    fn state(&self) -> &OptimalState {
+        &self[0]
+    }
+
+    fn state_mut(&mut self) -> &mut OptimalState {
+        &mut self[0]
+    }
+}
+
+#[cfg(test)]
+impl OptimalStateStorage for OptimalState {
+    fn state(&self) -> &OptimalState {
+        self
+    }
+
+    fn state_mut(&mut self) -> &mut OptimalState {
+        self
+    }
+}
+
+impl std::ops::Deref for dyn OptimalStateStorage {
+    type Target = OptimalState;
+
+    fn deref(&self) -> &Self::Target {
+        self.state()
+    }
+}
+
+impl std::ops::DerefMut for dyn OptimalStateStorage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state_mut()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CompressedBlockState {
     entropy: CompressionEntropyTables,
@@ -402,7 +443,7 @@ struct MatchState {
     chain_table: Vec<u32>,
     force_non_contiguous: bool,
     dedicated_dictionary_search: bool,
-    optimal: Option<Box<OptimalState>>,
+    optimal: Option<Box<dyn OptimalStateStorage>>,
     dictionary_match_state: Option<Arc<MatchState>>,
     parameters: CompressionParameters,
     ldm_sequences: Option<Arc<RawSequenceStore>>,
@@ -439,6 +480,165 @@ enum ResetTarget {
     Context,
 }
 
+fn reset_match_state(
+    state: &mut MatchState,
+    workspace: &mut workspace::Workspace,
+    parameters: &CompressionParameters,
+    row_match_finder: ParameterSwitch,
+    compression_reset: CompressionResetPolicy,
+    index_reset: IndexResetPolicy,
+    target: ResetTarget,
+) -> Result<()> {
+    use crate::wire::{MAX_LITERAL_LENGTH_SYMBOL, MAX_MATCH_LENGTH_SYMBOL, MAX_OFFSET_SYMBOL};
+
+    fn resize<T: Clone>(buffer: &mut Vec<T>, len: usize, initial: T) -> Result<()> {
+        if len > buffer.len() {
+            buffer.try_reserve_exact(len - buffer.len())?;
+        }
+        buffer.resize(len, initial);
+        Ok(())
+    }
+
+    fn try_box_array<T, const N: usize>(values: [T; N]) -> Result<Box<[T; N]>> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(N)?;
+        // Boxing a full Vec is allocation-free; trimming spare capacity need not be.
+        if buffer.capacity() != N {
+            return Err(CodecError::AllocationFailed);
+        }
+        for value in values {
+            buffer.push(value);
+        }
+        buffer
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| CodecError::AllocationFailed)
+    }
+
+    debug_assert_ne!(row_match_finder, ParameterSwitch::Auto);
+    let for_context = target == ResetTarget::Context;
+    let hash_size = 1usize << parameters.hash_log;
+    let chain_size = if allocate_chain_table(
+        parameters.strategy,
+        row_match_finder,
+        state.dedicated_dictionary_search && !for_context,
+    ) {
+        1usize << parameters.chain_log
+    } else {
+        0
+    };
+    let hash_log3 = if for_context && parameters.min_match == 3 {
+        parameters.window_log.min(MAX_HASH_LOG3)
+    } else {
+        0
+    };
+    let hash_size3 = if hash_log3 == 0 {
+        0
+    } else {
+        1usize << hash_log3
+    };
+
+    if index_reset == IndexResetPolicy::Reset {
+        state.window = Window::default();
+        workspace.mark_tables_dirty();
+    }
+    state.hash_log3 = hash_log3;
+    state.lazy_skipping = false;
+    invalidate_match_state(state);
+    state.window.discard_stale_history();
+
+    if workspace.reserve_failed() {
+        return Err(CodecError::AllocationFailed);
+    }
+    workspace.clear_tables();
+    for (table, size) in [
+        (&mut state.hash_table, hash_size),
+        (&mut state.chain_table, chain_size),
+        (&mut state.hash_table3, hash_size3),
+    ] {
+        workspace.reserve_table(size * size_of::<u32>())?;
+        resize(table, size, 0)?;
+        // With continuing indexes, retained entries in these typed buffers
+        // are already below the newly invalidated window's lower bound.
+        if compression_reset == CompressionResetPolicy::MakeClean
+            && index_reset == IndexResetPolicy::Reset
+        {
+            table.fill(0);
+        }
+    }
+    if compression_reset == CompressionResetPolicy::MakeClean {
+        workspace.clean_tables();
+    }
+
+    if row_match_finder_used(parameters.strategy, row_match_finder) {
+        if for_context {
+            workspace.reserve_aligned_init_once(hash_size)?;
+            resize(&mut state.tags, hash_size, 0)?;
+            advance_hash_salt(state);
+        } else {
+            workspace.reserve_aligned64(hash_size)?;
+            resize(&mut state.tags, hash_size, 0)?;
+            state.tags.fill(0);
+            state.hash_salt = 0;
+        }
+        state.row_hash_log = parameters.hash_log - parameters.search_log.clamp(4, 6);
+    }
+
+    if for_context && parameters.strategy >= Strategy::BtOpt {
+        for bytes in [
+            256 * size_of::<u32>(),
+            (usize::from(MAX_LITERAL_LENGTH_SYMBOL) + 1) * size_of::<u32>(),
+            (usize::from(MAX_MATCH_LENGTH_SYMBOL) + 1) * size_of::<u32>(),
+            (usize::from(MAX_OFFSET_SYMBOL) + 1) * size_of::<u32>(),
+            OPT_SIZE * size_of::<MatchCandidate>(),
+            OPT_SIZE * size_of::<OptimalPosition>(),
+        ] {
+            workspace.reserve_aligned64(bytes)?;
+        }
+
+        let optimal: &mut OptimalState = match &mut state.optimal {
+            Some(optimal) => optimal,
+            slot @ None => slot.insert(try_box_array([OptimalState {
+                literal_frequency: Some(try_box_array([0; 256])?),
+                literal_length_frequency: [0; MAX_LITERAL_LENGTH_SYMBOL as usize + 1],
+                match_length_frequency: [0; MAX_MATCH_LENGTH_SYMBOL as usize + 1],
+                offset_frequency: [0; MAX_OFFSET_SYMBOL as usize + 1],
+                matches: Vec::new(),
+                prices: Vec::new(),
+                literal_sum: 0,
+                literal_length_sum: 0,
+                match_length_sum: 0,
+                offset_sum: 0,
+                literal_base_price: 0,
+                literal_length_base_price: 0,
+                match_length_base_price: 0,
+                offset_base_price: 0,
+                price_type: OptimalPrice::Dynamic,
+                symbol_costs: None,
+                literal_compression: ParameterSwitch::Auto,
+            }])?),
+        };
+        optimal
+            .matches
+            .try_reserve_exact(OPT_SIZE.saturating_sub(optimal.matches.len()))?;
+        optimal
+            .prices
+            .try_reserve_exact(OPT_SIZE.saturating_sub(optimal.prices.len()))?;
+    }
+    state.parameters = *parameters;
+    Ok(())
+}
+
+const INDEX_OVERFLOW_MARGIN: u32 = 16 << 20;
+
+fn index_too_close_to_max(window: &Window) -> bool {
+    window.next_index > u64::from(CURRENT_MAX - INDEX_OVERFLOW_MARGIN)
+}
+
+fn dict_too_big(loaded_dictionary_size: usize) -> bool {
+    loaded_dictionary_size > CHUNKSIZE_MAX as usize
+}
+
 fn bitmix(mut value: u64, len: u64) -> u64 {
     const MULTIPLIER: u64 = 0x9FB2_1C65_1E98_DF25;
 
@@ -458,6 +658,53 @@ struct BlockState {
     previous: CompressedBlockState,
     candidate: CompressedBlockState,
     match_state: MatchState,
+}
+
+impl Encoder {
+    fn invalidate_rep_codes(&mut self) -> Result<()> {
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        block.previous.repeat_offsets.fill(0);
+        debug_assert!(!block.match_state.window.has_ext_dict());
+        Ok(())
+    }
+}
+
+const ATTACH_DICT_SIZE_CUTOFFS: [u64; Strategy::BtUltra2 as usize + 1] = [
+    8 << 10,
+    8 << 10,
+    16 << 10,
+    32 << 10,
+    32 << 10,
+    32 << 10,
+    32 << 10,
+    32 << 10,
+    8 << 10,
+    8 << 10,
+];
+
+fn should_attach_dict(
+    dictionary: &MatchState,
+    params: &ContextParameters,
+    pledged_size: Option<u64>,
+) -> bool {
+    let cutoff = ATTACH_DICT_SIZE_CUTOFFS[dictionary.parameters.strategy as usize];
+    let policy = params.tuning.dictionary_attachment;
+    dictionary.dedicated_dictionary_search
+        || ((pledged_size.is_none_or(|size| size <= cutoff)
+            || policy == DictionaryAttachPolicy::Attach)
+            && policy != DictionaryAttachPolicy::Copy
+            && !params.tuning.force_window)
+}
+
+fn copy_cdict_table_into_cctx(dst: &mut [u32], src: &[u32], params: &CompressionParameters) {
+    if cdict_indices_are_tagged(params) {
+        assert_eq!(dst.len(), src.len());
+        for (dst, &entry) in dst.iter_mut().zip(src) {
+            *dst = entry >> SHORT_CACHE_TAG_BITS;
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1424,6 +1671,22 @@ fn get_c_params_internal(
         mode,
         ParameterSwitch::Auto,
     )
+}
+
+fn dedicated_dict_search_get_c_params(level: i32, dictionary_size: usize) -> CompressionParameters {
+    let mut params = get_c_params_internal(
+        level,
+        Some(0),
+        dictionary_size,
+        CompressionParameterMode::CreateDictionary,
+    );
+    if matches!(
+        params.strategy,
+        Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
+    ) {
+        params.hash_log += lazy::LAZY_DDSS_BUCKET_LOG;
+    }
+    params
 }
 
 fn get_c_params_from_context_options(
@@ -2750,6 +3013,648 @@ fn compare_packed_tags(left: usize, right: usize) -> bool {
     (left ^ right) & SHORT_CACHE_TAG_MASK == 0
 }
 
+const REDUCE_TABLE_ROW_SIZE: usize = 16;
+
+fn reduce_table_internal(table: &mut [u32], reducer: u32, preserve_mark: bool) {
+    debug_assert_eq!(table.len() % REDUCE_TABLE_ROW_SIZE, 0);
+    for row in table.chunks_exact_mut(REDUCE_TABLE_ROW_SIZE) {
+        for index in row {
+            if preserve_mark && *index == DUBT_UNSORTED_MARK {
+                continue;
+            }
+            let reduced = index.saturating_sub(reducer);
+            *index = if reduced >= WINDOW_START_INDEX {
+                reduced
+            } else {
+                0
+            };
+        }
+    }
+}
+
+fn reduce_table(table: &mut [u32], reducer: u32) {
+    reduce_table_internal(table, reducer, false);
+}
+
+fn reduce_table_btlazy2(table: &mut [u32], reducer: u32) {
+    reduce_table_internal(table, reducer, true);
+}
+
+fn reduce_index(state: &mut MatchState, params: &ContextParameters, reducer: u32) {
+    let compression = params.compression;
+    reduce_table(&mut state.hash_table[..1 << compression.hash_log], reducer);
+    if allocate_chain_table(
+        compression.strategy,
+        params.options.row_match_finder,
+        state.dedicated_dictionary_search,
+    ) {
+        let chain = &mut state.chain_table[..1 << compression.chain_log];
+        if compression.strategy == Strategy::BtLazy2 {
+            reduce_table_btlazy2(chain, reducer);
+        } else {
+            reduce_table(chain, reducer);
+        }
+    }
+    if state.hash_log3 != 0 {
+        reduce_table(&mut state.hash_table3[..1 << state.hash_log3], reducer);
+    }
+}
+
+fn seq_to_codes(store: &mut SequenceStore) -> bool {
+    const LONG_OFFSET_CODE_32: u8 = 25;
+
+    let count = store.sequences.len();
+    debug_assert!(count <= store.max_sequences);
+    store.literal_length_codes.resize(count, 0);
+    store.offset_codes.resize(count, 0);
+    store.match_length_codes.resize(count, 0);
+
+    let mut long_offsets = false;
+    for (index, seq) in store.sequences.iter().enumerate() {
+        let offset_code = seq.offset_base.ilog2() as u8;
+        store.literal_length_codes[index] = literal_length_code(u32::from(seq.literal_length));
+        store.offset_codes[index] = offset_code;
+        store.match_length_codes[index] = match_length_code(u32::from(seq.match_length_base));
+        long_offsets |= usize::BITS == 32 && offset_code >= LONG_OFFSET_CODE_32;
+    }
+    match store.long_length {
+        LongLength::None => {}
+        LongLength::Literal(index) => {
+            store.literal_length_codes[index] = SequenceAlphabet::LiteralLength.max_symbol();
+        }
+        LongLength::Match(index) => {
+            store.match_length_codes[index] = SequenceAlphabet::MatchLength.max_symbol();
+        }
+    }
+    long_offsets
+}
+
+fn use_target_c_block_size(params: &ContextParameters) -> bool {
+    params
+        .options
+        .target_compressed_block_size
+        .is_some_and(|size| size != 0)
+}
+
+fn block_splitter_enabled(params: &ContextParameters) -> bool {
+    debug_assert_ne!(params.tuning.post_block_splitter, ParameterSwitch::Auto);
+    params.tuning.post_block_splitter == ParameterSwitch::Enable
+}
+
+struct SequenceEncodingStats {
+    literal_length_mode: SymbolEncoding,
+    offset_mode: SymbolEncoding,
+    match_length_mode: SymbolEncoding,
+    description_size: usize,
+    last_count_size: usize,
+    long_offsets: bool,
+}
+
+fn build_sequences_statistics(
+    store: &mut SequenceStore,
+    previous: &FseEncodingTables,
+    next: &mut FseEncodingTables,
+    dst: &mut [u8],
+    strategy: Strategy,
+) -> Result<SequenceEncodingStats> {
+    let count = store.sequences.len();
+    for codes in [
+        &mut store.literal_length_codes,
+        &mut store.offset_codes,
+        &mut store.match_length_codes,
+    ] {
+        codes.try_reserve(count.saturating_sub(codes.len()))?;
+    }
+    let long_offsets = seq_to_codes(store);
+    let mut description_size = 0;
+    let mut last_count_size = 0;
+    let mut scratch: zstd_core::histogram::Workspace = [[0; 256]; 4];
+    let mut build = |alphabet: SequenceAlphabet,
+                     codes: &[u8],
+                     previous: &FseEncodingTable,
+                     next: &mut FseEncodingTable|
+     -> Result<SymbolEncoding> {
+        let mut hist =
+            zstd_core::histogram::count_with_workspace(codes, alphabet.max_symbol(), &mut scratch)?;
+        let default = if alphabet == SequenceAlphabet::Offset
+            && hist.max_symbol > crate::wire::DEFAULT_MAX_OFFSET_SYMBOL
+        {
+            sequences::DefaultPolicy::Disallowed
+        } else {
+            sequences::DefaultPolicy::Allowed
+        };
+        let counts = &mut hist.counts[..=usize::from(hist.max_symbol)];
+        let mode = sequences::select_encoding_type(counts, alphabet, previous, default, strategy)?;
+        let (table, written) = sequences::build_ctable(
+            &mut dst[description_size..],
+            alphabet,
+            mode,
+            counts,
+            codes,
+            previous,
+        )?;
+        *next = table;
+        description_size += written;
+        if mode == SymbolEncoding::Compressed {
+            last_count_size = written;
+        }
+        Ok(mode)
+    };
+
+    let literal_length_mode = build(
+        SequenceAlphabet::LiteralLength,
+        &store.literal_length_codes,
+        &previous.literal_length,
+        &mut next.literal_length,
+    )?;
+    let offset_mode = build(
+        SequenceAlphabet::Offset,
+        &store.offset_codes,
+        &previous.offset,
+        &mut next.offset,
+    )?;
+    let match_length_mode = build(
+        SequenceAlphabet::MatchLength,
+        &store.match_length_codes,
+        &previous.match_length,
+        &mut next.match_length,
+    )?;
+    Ok(SequenceEncodingStats {
+        literal_length_mode,
+        offset_mode,
+        match_length_mode,
+        description_size,
+        last_count_size,
+        long_offsets,
+    })
+}
+
+const SUSPECT_UNCOMPRESSIBLE_LITERAL_RATIO: usize = 20;
+
+fn entropy_compress_seq_store_internal(
+    dst: &mut [u8],
+    external_literals: Option<&[u8]>,
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+) -> Result<Option<usize>> {
+    use crate::wire::LONG_SEQUENCE_COUNT_BASE;
+
+    fn encoding_table(table: &FseEncodingTable) -> Result<&fse::EncodeTable> {
+        match table {
+            FseEncodingTable::CurrentOnly(table)
+            | FseEncodingTable::Check(table)
+            | FseEncodingTable::Valid(table) => Ok(table),
+            FseEncodingTable::Empty => Err(CodecError::MissingInitialization),
+        }
+    }
+
+    let strategy = params.compression.strategy;
+    let count = store.sequences.len();
+    let literals = external_literals.unwrap_or(&store.literals);
+    let suspect_incompressible =
+        count == 0 || literals.len() / count >= SUSPECT_UNCOMPRESSIBLE_LITERAL_RATIO;
+    let literal_size = literals::compress_literals(
+        dst,
+        literals,
+        &previous.huffman,
+        &mut next.huffman,
+        strategy,
+        literals_compression_is_disabled(params.options.literal_compression, &params.compression),
+        suspect_incompressible,
+    )?;
+    let sequence_dst = &mut dst[literal_size..];
+    if sequence_dst.len() < 4 {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let mode_pos = if count < 128 {
+        sequence_dst[0] = count as u8;
+        1
+    } else if count < LONG_SEQUENCE_COUNT_BASE {
+        sequence_dst[0] = (count >> 8) as u8 + 0x80;
+        sequence_dst[1] = count as u8;
+        2
+    } else {
+        let extra = u16::try_from(count - LONG_SEQUENCE_COUNT_BASE)
+            .map_err(|_| CodecError::WrongSourceSize)?;
+        sequence_dst[0] = 0xFF;
+        sequence_dst[1..3].copy_from_slice(&extra.to_le_bytes());
+        3
+    };
+    if count == 0 {
+        next.fse.clone_from(&previous.fse);
+        return Ok(Some(literal_size + mode_pos));
+    }
+    let description_pos = mode_pos + 1;
+    let stats = build_sequences_statistics(
+        store,
+        &previous.fse,
+        &mut next.fse,
+        &mut sequence_dst[description_pos..],
+        strategy,
+    )?;
+    sequence_dst[mode_pos] = ((stats.literal_length_mode as u8) << 6)
+        | ((stats.offset_mode as u8) << 4)
+        | ((stats.match_length_mode as u8) << 2);
+    let bitstream_pos = description_pos + stats.description_size;
+    // The scalar bit writer can emit long offsets without splitting the field.
+    debug_assert!(!stats.long_offsets || usize::BITS == 32);
+    let bitstream_size = sequences::encode_sequences(
+        &mut sequence_dst[bitstream_pos..],
+        &store.sequences,
+        (
+            encoding_table(&next.fse.literal_length)?,
+            &store.literal_length_codes,
+        ),
+        (encoding_table(&next.fse.offset)?, &store.offset_codes),
+        (
+            encoding_table(&next.fse.match_length)?,
+            &store.match_length_codes,
+        ),
+    )?;
+    // Decoders through 1.3.4 need four bytes when reading the final count header.
+    if stats.last_count_size != 0 && stats.last_count_size + bitstream_size < 4 {
+        return Ok(None);
+    }
+    Ok(Some(literal_size + bitstream_pos + bitstream_size))
+}
+
+fn entropy_compress_seq_store_with_ext_lit_buffer(
+    dst: &mut [u8],
+    external_literals: Option<&[u8]>,
+    block_size: usize,
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+) -> Result<Option<usize>> {
+    let written = match entropy_compress_seq_store_internal(
+        dst,
+        external_literals,
+        store,
+        previous,
+        next,
+        params,
+    ) {
+        Err(CodecError::DestinationTooSmall) if block_size <= dst.len() => return Ok(None),
+        result => result?,
+    };
+    let max_compressed_size =
+        block_size.saturating_sub(min_gain(block_size, params.compression.strategy));
+    Ok(written.filter(|&size| size < max_compressed_size))
+}
+
+fn entropy_compress_seq_store(
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+    dst: &mut [u8],
+    block_size: usize,
+) -> Result<Option<usize>> {
+    entropy_compress_seq_store_with_ext_lit_buffer(
+        dst, None, block_size, store, previous, next, params,
+    )
+}
+
+fn select_block_compressor(
+    strategy: Strategy,
+    row_match_finder: ParameterSwitch,
+    dictionary: DictionaryMode,
+) -> Result<BlockCompressor> {
+    use DictionaryMode::{Attached, DedicatedSearch, External, None};
+    use Strategy::{BtLazy2, DoubleFast, Fast, Greedy, Lazy, Lazy2};
+
+    let row = row_match_finder_used(strategy, row_match_finder);
+    let compressor: BlockCompressor = match (strategy, dictionary, row) {
+        (Fast, None, false) => fast::compress_block_fast,
+        (Fast, External, false) => fast::compress_block_fast_ext_dict,
+        (Fast, Attached, false) => fast::compress_block_fast_dict_match_state,
+        (DoubleFast, None, false) => double_fast::compress_block_double_fast,
+        (DoubleFast, External, false) => double_fast::compress_block_double_fast_ext_dict,
+        (DoubleFast, Attached, false) => double_fast::compress_block_double_fast_dict_match_state,
+
+        (Greedy, None, false) => lazy::compress_block_greedy,
+        (Greedy, External, false) => lazy::compress_block_greedy_ext_dict,
+        (Greedy, Attached, false) => lazy::compress_block_greedy_dict_match_state,
+        (Greedy, DedicatedSearch, false) => lazy::compress_block_greedy_dedicated_dict_search,
+        (Greedy, None, true) => lazy::compress_block_greedy_row,
+        (Greedy, External, true) => lazy::compress_block_greedy_ext_dict_row,
+        (Greedy, Attached, true) => lazy::compress_block_greedy_dict_match_state_row,
+        (Greedy, DedicatedSearch, true) => lazy::compress_block_greedy_dedicated_dict_search_row,
+
+        (Lazy, None, false) => lazy::compress_block_lazy,
+        (Lazy, External, false) => lazy::compress_block_lazy_ext_dict,
+        (Lazy, Attached, false) => lazy::compress_block_lazy_dict_match_state,
+        (Lazy, DedicatedSearch, false) => lazy::compress_block_lazy_dedicated_dict_search,
+        (Lazy, None, true) => lazy::compress_block_lazy_row,
+        (Lazy, External, true) => lazy::compress_block_lazy_ext_dict_row,
+        (Lazy, Attached, true) => lazy::compress_block_lazy_dict_match_state_row,
+        (Lazy, DedicatedSearch, true) => lazy::compress_block_lazy_dedicated_dict_search_row,
+
+        (Lazy2, None, false) => lazy::compress_block_lazy2,
+        (Lazy2, External, false) => lazy::compress_block_lazy2_ext_dict,
+        (Lazy2, Attached, false) => lazy::compress_block_lazy2_dict_match_state,
+        (Lazy2, DedicatedSearch, false) => lazy::compress_block_lazy2_dedicated_dict_search,
+        (Lazy2, None, true) => lazy::compress_block_lazy2_row,
+        (Lazy2, External, true) => lazy::compress_block_lazy2_ext_dict_row,
+        (Lazy2, Attached, true) => lazy::compress_block_lazy2_dict_match_state_row,
+        (Lazy2, DedicatedSearch, true) => lazy::compress_block_lazy2_dedicated_dict_search_row,
+
+        (BtLazy2, None, false) => lazy::compress_block_btlazy2,
+        (BtLazy2, External, false) => lazy::compress_block_btlazy2_ext_dict,
+        (BtLazy2, Attached, false) => lazy::compress_block_btlazy2_dict_match_state,
+        _ => opt::select_block_compressor(strategy, dictionary)
+            .ok_or(CodecError::UnsupportedParameterCombination)?,
+    };
+    Ok(compressor)
+}
+
+fn store_last_literals(store: &mut SequenceStore, tail: &[u8]) -> Result<()> {
+    if tail.len() > store.max_literals.saturating_sub(store.literals.len()) {
+        return Err(CodecError::WorkspaceTooSmall);
+    }
+    store.literals.try_reserve(tail.len())?;
+    store.literals.extend_from_slice(tail);
+    Ok(())
+}
+
+#[cfg(test)]
+mod migrated_block_tests {
+    use super::*;
+
+    fn parameters(strategy: Strategy) -> CompressionParameters {
+        CompressionParameters {
+            window_log: 17,
+            chain_log: 9,
+            hash_log: 9,
+            search_log: 5,
+            min_match: 3,
+            target_length: 0,
+            strategy,
+        }
+    }
+
+    fn fixed_encoder() -> Encoder {
+        Encoder::new_with_fixed_workspace(Box::new([]), vec![0; 1 << 20].into_boxed_slice(), 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn index_reset_thresholds_allow_the_last_in_range_index_and_dictionary_size() {
+        let mut window = Window {
+            next_index: u64::from(CURRENT_MAX) - (16 << 20),
+            ..Window::default()
+        };
+        assert!(!index_too_close_to_max(&window));
+        window.next_index += 1;
+        assert!(index_too_close_to_max(&window));
+
+        let largest_single_chunk = (u32::MAX - CURRENT_MAX) as usize;
+        assert!(!dict_too_big(largest_single_chunk));
+        assert!(dict_too_big(largest_single_chunk + 1));
+    }
+
+    #[test]
+    fn invalidating_repeat_offsets_only_clears_the_previous_block() {
+        let mut encoder = fixed_encoder();
+        let block = encoder.block_state.as_mut().unwrap();
+        block.previous.repeat_offsets = [9, 5, 2];
+        block.candidate.repeat_offsets = [7, 3, 1];
+
+        encoder.invalidate_rep_codes().unwrap();
+        let block = encoder.block_state.as_ref().unwrap();
+        assert_eq!(block.previous.repeat_offsets, [0; 3]);
+        assert_eq!(block.candidate.repeat_offsets, [7, 3, 1]);
+
+        encoder.block_state = None;
+        assert_eq!(encoder.invalidate_rep_codes(), Err(CodecError::WrongStage));
+    }
+
+    #[test]
+    fn match_reset_keeps_context_rows_but_reinitializes_prepared_dictionary_rows() {
+        use CompressionResetPolicy::MakeClean;
+        use ParameterSwitch::Enable;
+
+        let mut encoder = fixed_encoder();
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let workspace = &mut encoder.workspace;
+        let params = parameters(Strategy::Greedy);
+        reset_match_state(
+            state,
+            workspace,
+            &params,
+            Enable,
+            MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )
+        .unwrap();
+        state.window.update(b"old input", true, None).unwrap();
+        state.hash_table[0] = WINDOW_START_INDEX;
+        state.tags[0] = 91;
+        let salt = state.hash_salt;
+        assert!(state.chain_table.is_empty());
+        assert!(!state.hash_table3.is_empty());
+
+        workspace.clear();
+        reset_match_state(
+            state,
+            workspace,
+            &params,
+            Enable,
+            MakeClean,
+            IndexResetPolicy::Continue,
+            ResetTarget::Context,
+        )
+        .unwrap();
+        assert_eq!(u64::from(state.window.low_limit), state.window.next_index);
+        assert!(state.window.prefix.is_empty());
+        assert_eq!(state.hash_table[0], WINDOW_START_INDEX);
+        assert_eq!(state.tags[0], 91);
+        assert_ne!(state.hash_salt, salt);
+
+        workspace.clear();
+        state.dedicated_dictionary_search = true;
+        reset_match_state(
+            state,
+            workspace,
+            &params,
+            Enable,
+            MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::PreparedDictionary,
+        )
+        .unwrap();
+        assert!(state.window.is_empty());
+        assert_eq!(state.hash_table[0], 0);
+        assert_eq!(state.tags[0], 0);
+        assert_eq!(state.hash_salt, 0);
+        assert!(!state.chain_table.is_empty());
+        assert!(state.hash_table3.is_empty());
+    }
+
+    #[test]
+    fn dictionary_attachment_uses_its_strategy_and_dedicated_search_takes_precedence() {
+        let mut encoder = fixed_encoder();
+        let dictionary = &mut encoder.block_state.as_mut().unwrap().match_state;
+        dictionary.parameters = parameters(Strategy::Fast);
+        let mut params = ContextParameters::from_compression(parameters(Strategy::Greedy));
+        assert!(should_attach_dict(dictionary, &params, Some(8192)));
+        assert!(!should_attach_dict(dictionary, &params, Some(8193)));
+        assert!(should_attach_dict(dictionary, &params, None));
+
+        params.tuning.dictionary_attachment = DictionaryAttachPolicy::Attach;
+        assert!(should_attach_dict(dictionary, &params, Some(8193)));
+        params.tuning.force_window = true;
+        assert!(!should_attach_dict(dictionary, &params, None));
+        params.tuning.dictionary_attachment = DictionaryAttachPolicy::Copy;
+        dictionary.dedicated_dictionary_search = true;
+        assert!(should_attach_dict(dictionary, &params, Some(8193)));
+
+        let tagged = [0, (42 << SHORT_CACHE_TAG_BITS) | 13];
+        let mut copied = [0; 2];
+        copy_cdict_table_into_cctx(&mut copied, &tagged, &dictionary.parameters);
+        assert_eq!(copied, [0, 42]);
+        copy_cdict_table_into_cctx(&mut copied, &tagged, &params.compression);
+        assert_eq!(copied, tagged);
+    }
+
+    #[test]
+    fn index_reduction_preserves_the_unsorted_marker_only_in_the_tree() {
+        let mut encoder = fixed_encoder();
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let params = ContextParameters::from_compression(parameters(Strategy::BtLazy2));
+        reset_match_state(
+            state,
+            &mut encoder.workspace,
+            &params.compression,
+            params.options.row_match_finder,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )
+        .unwrap();
+        for table in [
+            &mut state.hash_table,
+            &mut state.chain_table,
+            &mut state.hash_table3,
+        ] {
+            table[..4].copy_from_slice(&[DUBT_UNSORTED_MARK, 7, 8, 24]);
+        }
+        reduce_index(state, &params, 6);
+        assert_eq!(state.hash_table[..4], [0, 0, 2, 18]);
+        assert_eq!(state.hash_table3[..4], [0, 0, 2, 18]);
+        assert_eq!(state.chain_table[..4], [DUBT_UNSORTED_MARK, 0, 2, 18]);
+    }
+
+    #[test]
+    fn match_dispatch_and_entropy_encode_a_long_match_with_a_predefined_table() {
+        use zstd_core::bitstream::ReverseBitReader;
+
+        let mut encoder = fixed_encoder();
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let mut params = ContextParameters::from_compression(parameters(Strategy::Fast));
+        params.options.literal_compression = ParameterSwitch::Disable;
+        let row = params.options.row_match_finder;
+        let source = b"abcdefghij".repeat(7_000);
+        let mut store = SequenceStore {
+            max_sequences: source.len() / 3,
+            max_literals: source.len(),
+            ..SequenceStore::default()
+        };
+        reset_match_state(
+            state,
+            &mut encoder.workspace,
+            &params.compression,
+            row,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )
+        .unwrap();
+        state.window.update(&source, true, None).unwrap();
+        let compress = select_block_compressor(Strategy::Fast, row, state.dict_mode()).unwrap();
+        let mut reps = INITIAL_REPEAT_OFFSETS;
+        let last = compress(state, &mut store, &mut reps, &source).unwrap();
+        store_last_literals(&mut store, &source[source.len() - last..]).unwrap();
+        assert_eq!(store.long_length, LongLength::Match(0));
+        assert_eq!(store.sequences.len(), 1);
+        assert_eq!(store.literals, b"abcdefghij");
+
+        let mut dst = [0; 512];
+        let written = entropy_compress_seq_store(
+            &mut store,
+            &CompressionEntropyTables::default(),
+            &mut CompressionEntropyTables::default(),
+            &params,
+            &mut dst,
+            source.len(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(&dst[..13], b"\x50abcdefghij\x01\x00");
+
+        let ll =
+            fse::DecodeTable::from_counts(&SequenceAlphabet::LiteralLength.predefined()).unwrap();
+        let of = fse::DecodeTable::from_counts(&SequenceAlphabet::Offset.predefined()).unwrap();
+        let ml =
+            fse::DecodeTable::from_counts(&SequenceAlphabet::MatchLength.predefined()).unwrap();
+        let mut bits = ReverseBitReader::new(&dst[13..written]).unwrap();
+        let ll_symbol = ll.start(&mut bits).unwrap().symbol();
+        let of_symbol = of.start(&mut bits).unwrap().symbol();
+        let ml_symbol = ml.start(&mut bits).unwrap().symbol();
+        let distance = (1 << of_symbol) + bits.read_bits(of_symbol).unwrap() - 3;
+        let (ml_base, ml_bits) =
+            crate::decode::sequence_value(SequenceAlphabet::MatchLength, ml_symbol).unwrap();
+        let matched = u64::from(ml_base) + bits.read_bits(ml_bits).unwrap();
+        assert_eq!(ll_symbol, 10);
+        assert_eq!(distance, 10);
+        assert_eq!(matched, 69_990);
+        assert_eq!(bits.remaining_bits(), 0);
+    }
+
+    #[test]
+    fn external_literal_buffer_keeps_repeat_tables_and_reports_capacity_correctly() {
+        let params = ContextParameters::from_compression(parameters(Strategy::Fast));
+        let mut previous = CompressionEntropyTables::default();
+        previous.fse.offset = FseEncodingTable::Valid(fse::EncodeTable::rle(2));
+        let mut next = CompressionEntropyTables::default();
+        let mut store = SequenceStore {
+            literals: b"ignored".to_vec(),
+            ..SequenceStore::default()
+        };
+        let mut dst = [0; 9];
+        let written = entropy_compress_seq_store_internal(
+            &mut dst,
+            Some(b"test"),
+            &mut store,
+            &previous,
+            &mut next,
+            &params,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(&dst[..written], b"\x20test\x00");
+        assert!(matches!(next.fse.offset, FseEncodingTable::Valid(_)));
+        for (block_size, expected) in [(5, Ok(None)), (6, Err(CodecError::DestinationTooSmall))] {
+            assert_eq!(
+                entropy_compress_seq_store_with_ext_lit_buffer(
+                    &mut dst[..5],
+                    Some(b"test"),
+                    block_size,
+                    &mut store,
+                    &previous,
+                    &mut next,
+                    &params,
+                ),
+                expected
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct SequencePosition {
     index: u32,
@@ -2768,11 +3673,761 @@ impl Encoder {
     fn has_ext_seq_prod(&self) -> bool {
         self._producer.is_some()
     }
+
+    fn in_buffer_for_end_flush(&self) -> Option<StableInputCursor> {
+        let params = self.applied_parameters.as_ref()?;
+        if params.tuning.input_buffer_mode != BufferMode::Stable {
+            return None;
+        }
+        self.expected_input.as_ref().map(|input| StableInputCursor {
+            source: Arc::clone(&input.source),
+            positions: input.positions.clone(),
+        })
+    }
+
+    fn store_transferred_sequence(
+        &mut self,
+        position: &mut SequencePosition,
+        length: SequenceLength,
+        offset_base: u32,
+        src: &[u8],
+        start: usize,
+        frame_has_sequence_producer: bool,
+    ) -> Result<usize> {
+        let invalid = CodecError::InvalidExternalSequences;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let literal_end = start
+            .checked_add(length.literal_length as usize)
+            .ok_or(invalid)?;
+        let end = literal_end
+            .checked_add(length.match_length as usize)
+            .ok_or(invalid)?;
+        if params.options.validate_sequences {
+            let dictionary_size = if self.prepared_dictionary.is_some() {
+                self.dictionary_content_size
+            } else if let Some(local) = self
+                .local_dictionary
+                .as_ref()
+                .filter(|dict| dict.prepared.is_some())
+            {
+                local.bytes.len()
+            } else {
+                self.prefix_dictionary
+                    .as_ref()
+                    .map_or(0, |prefix| prefix.bytes.len())
+            };
+            position.position_in_source = position
+                .position_in_source
+                .checked_add(end - start)
+                .ok_or(invalid)?;
+            validate_sequence(
+                offset_base,
+                length.match_length,
+                params.compression.min_match,
+                position.position_in_source,
+                params.compression.window_log,
+                dictionary_size,
+                frame_has_sequence_producer,
+            )?;
+        }
+        let store = &mut self.sequence_store;
+        if store.sequences.len() >= store.max_sequences
+            || length.match_length < MIN_MATCH
+            || end > src.len()
+        {
+            return Err(invalid);
+        }
+        store.store_seq(
+            &src[start..literal_end],
+            offset_base,
+            length.match_length as usize,
+        )?;
+        Ok(end)
+    }
+
+    fn transfer_sequences_with_block_delimiter(
+        &mut self,
+        position: &mut SequencePosition,
+        sequences: &[Sequence],
+        src: &[u8],
+        external_rep_search: ParameterSwitch,
+        frame_has_sequence_producer: bool,
+    ) -> Result<usize> {
+        let invalid = CodecError::InvalidExternalSequences;
+        let start = position.index as usize;
+        let mut index = start;
+        let mut consumed = 0;
+        let mut reps = self
+            .block_state
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?
+            .previous
+            .repeat_offsets;
+        let resolve_repcodes = external_rep_search != ParameterSwitch::Disable;
+
+        let delimiter = loop {
+            let seq = sequences.get(index).ok_or(invalid)?;
+            if seq.offset == 0 && seq.match_length == 0 {
+                break seq;
+            }
+            let ll0 = seq.literal_length == 0;
+            let offset_base =
+                external_sequence_off_base(seq.offset, resolve_repcodes.then_some(&reps), ll0)?;
+            if resolve_repcodes {
+                update_rep(&mut reps, offset_base, ll0);
+            }
+            let length = SequenceLength {
+                literal_length: seq.literal_length,
+                match_length: seq.match_length,
+            };
+            consumed = self.store_transferred_sequence(
+                position,
+                length,
+                offset_base,
+                src,
+                consumed,
+                frame_has_sequence_producer,
+            )?;
+            index += 1;
+        };
+        if !resolve_repcodes {
+            update_explicit_sequence_repcodes(&mut reps, &sequences[start..index]);
+        }
+        self.block_state
+            .as_mut()
+            .ok_or(CodecError::WrongStage)?
+            .candidate
+            .repeat_offsets = reps;
+
+        let tail_len = delimiter.literal_length as usize;
+        let end = consumed.checked_add(tail_len).ok_or(invalid)?;
+        if tail_len != 0 {
+            store_last_literals(
+                &mut self.sequence_store,
+                src.get(consumed..end).ok_or(invalid)?,
+            )?;
+            position.position_in_source = position
+                .position_in_source
+                .checked_add(tail_len)
+                .ok_or(invalid)?;
+        }
+        if end != src.len() {
+            return Err(invalid);
+        }
+        position.index = u32::try_from(index + 1).map_err(|_| invalid)?;
+        Ok(end)
+    }
+
+    fn transfer_sequences_no_delimiter(
+        &mut self,
+        position: &mut SequencePosition,
+        sequences: &[Sequence],
+        src: &[u8],
+        _external_rep_search: ParameterSwitch,
+        frame_has_sequence_producer: bool,
+    ) -> Result<usize> {
+        let invalid = CodecError::InvalidExternalSequences;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let min_match = params.compression.min_match as usize;
+        let mut reps = self
+            .block_state
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?
+            .previous
+            .repeat_offsets;
+        let mut index = position.index as usize;
+        let mut within = position.position_in_sequence as usize;
+        // The sequence cursor wraps independently of the bounds of the source slice.
+        let mut end_in_sequence =
+            position.position_in_sequence.wrapping_add(src.len() as u32) as usize;
+        let mut consumed = 0;
+        let mut block_end = src.len();
+
+        while end_in_sequence != 0 && consumed < block_end {
+            let Some(sequence) = sequences.get(index) else {
+                break;
+            };
+            let literal_end = sequence.literal_length as usize;
+            let full_match_length = sequence.match_length as usize;
+            let sequence_end = literal_end.checked_add(full_match_length).ok_or(invalid)?;
+            let remaining = sequence_end.checked_sub(within).ok_or(invalid)?;
+            let literal_length = literal_end.saturating_sub(within);
+
+            let (match_length, partial) = if end_in_sequence >= sequence_end {
+                end_in_sequence -= sequence_end;
+                (remaining - literal_length, false)
+            } else if end_in_sequence <= literal_end {
+                break;
+            } else {
+                let first = (block_end - consumed)
+                    .checked_sub(literal_length)
+                    .ok_or(invalid)?;
+                if full_match_length <= src.len() || first < min_match {
+                    // Finish on literals; the next block can encode this match whole.
+                    block_end = block_end
+                        .checked_sub(end_in_sequence - literal_end)
+                        .ok_or(invalid)?;
+                    end_in_sequence = literal_end;
+                    break;
+                }
+                let adjustment = min_match.saturating_sub(sequence_end - end_in_sequence);
+                block_end = block_end.checked_sub(adjustment).ok_or(invalid)?;
+                end_in_sequence = end_in_sequence.checked_sub(adjustment).ok_or(invalid)?;
+                (first.checked_sub(adjustment).ok_or(invalid)?, true)
+            };
+
+            let ll0 = literal_length == 0;
+            let offset_base = external_sequence_off_base(sequence.offset, Some(&reps), ll0)?;
+            update_rep(&mut reps, offset_base, ll0);
+            let length = SequenceLength {
+                literal_length: literal_length as u32,
+                match_length: match_length as u32,
+            };
+            consumed = self.store_transferred_sequence(
+                position,
+                length,
+                offset_base,
+                src,
+                consumed,
+                frame_has_sequence_producer,
+            )?;
+            if partial {
+                break;
+            }
+            index += 1;
+            within = 0;
+        }
+
+        position.index = u32::try_from(index).map_err(|_| invalid)?;
+        position.position_in_sequence = end_in_sequence as u32;
+        self.block_state
+            .as_mut()
+            .ok_or(CodecError::WrongStage)?
+            .candidate
+            .repeat_offsets = reps;
+        let tail = src.get(consumed..block_end).ok_or(invalid)?;
+        if !tail.is_empty() {
+            store_last_literals(&mut self.sequence_store, tail)?;
+            position.position_in_source = position
+                .position_in_source
+                .checked_add(tail.len())
+                .ok_or(invalid)?;
+        }
+        Ok(block_end)
+    }
+
+    fn convert_block_sequences(
+        &mut self,
+        sequences: &[Sequence],
+        resolve_repcodes: bool,
+    ) -> Result<()> {
+        let invalid = CodecError::InvalidExternalSequences;
+        let store = &mut self.sequence_store;
+        if sequences.len() >= store.max_sequences {
+            return Err(invalid);
+        }
+        let (delimiter, matches) = sequences.split_last().ok_or(invalid)?;
+        if delimiter.offset != 0 || delimiter.match_length != 0 {
+            return Err(invalid);
+        }
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        let mut reps = block.previous.repeat_offsets;
+
+        if resolve_repcodes {
+            for sequence in matches {
+                let ll0 = sequence.literal_length == 0;
+                let offset_base = external_sequence_off_base(sequence.offset, Some(&reps), ll0)?;
+                store.store_seq_only(
+                    sequence.literal_length as usize,
+                    offset_base,
+                    sequence.match_length as usize,
+                )?;
+                update_rep(&mut reps, offset_base, ll0);
+            }
+        } else {
+            convert_sequences_no_repcodes(store, matches)?;
+            update_explicit_sequence_repcodes(&mut reps, matches);
+        }
+        block.candidate.repeat_offsets = reps;
+        Ok(())
+    }
+}
+
+fn external_sequence_off_base(
+    raw_offset: u32,
+    repeats: Option<&Repcodes>,
+    ll0: bool,
+) -> Result<u32> {
+    if raw_offset == 0 || raw_offset > u32::MAX - REPEAT_OFFSET_COUNT as u32 {
+        return Err(CodecError::InvalidExternalSequences);
+    }
+    Ok(match repeats {
+        Some(repeats) => finalize_off_base(raw_offset, repeats, ll0),
+        None => offset_to_offbase(raw_offset),
+    })
+}
+
+fn update_explicit_sequence_repcodes(repeats: &mut Repcodes, sequences: &[Sequence]) {
+    repeats.rotate_right(sequences.len().min(REPEAT_OFFSET_COUNT));
+    for (repeat, sequence) in repeats.iter_mut().zip(sequences.iter().rev()) {
+        *repeat = sequence.offset;
+    }
+}
+
+// The producer flag belongs to the applied frame, not the current registration.
+type SequenceCopier = fn(
+    &mut Encoder,
+    &mut SequencePosition,
+    &[Sequence],
+    &[u8],
+    ParameterSwitch,
+    bool,
+) -> Result<usize>;
+
+fn select_sequence_copier(mode: BlockDelimiters) -> SequenceCopier {
+    match mode {
+        BlockDelimiters::Implicit => Encoder::transfer_sequences_no_delimiter,
+        BlockDelimiters::Explicit => Encoder::transfer_sequences_with_block_delimiter,
+    }
+}
+
+fn block_size_explicit_delimiter(
+    sequences: &[Sequence],
+    position: SequencePosition,
+) -> Result<usize> {
+    let invalid = CodecError::InvalidExternalSequences;
+    let mut size = 0usize;
+    for sequence in sequences.get(position.index as usize..).ok_or(invalid)? {
+        size = size
+            .checked_add(sequence.literal_length as usize)
+            .and_then(|size| size.checked_add(sequence.match_length as usize))
+            .ok_or(invalid)?;
+        if sequence.offset == 0 {
+            if sequence.match_length != 0 {
+                return Err(invalid);
+            }
+            return Ok(size);
+        }
+    }
+    Err(invalid)
+}
+
+fn determine_block_size(
+    mode: BlockDelimiters,
+    max_block_size: usize,
+    remaining: usize,
+    sequences: &[Sequence],
+    position: SequencePosition,
+) -> Result<usize> {
+    let limit = max_block_size.min(remaining);
+    match mode {
+        BlockDelimiters::Implicit => Ok(limit),
+        BlockDelimiters::Explicit => {
+            let size = block_size_explicit_delimiter(sequences, position)?;
+            if size > limit {
+                return Err(CodecError::InvalidExternalSequences);
+            }
+            Ok(size)
+        }
+    }
+}
+
+fn convert_sequences_no_repcodes(store: &mut SequenceStore, sequences: &[Sequence]) -> Result<()> {
+    store.sequences.clear();
+    store.long_length = LongLength::None;
+    for sequence in sequences {
+        let offset_base = external_sequence_off_base(sequence.offset, None, false)?;
+        store.store_seq_only(
+            sequence.literal_length as usize,
+            offset_base,
+            sequence.match_length as usize,
+        )?;
+    }
+    Ok(())
+}
+
+fn get_1_block_summary(sequences: &[Sequence]) -> Result<BlockSummary> {
+    let invalid = CodecError::InvalidExternalSequences;
+    let mut literal_size = 0usize;
+    let mut match_size = 0usize;
+    for (index, sequence) in sequences.iter().enumerate() {
+        literal_size = literal_size
+            .checked_add(sequence.literal_length as usize)
+            .ok_or(invalid)?;
+        match_size = match_size
+            .checked_add(sequence.match_length as usize)
+            .ok_or(invalid)?;
+        if sequence.match_length == 0 {
+            if sequence.offset != 0 {
+                return Err(invalid);
+            }
+            return Ok(BlockSummary {
+                num_sequences: index + 1,
+                block_size: literal_size.checked_add(match_size).ok_or(invalid)?,
+                literal_size,
+            });
+        }
+    }
+    Err(invalid)
 }
 
 #[cfg(test)]
 mod compression_internal_tests {
     use super::*;
+
+    fn external_sequence_encoder() -> Encoder {
+        let alignment = size_of::<usize>();
+        let capacity = size_of::<Encoder>().next_multiple_of(alignment)
+            + 2 * size_of::<CompressedBlockState>().next_multiple_of(alignment)
+            + TMP_WORKSPACE_SIZE.next_multiple_of(alignment);
+        let mut encoder = Encoder::new_with_fixed_workspace(
+            Box::new([]),
+            vec![0; capacity].into_boxed_slice(),
+            0,
+        )
+        .unwrap();
+        let mut params =
+            ContextParameters::from_compression(compression_parameters_for_level(3, None, 0));
+        params.options.validate_sequences = true;
+        params.compression.min_match = 3;
+        encoder.applied_parameters = Some(params);
+        encoder.sequence_store.max_sequences = 8;
+        encoder.sequence_store.max_literals = MAX_BLOCK_SIZE;
+        encoder
+    }
+
+    fn external_sequence(offset: u32, literal_length: u32, match_length: u32) -> Sequence {
+        Sequence {
+            offset,
+            literal_length,
+            match_length,
+            repeat: None,
+        }
+    }
+
+    #[test]
+    fn end_flush_preserves_the_expected_cursor_only_in_stable_input_mode() {
+        let mut encoder = external_sequence_encoder();
+        let source: Arc<[u8]> = Arc::from(&b"abcdefgh"[..]);
+        encoder.expected_input = Some(StableInputCursor {
+            source: Arc::clone(&source),
+            positions: 2..6,
+        });
+
+        assert!(encoder.in_buffer_for_end_flush().is_none());
+        encoder.applied_parameters.as_mut().unwrap().tuning.input_buffer_mode = BufferMode::Stable;
+        let input = encoder.in_buffer_for_end_flush().unwrap();
+        assert!(Arc::ptr_eq(&input.source, &source));
+        assert_eq!(input.positions, 2..6);
+        assert_eq!(encoder.expected_input.as_ref().unwrap().positions, 2..6);
+
+        encoder.expected_input = None;
+        assert!(encoder.in_buffer_for_end_flush().is_none());
+    }
+
+    #[test]
+    fn external_implicit_block_size_is_limited_by_budget_and_remaining_input() {
+        for (budget, remaining, expected) in [(8, 12, 8), (12, 8, 8), (12, 0, 0)] {
+            assert_eq!(
+                determine_block_size(
+                    BlockDelimiters::Implicit,
+                    budget,
+                    remaining,
+                    &[],
+                    SequencePosition::default(),
+                ),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn external_sequence_conversion_rejects_a_block_without_its_delimiter() {
+        let mut encoder = external_sequence_encoder();
+        let sequence = external_sequence(1, 1, 3);
+        for resolve_repcodes in [false, true] {
+            assert_eq!(
+                encoder.convert_block_sequences(&[sequence], resolve_repcodes),
+                Err(CodecError::InvalidExternalSequences)
+            );
+            assert!(encoder.sequence_store.sequences.is_empty());
+        }
+    }
+
+    #[test]
+    fn external_explicit_blocks_size_and_copy_through_one_delimiter() {
+        let sequences = [
+            external_sequence(1, 1, 3),
+            external_sequence(1, 1, 3),
+            external_sequence(0, 2, 0),
+            external_sequence(0, 7, 0),
+        ];
+        let mode = BlockDelimiters::Explicit;
+        let position = SequencePosition::default();
+        let invalid = Err(CodecError::InvalidExternalSequences);
+        assert_eq!(
+            determine_block_size(mode, 20, 17, &sequences, position),
+            Ok(10)
+        );
+        assert_eq!(
+            determine_block_size(mode, 9, 17, &sequences, position),
+            invalid
+        );
+        assert_eq!(
+            determine_block_size(mode, 20, 9, &sequences, position),
+            invalid
+        );
+        assert_eq!(
+            block_size_explicit_delimiter(&sequences[..2], position),
+            invalid
+        );
+        assert_eq!(
+            get_1_block_summary(&sequences),
+            Ok(BlockSummary {
+                num_sequences: 3,
+                block_size: 10,
+                literal_size: 4,
+            })
+        );
+        assert_eq!(
+            get_1_block_summary(&sequences[..2]),
+            Err(CodecError::InvalidExternalSequences)
+        );
+
+        for (search, code, repeats) in [
+            (
+                ParameterSwitch::Enable,
+                REPCODE1_TO_OFFBASE,
+                INITIAL_REPEAT_OFFSETS,
+            ),
+            (ParameterSwitch::Disable, offset_to_offbase(1), [1, 1, 1]),
+        ] {
+            let mut encoder = external_sequence_encoder();
+            let mut position = position;
+            assert_eq!(
+                select_sequence_copier(mode)(
+                    &mut encoder,
+                    &mut position,
+                    &sequences,
+                    b"aaaaBBBBxy",
+                    search,
+                    false,
+                ),
+                Ok(10)
+            );
+            assert_eq!(position.index, 3);
+            assert_eq!(position.position_in_source, 10);
+            let store = &encoder.sequence_store;
+            assert_eq!(store.literals, b"aBxy");
+            assert_eq!(store.sequences.len(), 2);
+            assert!(store.sequences.iter().all(|seq| seq.offset_base == code));
+            let block = encoder.block_state.as_ref().unwrap();
+            assert_eq!(block.previous.repeat_offsets, INITIAL_REPEAT_OFFSETS);
+            assert_eq!(block.candidate.repeat_offsets, repeats);
+        }
+    }
+
+    #[test]
+    fn external_implicit_blocks_defer_or_split_matches_and_resume() {
+        let copy = select_sequence_copier(BlockDelimiters::Implicit);
+        // The first match fits in a fresh block; the second needs a split adjusted
+        // backward by one byte to leave a three-byte match for the next block.
+        for (sequence, source, budget, first_size, first_match, tail) in [
+            (
+                external_sequence(1, 2, 7),
+                &b"abbbbbbbbx"[..],
+                8,
+                2,
+                None,
+                &b"x"[..],
+            ),
+            (
+                external_sequence(1, 1, 10),
+                &b"aaaaaaaaaaa"[..],
+                9,
+                8,
+                Some(7),
+                &b""[..],
+            ),
+        ] {
+            let mut encoder = external_sequence_encoder();
+            let mut position = SequencePosition::default();
+            let sequences = [sequence];
+            assert_eq!(
+                copy(
+                    &mut encoder,
+                    &mut position,
+                    &sequences,
+                    &source[..budget],
+                    ParameterSwitch::Disable,
+                    false,
+                ),
+                Ok(first_size)
+            );
+            assert_eq!(position.index, 0);
+            assert_eq!(position.position_in_sequence as usize, first_size);
+            let store = &encoder.sequence_store;
+            assert_eq!(store.literals, &source[..sequence.literal_length as usize]);
+            assert_eq!(
+                store.sequence_length(0).map(|len| len.match_length),
+                first_match
+            );
+            if first_match.is_some() {
+                assert_eq!(store.sequences[0].offset_base, REPCODE1_TO_OFFBASE);
+            }
+            reset_seq_store(&mut encoder.sequence_store);
+            assert_eq!(
+                copy(
+                    &mut encoder,
+                    &mut position,
+                    &sequences,
+                    &source[first_size..],
+                    ParameterSwitch::Disable,
+                    false,
+                ),
+                Ok(source.len() - first_size)
+            );
+            assert_eq!(position.index, 1);
+            assert_eq!(position.position_in_source, source.len());
+            let store = &encoder.sequence_store;
+            assert_eq!(store.sequences[0].offset_base, offset_to_offbase(1));
+            assert_eq!(
+                store.sequence_length(0).unwrap().match_length,
+                if first_match.is_some() { 3 } else { 7 }
+            );
+            assert_eq!(store.literals, tail);
+        }
+    }
+
+    #[test]
+    fn external_sequence_validation_uses_the_active_frame_producer() {
+        struct Producer;
+
+        impl SequenceProducer for Producer {
+            fn produce(
+                &mut self,
+                _: &[u8],
+                _: &[u8],
+                _: i32,
+                _: usize,
+                _: &mut [Sequence],
+            ) -> Result<usize> {
+                panic!("sequence transfer must not invoke the producer")
+            }
+        }
+
+        let producer = || -> Box<dyn SequenceProducer> { Box::new(Producer) };
+        let sequences = [external_sequence(1, 1, 3), Sequence::default()];
+        for (mode, sequences) in [
+            (BlockDelimiters::Implicit, &sequences[..1]),
+            (BlockDelimiters::Explicit, &sequences[..]),
+        ] {
+            let copy = select_sequence_copier(mode);
+            for initially_registered in [false, true] {
+                let mut encoder = external_sequence_encoder();
+                let params = encoder.applied_parameters.as_mut().unwrap();
+                params.compression.min_match = 4;
+                encoder.set_sequence_producer(initially_registered.then(producer));
+                let frame_has_producer = encoder.has_ext_seq_prod();
+                encoder.set_sequence_producer((!initially_registered).then(producer));
+                let expected = if initially_registered {
+                    Ok(4)
+                } else {
+                    Err(CodecError::InvalidExternalSequences)
+                };
+                assert_eq!(
+                    copy(
+                        &mut encoder,
+                        &mut SequencePosition::default(),
+                        sequences,
+                        b"aaaa",
+                        ParameterSwitch::Disable,
+                        frame_has_producer,
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn external_implicit_block_with_wrapped_endpoint_stores_only_literals() {
+        let mut encoder = external_sequence_encoder();
+        let mut position = SequencePosition {
+            position_in_sequence: u32::MAX - 4,
+            ..SequencePosition::default()
+        };
+        let sequences = [external_sequence(1, 1, u32::MAX - 1)];
+        assert_eq!(
+            encoder.transfer_sequences_no_delimiter(
+                &mut position,
+                &sequences,
+                b"aaaax",
+                ParameterSwitch::Disable,
+                false,
+            ),
+            Ok(5)
+        );
+        assert_eq!(position.index, 0);
+        assert_eq!(position.position_in_sequence, 0);
+        assert_eq!(encoder.sequence_store.literals, b"aaaax");
+        assert!(encoder.sequence_store.sequences.is_empty());
+    }
+
+    #[test]
+    fn dedicated_dictionary_search_uses_the_known_empty_source_preset() {
+        let at_boundary = dedicated_dict_search_get_c_params(4, 16 * 1024);
+        assert_eq!(
+            (at_boundary.strategy, at_boundary.hash_log),
+            (Strategy::Greedy, 16)
+        );
+        let above_boundary = dedicated_dict_search_get_c_params(4, 16 * 1024 + 1);
+        assert_eq!(above_boundary.strategy, Strategy::DoubleFast);
+    }
+
+    #[test]
+    fn external_sequence_conversion_tracks_long_lengths_without_copying_literals() {
+        let mut encoder = external_sequence_encoder();
+        let sequences = [
+            external_sequence(1, 65_536, 3),
+            external_sequence(8, 0, 9),
+            external_sequence(0, 2, 0),
+        ];
+        for (resolve_repcodes, codes, repeats) in
+            [(false, [4, 11], [8, 1, 1]), (true, [1, 2], [8, 1, 4])]
+        {
+            reset_seq_store(&mut encoder.sequence_store);
+            encoder
+                .convert_block_sequences(&sequences, resolve_repcodes)
+                .unwrap();
+            let store = &encoder.sequence_store;
+            assert_eq!(store.sequences.len(), 2);
+            assert!(store.literals.is_empty());
+            assert_eq!(store.long_length, LongLength::Literal(0));
+            assert_eq!(store.sequence_length(0).unwrap().literal_length, 65_536);
+            assert_eq!(
+                [
+                    store.sequences[0].offset_base,
+                    store.sequences[1].offset_base
+                ],
+                codes
+            );
+            let block = encoder.block_state.as_ref().unwrap();
+            assert_eq!(block.candidate.repeat_offsets, repeats);
+        }
+        reset_seq_store(&mut encoder.sequence_store);
+        let sequences = [external_sequence(1, 1, 65_539), Sequence::default()];
+        encoder.convert_block_sequences(&sequences, false).unwrap();
+        let store = &encoder.sequence_store;
+        assert_eq!(store.long_length, LongLength::Match(0));
+        assert_eq!(store.sequence_length(0).unwrap().match_length, 65_539);
+    }
 
     #[test]
     fn compression_dictionary_size_counts_an_in_workspace_header_only_once() {

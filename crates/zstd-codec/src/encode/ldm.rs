@@ -11,15 +11,17 @@
 //! Long-distance match sampling, history tables, and raw sequence cursors.
 
 use std::mem::size_of;
+use std::sync::Arc;
 
 use zstd_core::xxhash::xxh64;
 
 use super::ldm_geartab::LDM_GEAR_TAB;
 use super::{
-    count, count_2segments, double_fast, fast, workspace, CodecError, CompressionParameters,
-    DictionaryTableLoad, LdmEntry, LdmMatchCandidate, LdmParameters, LdmState, MatchState,
-    ParameterSwitch, RawSequence, RawSequenceStore, Result, Strategy, TableFillPurpose,
-    CHUNKSIZE_MAX, HASH_READ_SIZE,
+    count, count_2segments, double_fast, fast, lazy, offset_to_offbase, opt, row_match_finder_used,
+    update_rep, workspace, CodecError, CompressionParameters, DictionaryMode, DictionaryTableLoad,
+    LdmEntry, LdmMatchCandidate, LdmParameters, LdmState, MatchState, ParameterSwitch, RawSequence,
+    RawSequenceStore, Repcodes, Result, SequenceStore, Strategy, TableFillPurpose, CHUNKSIZE_MAX,
+    EMPTY_RAW_SEQUENCE_STORE, HASH_READ_SIZE, MAX_BLOCK_SIZE,
 };
 use crate::wire::FrameHeader;
 
@@ -499,10 +501,277 @@ pub(super) fn skip_raw_seq_store_bytes(store: &mut RawSequenceStore, bytes: usiz
     store.position_in_sequence = 0;
 }
 
+/// Parse a block at its logical window position and return its trailing literal count.
+pub(super) fn block_compress(
+    raw: &mut RawSequenceStore,
+    state: &mut MatchState,
+    sequences: &mut SequenceStore,
+    reps: &mut Repcodes,
+    row_match_finder: ParameterSwitch,
+    block_start: u32,
+    src: &[u8],
+) -> Result<usize> {
+    if src.len() > MAX_BLOCK_SIZE {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let block_end = block_start
+        .checked_add(src.len() as u32)
+        .ok_or(CodecError::FrameIndexTooLarge)?;
+    let start_in_prefix = state
+        .window
+        .next_index
+        .checked_sub(u64::from(block_start))
+        .and_then(|distance| {
+            state
+                .window
+                .prefix
+                .len()
+                .checked_sub(distance.try_into().ok()?)
+        });
+    if block_start < state.window.dictionary_limit
+        || start_in_prefix.and_then(|start| state.window.prefix.get(start..)?.get(..src.len()))
+            != Some(src)
+    {
+        return Err(CodecError::WrongSourceBuffer);
+    }
+
+    let strategy = state.parameters.strategy;
+    let dictionary = state.dict_mode();
+    if strategy >= Strategy::BtOpt {
+        // The optimal parser only borrows candidates. Move the store into its
+        // shared field for this call so advancing the cursor doesn't copy the table.
+        let previous = state
+            .ldm_sequences
+            .replace(Arc::new(std::mem::replace(raw, EMPTY_RAW_SEQUENCE_STORE)));
+        let result = opt::compress_block_at(
+            state,
+            sequences,
+            reps,
+            src,
+            block_start,
+            strategy,
+            dictionary,
+        );
+        let candidates = std::mem::replace(&mut state.ldm_sequences, previous)
+            .and_then(Arc::into_inner)
+            .expect("optimal parser does not retain the raw sequence store");
+        *raw = candidates;
+        let trailing = result?;
+        skip_raw_seq_store_bytes(raw, src.len());
+        return Ok(trailing);
+    }
+
+    let row = row_match_finder_used(strategy, row_match_finder);
+    let parse = match (strategy, dictionary) {
+        (Strategy::Fast | Strategy::DoubleFast, DictionaryMode::DedicatedSearch) => {
+            return Err(CodecError::UnsupportedParameterCombination);
+        }
+        (Strategy::Fast | Strategy::DoubleFast, _) => None,
+        _ => Some(
+            lazy::select_block_compressor_at(strategy, dictionary, row)
+                .ok_or(CodecError::UnsupportedParameterCombination)?,
+        ),
+    };
+    let parse_gap =
+        |state: &mut MatchState, sequences: &mut SequenceStore, reps: &mut Repcodes, start, end| {
+            limit_table_update(state, start);
+            fill_fast_tables(state, start)?;
+            let range = start..end;
+            match parse {
+                Some(parse) => parse(state, sequences, reps, range),
+                None if strategy == Strategy::Fast => {
+                    fast::compress_block_fast_at(state, sequences, reps, range, dictionary)
+                }
+                None => double_fast::compress_block_double_fast_at(
+                    state, sequences, reps, range, dictionary,
+                ),
+            }
+        };
+
+    let min_match = state.parameters.min_match;
+    let mut pos = block_start;
+    while raw.position < raw.sequences.len() && pos < block_end {
+        let sequence = maybe_split_sequence(raw, block_end - pos, min_match);
+        if sequence.offset == 0 {
+            break;
+        }
+
+        let lit_end = pos + sequence.literal_length;
+        let trailing = parse_gap(state, sequences, reps, pos, lit_end)?;
+        let lit_end_in_block = (lit_end - block_start) as usize;
+        let literals = &src[lit_end_in_block - trailing..lit_end_in_block];
+        let offset_base = offset_to_offbase(sequence.offset);
+        update_rep(reps, offset_base, literals.is_empty());
+        sequences.store_seq(literals, offset_base, sequence.match_length as usize)?;
+        pos = lit_end + sequence.match_length;
+    }
+    parse_gap(state, sequences, reps, pos, block_end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{Window, EMPTY_RAW_SEQUENCE_STORE, LDM_BATCH_SIZE};
+    use crate::encode::{
+        reset_match_state, CompressionResetPolicy, Encoder, IndexResetPolicy, ResetTarget, Window,
+        INITIAL_REPEAT_OFFSETS, LDM_BATCH_SIZE,
+    };
+
+    fn block_encoder(strategy: Strategy, input: &[u8]) -> (Encoder, u32) {
+        let mut encoder =
+            Encoder::new_with_fixed_workspace(Box::new([]), vec![0; 1 << 20].into_boxed_slice(), 0)
+                .unwrap();
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        reset_match_state(
+            state,
+            &mut encoder.workspace,
+            &CompressionParameters {
+                window_log: 17,
+                chain_log: 9,
+                hash_log: 9,
+                search_log: 5,
+                min_match: 4,
+                target_length: 16,
+                strategy,
+            },
+            ParameterSwitch::Disable,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )
+        .unwrap();
+        let start = state.window.next_index as u32;
+        state.window.update(input, true, None).unwrap();
+        (encoder, start)
+    }
+
+    #[test]
+    fn block_compress_rejects_a_mismatched_slice_without_consuming_the_candidate() {
+        let src = b"abcdabcd";
+        let (mut encoder, start) = block_encoder(Strategy::Fast, src);
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let mut raw = RawSequenceStore {
+            sequences: vec![RawSequence {
+                offset: 4,
+                literal_length: 4,
+                match_length: 4,
+            }],
+            max_sequences: 1,
+            ..EMPTY_RAW_SEQUENCE_STORE
+        };
+        let mut store = SequenceStore {
+            max_sequences: 1,
+            max_literals: src.len(),
+            ..SequenceStore::default()
+        };
+        let mut reps = INITIAL_REPEAT_OFFSETS;
+
+        assert_eq!(
+            block_compress(
+                &mut raw,
+                state,
+                &mut store,
+                &mut reps,
+                ParameterSwitch::Disable,
+                start,
+                b"abcdabce",
+            ),
+            Err(CodecError::WrongSourceBuffer)
+        );
+        assert_eq!(raw.position, 0);
+        assert!(store.sequences.is_empty());
+        assert_eq!(reps, INITIAL_REPEAT_OFFSETS);
+
+        assert_eq!(
+            block_compress(
+                &mut raw,
+                state,
+                &mut store,
+                &mut reps,
+                ParameterSwitch::Disable,
+                start,
+                src,
+            ),
+            Ok(0)
+        );
+        assert_eq!(raw.position, 1);
+        assert_eq!(store.literals, b"abcd");
+        assert_eq!(store.sequence_length(0).unwrap().match_length, 4);
+    }
+
+    #[test]
+    fn block_compress_forces_a_match_across_two_blocks_in_one_registered_prefix() {
+        let src = b"abcdefghijklmnop!abcdefghijklmnop?";
+        let (mut encoder, start) = block_encoder(Strategy::Fast, src);
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let mut raw = RawSequenceStore {
+            sequences: vec![RawSequence {
+                offset: 17,
+                literal_length: 17,
+                match_length: 16,
+            }],
+            max_sequences: 1,
+            ..EMPTY_RAW_SEQUENCE_STORE
+        };
+        let mut reps = INITIAL_REPEAT_OFFSETS;
+        for (index, input, trailing) in [(0, &src[..25], 0), (25, &src[25..], 1)] {
+            let mut store = SequenceStore {
+                max_sequences: 4,
+                max_literals: src.len(),
+                ..SequenceStore::default()
+            };
+            assert_eq!(
+                block_compress(
+                    &mut raw,
+                    state,
+                    &mut store,
+                    &mut reps,
+                    ParameterSwitch::Disable,
+                    start + index,
+                    input,
+                ),
+                Ok(trailing)
+            );
+            assert_eq!(store.sequences.len(), 1);
+            assert_eq!(store.sequences[0].offset_base, offset_to_offbase(17));
+            assert_eq!(store.literals, if index == 0 { &src[..17] } else { &[] });
+        }
+        assert_eq!(raw.position, 1);
+        assert_eq!(reps, [17, 17, INITIAL_REPEAT_OFFSETS[0]]);
+    }
+
+    #[test]
+    fn block_compress_optimal_advances_the_raw_cursor_without_forcing_a_short_match() {
+        let src = b"abcdabcd";
+        let (mut encoder, start) = block_encoder(Strategy::BtOpt, src);
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        let mut raw = RawSequenceStore {
+            sequences: vec![RawSequence {
+                offset: 4,
+                literal_length: 4,
+                match_length: 4,
+            }],
+            max_sequences: 1,
+            ..EMPTY_RAW_SEQUENCE_STORE
+        };
+        let mut store = SequenceStore::default();
+        let mut reps = INITIAL_REPEAT_OFFSETS;
+        assert_eq!(
+            block_compress(
+                &mut raw,
+                state,
+                &mut store,
+                &mut reps,
+                ParameterSwitch::Disable,
+                start,
+                &src[..6],
+            ),
+            Ok(6)
+        );
+        assert!(store.sequences.is_empty());
+        assert_eq!(reps, INITIAL_REPEAT_OFFSETS);
+        assert_eq!((raw.position, raw.position_in_sequence), (0, 6));
+        assert_eq!(raw.sequences[0].match_length, 4);
+    }
 
     fn parameters() -> LdmParameters {
         LdmParameters {
