@@ -4,7 +4,7 @@ mod options;
 mod workspace;
 
 use std::mem::size_of;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 pub use options::{
@@ -328,12 +328,17 @@ impl Default for CompressedBlockState {
     }
 }
 
+fn reset_compressed_block_state(state: &mut CompressedBlockState) {
+    *state = CompressedBlockState::default();
+}
+
 #[derive(Debug)]
 struct Window {
     /// Retained prefix bytes ending at `next_index` in the logical window.
     prefix: Vec<u8>,
     external_dictionary: Vec<u8>,
-    next_index: u32,
+    /// The registered segment may extend beyond the block-local index range.
+    next_index: u64,
     dictionary_limit: u32,
     low_limit: u32,
     overflow_corrections: u32,
@@ -344,7 +349,7 @@ impl Default for Window {
         Self {
             prefix: Vec::new(),
             external_dictionary: Vec::new(),
-            next_index: WINDOW_START_INDEX,
+            next_index: u64::from(WINDOW_START_INDEX),
             dictionary_limit: WINDOW_START_INDEX,
             low_limit: WINDOW_START_INDEX,
             overflow_corrections: 0,
@@ -354,8 +359,10 @@ impl Default for Window {
 
 impl Window {
     fn clear(&mut self) {
-        self.low_limit = self.next_index;
-        self.dictionary_limit = self.next_index;
+        let end = u32::try_from(self.next_index)
+            .expect("reset window indexes before clearing an unreduced segment");
+        self.low_limit = end;
+        self.dictionary_limit = end;
     }
 }
 
@@ -381,6 +388,49 @@ struct MatchState {
     ldm_sequences: Option<Arc<RawSequenceStore>>,
     prefetch_dictionary_tables: bool,
     lazy_skipping: bool,
+}
+
+fn invalidate_match_state(state: &mut MatchState) {
+    state.window.clear();
+    state.next_to_update = state.window.dictionary_limit;
+    state.loaded_dictionary_end = None;
+    if let Some(optimal) = &mut state.optimal {
+        optimal.literal_length_sum = 0;
+    }
+    state.dictionary_match_state = None;
+}
+
+/// Whether the caller needs clean match tables or will overwrite them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompressionResetPolicy {
+    MakeClean,
+    LeaveDirty,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexResetPolicy {
+    Continue,
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResetTarget {
+    PreparedDictionary,
+    Context,
+}
+
+fn bitmix(mut value: u64, len: u64) -> u64 {
+    const MULTIPLIER: u64 = 0x9FB2_1C65_1E98_DF25;
+
+    value ^= value.rotate_right(49) ^ value.rotate_right(24);
+    value = value.wrapping_mul(MULTIPLIER);
+    value ^= (value >> 35).wrapping_add(len);
+    value = value.wrapping_mul(MULTIPLIER);
+    value ^ (value >> 28)
+}
+
+fn advance_hash_salt(state: &mut MatchState) {
+    state.hash_salt = bitmix(state.hash_salt, 8) ^ bitmix(u64::from(state.hash_salt_entropy), 4);
 }
 
 #[derive(Debug)]
@@ -450,6 +500,311 @@ struct ContextParameters {
     ldm: LdmParameters,
     tuning: ContextTuning,
     allocation_policy: workspace::AllocationPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncoderParameter {
+    CompressionLevel,
+    WindowLog,
+    HashLog,
+    ChainLog,
+    SearchLog,
+    MinMatch,
+    TargetLength,
+    Strategy,
+    ContentSizeFlag,
+    ChecksumFlag,
+    DictionaryIdFlag,
+    Workers,
+    JobSize,
+    OverlapLog,
+    DedicatedDictionarySearch,
+    LongDistanceMatching,
+    LdmHashLog,
+    LdmMinMatch,
+    LdmBucketSizeLog,
+    LdmHashRateLog,
+    Rsyncable,
+    ForceMaxWindow,
+    Format,
+    DictionaryAttachment,
+    LiteralCompression,
+    TargetCompressedBlockSize,
+    SourceSizeHint,
+    StableInput,
+    StableOutput,
+    BlockDelimiters,
+    ValidateSequences,
+    SplitAfterSequences,
+    BlockSplitterLevel,
+    RowMatchFinder,
+    DeterministicRefPrefix,
+    PrefetchDictionaryTables,
+    SequenceProducerFallback,
+    MaxBlockSize,
+    RepcodeResolution,
+}
+
+/// Inclusive bounds for a parameter. An auto setting may be represented
+/// separately in `EncoderOptions`, even when zero is outside these bounds.
+pub fn parameter_bounds(parameter: EncoderParameter) -> RangeInclusive<i32> {
+    use EncoderParameter::*;
+
+    let bounds = match parameter {
+        CompressionLevel => return min_compression_level()..=max_compression_level(),
+        WindowLog => CompressionParameters::WINDOW_LOG_RANGE,
+        HashLog => CompressionParameters::HASH_LOG_RANGE,
+        ChainLog => CompressionParameters::CHAIN_LOG_RANGE,
+        SearchLog => CompressionParameters::SEARCH_LOG_RANGE,
+        MinMatch => CompressionParameters::MIN_MATCH_RANGE,
+        TargetLength => CompressionParameters::TARGET_LENGTH_RANGE,
+        Strategy => {
+            let (min, max) = CompressionParameters::STRATEGY_RANGE.into_inner();
+            return min as i32..=max as i32;
+        }
+        Workers => return 0..=*CompressionParameters::WORKER_COUNT_RANGE.end() as i32,
+        JobSize => return 0..=*CompressionParameters::JOB_SIZE_RANGE.end() as i32,
+        OverlapLog => CompressionParameters::OVERLAP_LOG_RANGE,
+        LdmHashLog => CompressionParameters::LDM_HASH_LOG_RANGE,
+        LdmMinMatch => CompressionParameters::LDM_MIN_MATCH_RANGE,
+        LdmBucketSizeLog => CompressionParameters::LDM_BUCKET_SIZE_LOG_RANGE,
+        LdmHashRateLog => CompressionParameters::LDM_HASH_RATE_LOG_RANGE,
+        TargetCompressedBlockSize => {
+            let (min, max) = CompressionParameters::TARGET_COMPRESSED_BLOCK_SIZE_RANGE.into_inner();
+            return min as i32..=max as i32;
+        }
+        SourceSizeHint => return 0..=*CompressionParameters::SOURCE_SIZE_HINT_RANGE.end() as i32,
+        BlockSplitterLevel => CompressionParameters::PRE_BLOCK_SPLIT_LEVEL_RANGE,
+        MaxBlockSize => {
+            let (min, max) = CompressionParameters::BLOCK_SIZE_LIMIT_RANGE.into_inner();
+            return min as i32..=max as i32;
+        }
+        DictionaryAttachment => {
+            return DictionaryAttachPolicy::Auto as i32..=DictionaryAttachPolicy::Reload as i32;
+        }
+        LongDistanceMatching
+        | LiteralCompression
+        | SplitAfterSequences
+        | RowMatchFinder
+        | PrefetchDictionaryTables
+        | RepcodeResolution => ParameterSwitch::Auto as u32..=ParameterSwitch::Disable as u32,
+        ContentSizeFlag
+        | ChecksumFlag
+        | DictionaryIdFlag
+        | DedicatedDictionarySearch
+        | Rsyncable
+        | ForceMaxWindow
+        | Format
+        | StableInput
+        | StableOutput
+        | BlockDelimiters
+        | ValidateSequences
+        | DeterministicRefPrefix
+        | SequenceProducerFallback => 0..=1,
+    };
+    let (min, max) = bounds.into_inner();
+    min as i32..=max as i32
+}
+
+fn clamp_parameter(parameter: EncoderParameter, value: i32) -> i32 {
+    let (min, max) = parameter_bounds(parameter).into_inner();
+    value.clamp(min, max)
+}
+
+fn check_encoder_bounds(parameter: EncoderParameter, value: i32) -> Result<()> {
+    if parameter_bounds(parameter).contains(&value) {
+        Ok(())
+    } else {
+        Err(CodecError::ParameterOutOfBounds)
+    }
+}
+
+fn is_update_authorized(parameter: EncoderParameter) -> bool {
+    use EncoderParameter::*;
+
+    matches!(
+        parameter,
+        CompressionLevel
+            | HashLog
+            | ChainLog
+            | SearchLog
+            | MinMatch
+            | TargetLength
+            | Strategy
+            | BlockSplitterLevel
+    )
+}
+
+fn normalize_encoder_options(mut options: EncoderOptions) -> Result<EncoderOptions> {
+    use EncoderParameter::*;
+
+    for (parameter, setting) in [
+        (WindowLog, &mut options.search.window_log),
+        (HashLog, &mut options.search.hash_log),
+        (ChainLog, &mut options.search.chain_log),
+        (SearchLog, &mut options.search.search_log),
+        (MinMatch, &mut options.search.min_match),
+        (TargetLength, &mut options.search.target_length),
+        (LdmHashLog, &mut options.long_distance.hash_log),
+        (LdmMinMatch, &mut options.long_distance.min_match),
+        (LdmBucketSizeLog, &mut options.long_distance.bucket_size_log),
+        (LdmHashRateLog, &mut options.long_distance.hash_rate_log),
+        (BlockSplitterLevel, &mut options.pre_block_split_level),
+    ] {
+        *setting = setting.filter(|&value| value != 0);
+        if let Some(value) = *setting {
+            let value = i32::try_from(value).map_err(|_| CodecError::ParameterOutOfBounds)?;
+            check_encoder_bounds(parameter, value)?;
+        }
+    }
+
+    options.source_size_hint = options.source_size_hint.filter(|&size| size != 0);
+    if options
+        .source_size_hint
+        .is_some_and(|size| !CompressionParameters::SOURCE_SIZE_HINT_RANGE.contains(&size))
+    {
+        return Err(CodecError::ParameterOutOfBounds);
+    }
+
+    let target_block_sizes = CompressionParameters::TARGET_COMPRESSED_BLOCK_SIZE_RANGE;
+    options.target_compressed_block_size = options
+        .target_compressed_block_size
+        .filter(|&size| size != 0)
+        .map(|size| size.max(*target_block_sizes.start()));
+    if options
+        .target_compressed_block_size
+        .is_some_and(|size| !target_block_sizes.contains(&size))
+    {
+        return Err(CodecError::ParameterOutOfBounds);
+    }
+
+    options.level = if options.level == 0 {
+        default_compression_level()
+    } else {
+        clamp_parameter(CompressionLevel, options.level)
+    };
+    options.workers.workers = options
+        .workers
+        .workers
+        .min(*CompressionParameters::WORKER_COUNT_RANGE.end());
+    options.workers.job_size = options
+        .workers
+        .job_size
+        .filter(|&size| size != 0)
+        .map(|size| {
+            size.clamp(
+                mt::MIN_JOB_SIZE,
+                *CompressionParameters::JOB_SIZE_RANGE.end(),
+            )
+        });
+    options.workers.overlap_log = options
+        .workers
+        .overlap_log
+        .filter(|&log| log != 0)
+        .map(|log| log.min(*CompressionParameters::OVERLAP_LOG_RANGE.end()));
+    Ok(options)
+}
+
+fn get_context_parameter(
+    options: &EncoderOptions,
+    tuning: &ContextTuning,
+    parameter: EncoderParameter,
+) -> i32 {
+    use EncoderParameter::*;
+
+    match parameter {
+        CompressionLevel => options.level,
+        WindowLog => options.search.window_log.unwrap_or(0) as i32,
+        HashLog => options.search.hash_log.unwrap_or(0) as i32,
+        ChainLog => options.search.chain_log.unwrap_or(0) as i32,
+        SearchLog => options.search.search_log.unwrap_or(0) as i32,
+        MinMatch => options.search.min_match.unwrap_or(0) as i32,
+        TargetLength => options.search.target_length.unwrap_or(0) as i32,
+        Strategy => options
+            .search
+            .strategy
+            .map_or(0, |strategy| strategy as i32),
+        ContentSizeFlag => i32::from(options.frame.write_content_size),
+        ChecksumFlag => i32::from(options.frame.write_checksum),
+        DictionaryIdFlag => i32::from(options.frame.write_dictionary_id),
+        Workers => options.workers.workers as i32,
+        JobSize => options.workers.job_size.unwrap_or(0) as i32,
+        OverlapLog => options.workers.overlap_log.unwrap_or(0) as i32,
+        DedicatedDictionarySearch => i32::from(options.dedicated_dictionary_search),
+        LongDistanceMatching => options.long_distance.mode as i32,
+        LdmHashLog => options.long_distance.hash_log.unwrap_or(0) as i32,
+        LdmMinMatch => options.long_distance.min_match.unwrap_or(0) as i32,
+        LdmBucketSizeLog => options.long_distance.bucket_size_log.unwrap_or(0) as i32,
+        LdmHashRateLog => options.long_distance.hash_rate_log.unwrap_or(0) as i32,
+        Rsyncable => i32::from(options.workers.rsyncable),
+        ForceMaxWindow => i32::from(tuning.force_window),
+        Format => options.format as i32,
+        DictionaryAttachment => tuning.dictionary_attachment as i32,
+        LiteralCompression => options.literal_compression as i32,
+        TargetCompressedBlockSize => options.target_compressed_block_size.unwrap_or(0) as i32,
+        SourceSizeHint => options.source_size_hint.unwrap_or(0) as i32,
+        StableInput => i32::from(tuning.input_buffer_mode == BufferMode::Stable),
+        StableOutput => i32::from(tuning.output_buffer_mode == BufferMode::Stable),
+        BlockDelimiters => options.block_delimiters as i32,
+        ValidateSequences => i32::from(options.validate_sequences),
+        SplitAfterSequences => tuning.post_block_splitter as i32,
+        BlockSplitterLevel => options.pre_block_split_level.unwrap_or(0) as i32,
+        RowMatchFinder => options.row_match_finder as i32,
+        DeterministicRefPrefix => i32::from(tuning.deterministic_ref_prefix),
+        PrefetchDictionaryTables => tuning.prefetch_dictionary_tables as i32,
+        SequenceProducerFallback => i32::from(options.sequence_producer_fallback),
+        MaxBlockSize => tuning.max_block_size.unwrap_or(0) as i32,
+        RepcodeResolution => tuning.search_for_external_repcodes as i32,
+    }
+}
+
+fn clamp_typed_parameter(parameter: EncoderParameter, value: u32) -> u32 {
+    // The reference interprets the concrete unsigned field as signed before clamping.
+    clamp_parameter(parameter, value as i32) as u32
+}
+
+pub(super) fn cycle_log(log: u32, strategy: Strategy) -> u32 {
+    log.wrapping_sub(u32::from(strategy >= Strategy::BtLazy2))
+}
+
+fn dict_and_window_log(window_log: u32, source_size: u64, dictionary_size: u64) -> u32 {
+    if dictionary_size == 0 {
+        return window_log;
+    }
+
+    let max_window_log = *CompressionParameters::WINDOW_LOG_RANGE.end();
+    debug_assert!(window_log <= max_window_log);
+    debug_assert_ne!(source_size, u64::MAX);
+
+    let window_size = 1u64 << window_log;
+    let dictionary_and_window = dictionary_size.wrapping_add(window_size);
+    if window_size >= dictionary_size.wrapping_add(source_size) {
+        window_log
+    } else if dictionary_and_window >= 1u64 << max_window_log {
+        max_window_log
+    } else {
+        let last_index = (dictionary_and_window as u32).wrapping_sub(1);
+        u32::BITS - last_index.leading_zeros()
+    }
+}
+
+fn override_compression_parameters(
+    parameters: &mut CompressionParameters,
+    overrides: SearchOverrides,
+) {
+    // Zero in a numeric override leaves the preset unchanged, including target length.
+    let nonzero = |value: Option<u32>| value.filter(|&value| value != 0);
+    parameters.window_log = nonzero(overrides.window_log).unwrap_or(parameters.window_log);
+    parameters.hash_log = nonzero(overrides.hash_log).unwrap_or(parameters.hash_log);
+    parameters.chain_log = nonzero(overrides.chain_log).unwrap_or(parameters.chain_log);
+    parameters.search_log = nonzero(overrides.search_log).unwrap_or(parameters.search_log);
+    parameters.min_match = nonzero(overrides.min_match).unwrap_or(parameters.min_match);
+    parameters.target_length = nonzero(overrides.target_length).unwrap_or(parameters.target_length);
+    parameters.strategy = overrides.strategy.unwrap_or(parameters.strategy);
+}
+
+fn assert_equal_compression_parameters(left: CompressionParameters, right: CompressionParameters) {
+    debug_assert_eq!(left, right);
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -685,9 +1040,39 @@ impl Encoder {
         &self.options
     }
 
-    /// During a frame only permitted parameter changes may affect later jobs.
-    pub fn set_options(&mut self, _options: EncoderOptions) -> Result<()> {
-        todo!()
+    /// Reads the requested value without resolving any automatic setting.
+    pub fn get_parameter(&self, parameter: EncoderParameter) -> i32 {
+        get_context_parameter(&self.options, &self.tuning, parameter)
+    }
+
+    /// Validates and replaces requested options before a stream starts,
+    /// without a prepared dictionary.
+    pub fn set_options(&mut self, options: EncoderOptions) -> Result<()> {
+        self.set_options_with_tuning(options, self.tuning)
+    }
+
+    fn set_options_with_tuning(
+        &mut self,
+        options: EncoderOptions,
+        tuning: ContextTuning,
+    ) -> Result<()> {
+        if self.stream_stage != StreamStage::Init
+            || self.prepared_dictionary.is_some()
+            || self
+                .local_dictionary
+                .as_ref()
+                .is_some_and(|dictionary| dictionary.prepared.is_some())
+        {
+            return Err(CodecError::WrongStage);
+        }
+        if tuning.max_block_size.is_some_and(|size| {
+            size != 0 && !CompressionParameters::BLOCK_SIZE_LIMIT_RANGE.contains(&size)
+        }) {
+            return Err(CodecError::ParameterOutOfBounds);
+        }
+        self.options = normalize_encoder_options(options)?;
+        self.tuning = tuning;
+        Ok(())
     }
 
     /// Session reset forgets the pledge but retains settings and sticky dictionary.
@@ -696,8 +1081,13 @@ impl Encoder {
     }
 
     /// `Some(0)` promises an empty frame; `None` makes no promise.
-    pub fn set_pledged_size(&mut self, _size: Option<u64>) -> Result<()> {
-        todo!()
+    pub fn set_pledged_size(&mut self, size: Option<u64>) -> Result<()> {
+        if self.stream_stage != StreamStage::Init {
+            return Err(CodecError::WrongStage);
+        }
+        // The reference reserves UINT64_MAX for the unknown-size pledge.
+        self.pledged_size = size.filter(|&size| size != u64::MAX);
+        Ok(())
     }
 
     /// Retains bytes for a local dictionary; frame settings, not a CDict's level, apply.
@@ -793,6 +1183,1142 @@ pub mod mt;
 pub mod presplit;
 pub mod lazy;
 pub mod sequences;
+
+fn c_param_within_bounds(parameter: EncoderParameter, value: i32) -> bool {
+    parameter_bounds(parameter).contains(&value)
+}
+
+fn select_addr<T>(index: u32, low_limit: u32, candidate: T, backup: T) -> T {
+    if index >= low_limit {
+        candidate
+    } else {
+        backup
+    }
+}
+
+fn no_compress_block(dst: &mut [u8], src: &[u8], last: bool) -> Result<usize> {
+    use crate::wire::BlockType;
+    use zstd_core::bytes::ByteWriter;
+
+    let mut writer = ByteWriter::new(dst);
+    if writer.remaining() < BLOCK_HEADER_SIZE + src.len() {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let header = ((src.len() as u32) << 3) | ((BlockType::Raw as u32) << 1) | u32::from(last);
+    writer.write_le_u24(header)?;
+    writer.write(src)?;
+    Ok(writer.position())
+}
+
+fn rle_compress_block(dst: &mut [u8], byte: u8, size: usize, last: bool) -> Result<usize> {
+    use crate::wire::BlockType;
+    use zstd_core::bytes::ByteWriter;
+
+    let mut writer = ByteWriter::new(dst);
+    if writer.remaining() < BLOCK_HEADER_SIZE + 1 {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    let header = ((size as u32) << 3) | ((BlockType::Rle as u32) << 1) | u32::from(last);
+    writer.write_le_u24(header)?;
+    writer.write(&[byte])?;
+    Ok(writer.position())
+}
+
+fn min_gain(source_size: usize, strategy: Strategy) -> usize {
+    debug_assert!(c_param_within_bounds(
+        EncoderParameter::Strategy,
+        strategy as i32
+    ));
+    let log = if strategy >= Strategy::BtUltra {
+        strategy as u32 - 1
+    } else {
+        6
+    };
+    (source_size >> log) + 2
+}
+
+fn literals_compression_is_disabled(
+    mode: ParameterSwitch,
+    parameters: &CompressionParameters,
+) -> bool {
+    match mode {
+        ParameterSwitch::Enable => false,
+        ParameterSwitch::Disable => true,
+        ParameterSwitch::Auto => {
+            parameters.strategy == Strategy::Fast && parameters.target_length > 0
+        }
+    }
+}
+
+fn safecopy_literals(destination: &mut Vec<u8>, literals: &[u8]) {
+    // An exact slice copy needs neither the fast path's overread nor a padded buffer.
+    destination.extend_from_slice(literals);
+}
+
+const REPCODE1_TO_OFFBASE: u32 = repcode_to_offbase(crate::RepeatCode::One);
+const REPCODE2_TO_OFFBASE: u32 = repcode_to_offbase(crate::RepeatCode::Two);
+const REPCODE3_TO_OFFBASE: u32 = repcode_to_offbase(crate::RepeatCode::Three);
+
+const fn repcode_to_offbase(code: crate::RepeatCode) -> u32 {
+    code as u32
+}
+
+const fn offset_to_offbase(offset: u32) -> u32 {
+    debug_assert!(offset > 0);
+    offset.wrapping_add(REPEAT_OFFSET_COUNT as u32)
+}
+
+const fn offbase_is_offset(offset_base: u32) -> bool {
+    offset_base > REPEAT_OFFSET_COUNT as u32
+}
+
+const fn offbase_is_repcode(offset_base: u32) -> bool {
+    offset_base != 0 && !offbase_is_offset(offset_base)
+}
+
+const fn offbase_to_offset(offset_base: u32) -> u32 {
+    debug_assert!(offbase_is_offset(offset_base));
+    offset_base - REPEAT_OFFSET_COUNT as u32
+}
+
+const fn offbase_to_repcode(offset_base: u32) -> crate::RepeatCode {
+    match offset_base {
+        REPCODE1_TO_OFFBASE => crate::RepeatCode::One,
+        REPCODE2_TO_OFFBASE => crate::RepeatCode::Two,
+        REPCODE3_TO_OFFBASE => crate::RepeatCode::Three,
+        _ => panic!("invalid repeat offset code"),
+    }
+}
+
+impl SequenceStore {
+    fn store_seq_only(
+        &mut self,
+        literal_length: usize,
+        offset_base: u32,
+        match_length: usize,
+    ) -> Result<()> {
+        let index = self.sequences.len();
+        if index >= self.max_sequences {
+            return Err(CodecError::WorkspaceTooSmall);
+        }
+        if literal_length > MAX_BLOCK_SIZE
+            || !(MIN_MATCH as usize..=MAX_BLOCK_SIZE).contains(&match_length)
+        {
+            return Err(CodecError::WrongSourceSize);
+        }
+        let match_base = match_length - MIN_MATCH as usize;
+        let long_literal = literal_length > u16::MAX as usize;
+        let long_match = match_base > u16::MAX as usize;
+        let long_length = match (long_literal, long_match, self.long_length) {
+            (false, false, previous) => previous,
+            (true, false, LongLength::None) => LongLength::Literal(index),
+            (false, true, LongLength::None) => LongLength::Match(index),
+            _ => return Err(CodecError::WrongSourceSize),
+        };
+        debug_assert!(offbase_is_repcode(offset_base) || offbase_is_offset(offset_base));
+        self.sequences.try_reserve(1)?;
+        self.sequences.push(SequenceDef {
+            offset_base,
+            literal_length: literal_length as u16,
+            match_length_base: match_base as u16,
+        });
+        self.long_length = long_length;
+        Ok(())
+    }
+
+    fn store_seq(&mut self, literals: &[u8], offset_base: u32, match_length: usize) -> Result<()> {
+        if literals.len() > self.max_literals.saturating_sub(self.literals.len()) {
+            return Err(CodecError::WorkspaceTooSmall);
+        }
+        if literals.len().saturating_add(match_length) > MAX_BLOCK_SIZE {
+            return Err(CodecError::WrongSourceSize);
+        }
+        self.literals.try_reserve(literals.len())?;
+        self.store_seq_only(literals.len(), offset_base, match_length)?;
+        safecopy_literals(&mut self.literals, literals);
+        Ok(())
+    }
+}
+
+type Repcodes = [u32; REPEAT_OFFSET_COUNT];
+
+fn update_rep(reps: &mut Repcodes, offset_base: u32, zero_literal_length: bool) {
+    let (index, offset) = if offbase_is_offset(offset_base) {
+        (REPEAT_OFFSET_COUNT, offbase_to_offset(offset_base))
+    } else {
+        let index = offbase_to_repcode(offset_base) as usize - 1 + usize::from(zero_literal_length);
+        let offset = if index == REPEAT_OFFSET_COUNT {
+            reps[0].wrapping_sub(1)
+        } else {
+            reps[index]
+        };
+        (index, offset)
+    };
+    reps[..=index.min(REPEAT_OFFSET_COUNT - 1)].rotate_right(1);
+    reps[0] = offset;
+}
+
+fn new_rep(mut reps: Repcodes, offset_base: u32, zero_literal_length: bool) -> Repcodes {
+    update_rep(&mut reps, offset_base, zero_literal_length);
+    reps
+}
+
+fn count(input: &[u8], candidate: &[u8]) -> usize {
+    let (input_words, _) = input.as_chunks::<8>();
+    let (candidate_words, _) = candidate.as_chunks::<8>();
+    let mut matched = 0;
+    for (input_word, candidate_word) in input_words.iter().zip(candidate_words) {
+        let difference = u64::from_le_bytes(*input_word) ^ u64::from_le_bytes(*candidate_word);
+        if difference != 0 {
+            return matched + difference.trailing_zeros() as usize / 8;
+        }
+        matched += 8;
+    }
+    matched
+        + input[matched..]
+            .iter()
+            .zip(&candidate[matched..])
+            .take_while(|(left, right)| left == right)
+            .count()
+}
+
+fn count_2segments(input: &[u8], dictionary: &[u8], prefix: &[u8]) -> usize {
+    let matched = count(input, dictionary);
+    if matched == dictionary.len() {
+        matched + count(&input[matched..], prefix)
+    } else {
+        matched
+    }
+}
+
+const PRIME3_BYTES: u32 = 506_832_829;
+const PRIME4_BYTES: u32 = 2_654_435_761;
+const PRIME5_BYTES: u64 = 889_523_592_379;
+const PRIME6_BYTES: u64 = 227_718_039_650_203;
+const PRIME7_BYTES: u64 = 58_295_818_150_454_627;
+const PRIME8_BYTES: u64 = 0xCF1B_BCDC_B7A5_6463;
+
+macro_rules! match_hash {
+    ($hash:ident, $bytes:ident, $salted:ident, $word:ty, $key_bytes:literal, $prime:ident) => {
+        fn $hash(word: $word, bits: u32, salt: $word) -> usize {
+            debug_assert!((1..=<$word>::BITS).contains(&bits));
+            let key = word << (<$word>::BITS - 8 * $key_bytes);
+            ((key.wrapping_mul($prime) ^ salt) >> (<$word>::BITS - bits)) as usize
+        }
+
+        fn $bytes(input: &[u8], bits: u32) -> usize {
+            $salted(input, bits, 0)
+        }
+
+        fn $salted(input: &[u8], bits: u32, salt: $word) -> usize {
+            let word =
+                <$word>::from_le_bytes(*input.first_chunk().expect("short match hash input"));
+            $hash(word, bits, salt)
+        }
+    };
+}
+
+match_hash!(hash3, hash3_bytes, hash3_bytes_salted, u32, 3, PRIME3_BYTES);
+match_hash!(hash4, hash4_bytes, hash4_bytes_salted, u32, 4, PRIME4_BYTES);
+match_hash!(hash5, hash5_bytes, hash5_bytes_salted, u64, 5, PRIME5_BYTES);
+match_hash!(hash6, hash6_bytes, hash6_bytes_salted, u64, 6, PRIME6_BYTES);
+match_hash!(hash7, hash7_bytes, hash7_bytes_salted, u64, 7, PRIME7_BYTES);
+match_hash!(hash8, hash8_bytes, hash8_bytes_salted, u64, 8, PRIME8_BYTES);
+
+fn hash_bytes(input: &[u8], bits: u32, match_length: u32) -> usize {
+    debug_assert!(bits <= u32::BITS);
+    match match_length {
+        5 => hash5_bytes(input, bits),
+        6 => hash6_bytes(input, bits),
+        7 => hash7_bytes(input, bits),
+        8 => hash8_bytes(input, bits),
+        _ => hash4_bytes(input, bits),
+    }
+}
+
+fn hash_bytes_salted(input: &[u8], bits: u32, match_length: u32, salt: u64) -> usize {
+    debug_assert!(bits <= u32::BITS);
+    match match_length {
+        5 => hash5_bytes_salted(input, bits, salt),
+        6 => hash6_bytes_salted(input, bits, salt),
+        7 => hash7_bytes_salted(input, bits, salt),
+        8 => hash8_bytes_salted(input, bits, salt),
+        _ => hash4_bytes_salted(input, bits, salt as u32),
+    }
+}
+
+fn ipow(mut base: u64, mut exponent: u64) -> u64 {
+    let mut power = 1u64;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            power = power.wrapping_mul(base);
+        }
+        exponent >>= 1;
+        base = base.wrapping_mul(base);
+    }
+    power
+}
+
+const ROLL_HASH_CHAR_OFFSET: u64 = 10;
+
+fn rolling_hash_append(hash: u64, input: &[u8]) -> u64 {
+    input.iter().fold(hash, |hash, &byte| {
+        hash.wrapping_mul(PRIME8_BYTES)
+            .wrapping_add(u64::from(byte) + ROLL_HASH_CHAR_OFFSET)
+    })
+}
+
+fn rolling_hash_compute(input: &[u8]) -> u64 {
+    rolling_hash_append(0, input)
+}
+
+fn rolling_hash_prime_power(length: u32) -> u64 {
+    ipow(PRIME8_BYTES, u64::from(length.wrapping_sub(1)))
+}
+
+fn rolling_hash_rotate(hash: u64, remove: u8, add: u8, prime_power: u64) -> u64 {
+    let removed = (u64::from(remove) + ROLL_HASH_CHAR_OFFSET).wrapping_mul(prime_power);
+    rolling_hash_append(hash.wrapping_sub(removed), &[add])
+}
+
+const CURRENT_MAX: u32 = if cfg!(target_pointer_width = "64") {
+    3500 << 20
+} else {
+    2000 << 20
+};
+const CHUNKSIZE_MAX: u32 = u32::MAX - CURRENT_MAX;
+const WINDOW_OVERFLOW_CORRECT_FREQUENTLY: bool = false;
+const _: () = assert!(DUBT_UNSORTED_MARK < WINDOW_START_INDEX);
+
+fn retain_window_suffix(bytes: &mut Vec<u8>, limit: u64) {
+    let discard = (bytes.len() as u64).saturating_sub(limit) as usize;
+    if discard != 0 {
+        bytes.drain(..discard);
+    }
+}
+
+impl Window {
+    fn is_empty(&self) -> bool {
+        self.dictionary_limit == WINDOW_START_INDEX
+            && self.low_limit == WINDOW_START_INDEX
+            && self.next_index == u64::from(WINDOW_START_INDEX)
+    }
+
+    fn has_ext_dict(&self) -> bool {
+        self.low_limit < self.dictionary_limit
+    }
+
+    fn can_overflow_correct(
+        &self,
+        cycle_log: u32,
+        max_distance: u32,
+        loaded_dictionary_end: Option<u32>,
+        current: u32,
+    ) -> bool {
+        let cycle_size = 1u32 << cycle_log;
+        let min_index = cycle_size + max_distance.max(cycle_size) + WINDOW_START_INDEX;
+        let adjustment = self.overflow_corrections.wrapping_add(1);
+        let adjusted_index = min_index.wrapping_mul(adjustment).max(min_index);
+        let dictionary_end = loaded_dictionary_end.unwrap_or(0);
+        current > adjusted_index && current > max_distance.wrapping_add(dictionary_end)
+    }
+
+    fn need_overflow_correction(
+        &self,
+        cycle_log: u32,
+        max_distance: u32,
+        loaded_dictionary_end: Option<u32>,
+        current: u32,
+        source_end: u32,
+    ) -> bool {
+        source_end > CURRENT_MAX
+            || (WINDOW_OVERFLOW_CORRECT_FREQUENTLY
+                && self.can_overflow_correct(
+                    cycle_log,
+                    max_distance,
+                    loaded_dictionary_end,
+                    current,
+                ))
+    }
+
+    /// Returns the amount callers must also subtract from stored table indexes.
+    fn correct_overflow(&mut self, cycle_log: u32, max_distance: u32, current: u32) -> u32 {
+        let cycle_size = 1u32 << cycle_log;
+        let cycle_mask = cycle_size - 1;
+        let current_cycle = current & cycle_mask;
+        let cycle_correction = if current_cycle < WINDOW_START_INDEX {
+            cycle_size.max(WINDOW_START_INDEX)
+        } else {
+            0
+        };
+        let new_current = current_cycle + cycle_correction + max_distance.max(cycle_size);
+        let correction = current - new_current;
+        debug_assert!(max_distance.is_power_of_two());
+        debug_assert_eq!(current_cycle, new_current & cycle_mask);
+        debug_assert!(correction > 0);
+        debug_assert!(WINDOW_OVERFLOW_CORRECT_FREQUENTLY || correction > 1 << 28);
+        debug_assert!(new_current - max_distance >= WINDOW_START_INDEX);
+
+        self.next_index -= u64::from(correction);
+        self.low_limit = self
+            .low_limit
+            .saturating_sub(correction)
+            .max(WINDOW_START_INDEX);
+        self.dictionary_limit = self
+            .dictionary_limit
+            .saturating_sub(correction)
+            .max(WINDOW_START_INDEX);
+        self.overflow_corrections = self.overflow_corrections.wrapping_add(1);
+        self.discard_stale_history();
+        correction
+    }
+
+    fn enforce_max_distance(
+        &mut self,
+        block_end: u32,
+        max_distance: u32,
+        loaded_dictionary_end: &mut Option<u32>,
+        dictionary_match_state: Option<&mut Option<Arc<MatchState>>>,
+    ) {
+        if block_end > max_distance.wrapping_add(loaded_dictionary_end.unwrap_or(0)) {
+            self.low_limit = self.low_limit.max(block_end - max_distance);
+            self.dictionary_limit = self.dictionary_limit.max(self.low_limit);
+            self.discard_stale_history();
+            *loaded_dictionary_end = None;
+            if let Some(state) = dictionary_match_state {
+                *state = None;
+            }
+        }
+    }
+
+    /// `overwritten` identifies reused backing storage in the dictionary's logical coordinates.
+    fn update(
+        &mut self,
+        input: &[u8],
+        contiguous: bool,
+        overwritten: Option<Range<u32>>,
+    ) -> Result<bool> {
+        if input.is_empty() {
+            return Ok(true);
+        }
+        let next_index = self
+            .next_index
+            .checked_add(input.len() as u64)
+            .ok_or(CodecError::FrameIndexTooLarge)?;
+
+        if contiguous {
+            self.prefix.try_reserve(input.len())?;
+        } else {
+            let previous_end =
+                u32::try_from(self.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
+            let mut prefix = Vec::new();
+            prefix.try_reserve_exact(input.len())?;
+            self.external_dictionary = std::mem::replace(&mut self.prefix, prefix);
+            self.low_limit = self.dictionary_limit;
+            self.dictionary_limit = previous_end;
+            if self.dictionary_limit - self.low_limit < HASH_READ_SIZE as u32 {
+                self.low_limit = self.dictionary_limit;
+            }
+        }
+        self.prefix.extend_from_slice(input);
+        self.next_index = next_index;
+        if let Some(overwritten) = overwritten {
+            if !overwritten.is_empty()
+                && overwritten.start < self.dictionary_limit
+                && overwritten.end > self.low_limit
+            {
+                self.low_limit = overwritten.end.min(self.dictionary_limit);
+            }
+        }
+        self.discard_stale_history();
+        Ok(contiguous)
+    }
+
+    fn discard_stale_history(&mut self) {
+        retain_window_suffix(
+            &mut self.external_dictionary,
+            u64::from(self.dictionary_limit - self.low_limit),
+        );
+        retain_window_suffix(
+            &mut self.prefix,
+            self.next_index
+                .saturating_sub(u64::from(self.dictionary_limit)),
+        );
+    }
+}
+
+impl MatchState {
+    fn dict_mode(&self) -> DictionaryMode {
+        if self.window.has_ext_dict() {
+            DictionaryMode::External
+        } else {
+            match &self.dictionary_match_state {
+                Some(dictionary) if dictionary.dedicated_dictionary_search => {
+                    DictionaryMode::DedicatedSearch
+                }
+                Some(_) => DictionaryMode::Attached,
+                None => DictionaryMode::None,
+            }
+        }
+    }
+
+    fn check_dict_validity(&mut self, block_end: u32, max_distance: u32) {
+        let dictionary_end = self.loaded_dictionary_end.unwrap_or(0);
+        debug_assert!(block_end >= dictionary_end);
+        if block_end > dictionary_end.wrapping_add(max_distance)
+            || dictionary_end != self.window.dictionary_limit
+        {
+            self.loaded_dictionary_end = None;
+            self.dictionary_match_state = None;
+        }
+    }
+
+    fn get_lowest_match_index(&self, current: u32, window_log: u32) -> u32 {
+        let lowest_valid = self.window.low_limit;
+        if self.loaded_dictionary_end.is_some() {
+            lowest_valid
+        } else {
+            lowest_valid.max(current.saturating_sub(1u32 << window_log))
+        }
+    }
+
+    fn get_lowest_prefix_index(&self, current: u32, window_log: u32) -> u32 {
+        let lowest_valid = self.window.dictionary_limit;
+        if self.loaded_dictionary_end.is_some() {
+            lowest_valid
+        } else {
+            lowest_valid.max(current.saturating_sub(1u32 << window_log))
+        }
+    }
+}
+
+fn index_overlap_check(prefix_lowest_index: u32, rep_index: u32) -> bool {
+    prefix_lowest_index.wrapping_sub(1).wrapping_sub(rep_index) >= 3
+}
+
+const SHORT_CACHE_TAG_BITS: u32 = 8;
+const SHORT_CACHE_TAG_MASK: usize = (1 << SHORT_CACHE_TAG_BITS) - 1;
+
+fn write_tagged_index(table: &mut [u32], hash_and_tag: usize, index: u32) {
+    debug_assert_eq!(index >> (u32::BITS - SHORT_CACHE_TAG_BITS), 0);
+    let hash = hash_and_tag >> SHORT_CACHE_TAG_BITS;
+    let tag = (hash_and_tag & SHORT_CACHE_TAG_MASK) as u32;
+    table[hash] = (index << SHORT_CACHE_TAG_BITS) | tag;
+}
+
+fn compare_packed_tags(left: usize, right: usize) -> bool {
+    (left ^ right) & SHORT_CACHE_TAG_MASK == 0
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SequencePosition {
+    index: u32,
+    position_in_sequence: u32,
+    position_in_source: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BlockSummary {
+    num_sequences: usize,
+    block_size: usize,
+    literal_size: usize,
+}
+
+impl Encoder {
+    fn has_ext_seq_prod(&self) -> bool {
+        self._producer.is_some()
+    }
+}
+
+#[cfg(test)]
+mod compression_internal_tests {
+    use super::*;
+
+    #[test]
+    fn raw_and_rle_blocks_encode_the_regenerated_size() {
+        let mut raw = [0; 6];
+        assert_eq!(no_compress_block(&mut raw, b"abc", false), Ok(6));
+        assert_eq!(&raw, b"\x18\x00\x00abc");
+        assert_eq!(no_compress_block(&mut raw[..3], b"", true), Ok(3));
+        assert_eq!(&raw[..3], &[1, 0, 0]);
+
+        let mut rle = [0; 4];
+        assert_eq!(rle_compress_block(&mut rle, b'x', 65_536, true), Ok(4));
+        assert_eq!(rle, [3, 0, 8, b'x']);
+
+        let mut short = [0xCC; 5];
+        assert_eq!(
+            no_compress_block(&mut short, b"abc", false),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(
+            rle_compress_block(&mut short[..3], b'x', 65_536, false),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(short, [0xCC; 5]);
+    }
+
+    #[test]
+    fn gain_and_literal_policy_depend_on_applied_strategy() {
+        assert_eq!(min_gain(8192, Strategy::BtOpt), 130);
+        assert_eq!(min_gain(8192, Strategy::BtUltra), 66);
+        assert_eq!(min_gain(8192, Strategy::BtUltra2), 34);
+        assert!(!c_param_within_bounds(EncoderParameter::Strategy, 0));
+        assert!(c_param_within_bounds(EncoderParameter::Strategy, 9));
+
+        let mut parameters = CompressionParameters::for_level(1, None, 0);
+        parameters.strategy = Strategy::Fast;
+        parameters.target_length = 1;
+        assert!(literals_compression_is_disabled(
+            ParameterSwitch::Auto,
+            &parameters
+        ));
+        assert!(!literals_compression_is_disabled(
+            ParameterSwitch::Enable,
+            &parameters
+        ));
+        parameters.target_length = 0;
+        assert!(!literals_compression_is_disabled(
+            ParameterSwitch::Auto,
+            &parameters
+        ));
+        parameters.strategy = Strategy::DoubleFast;
+        parameters.target_length = 1;
+        assert!(!literals_compression_is_disabled(
+            ParameterSwitch::Auto,
+            &parameters
+        ));
+        assert!(literals_compression_is_disabled(
+            ParameterSwitch::Disable,
+            &parameters
+        ));
+    }
+
+    #[test]
+    fn sequence_store_copies_literals_and_keeps_one_widened_length() {
+        let mut store = SequenceStore {
+            max_sequences: 2,
+            max_literals: 65_536,
+            ..SequenceStore::default()
+        };
+        let literals = vec![b'a'; 65_536];
+        let distance = offset_to_offbase(17);
+        store.store_seq(&literals, distance, 3).unwrap();
+        assert_eq!(store.literals, literals);
+        assert_eq!(store.sequence_length(0).unwrap().literal_length, 65_536);
+        assert_eq!(offbase_to_offset(store.sequences[0].offset_base), 17);
+        assert_eq!(
+            store.store_seq_only(0, REPCODE1_TO_OFFBASE, 65_539),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(
+            store.store_seq(b"b", distance, 3),
+            Err(CodecError::WorkspaceTooSmall)
+        );
+        assert_eq!(store.sequences.len(), 1);
+
+        reset_seq_store(&mut store);
+        store
+            .store_seq_only(0, REPCODE1_TO_OFFBASE, 65_539)
+            .unwrap();
+        assert_eq!(store.sequence_length(0).unwrap().match_length, 65_539);
+        assert!(store.literals.is_empty());
+    }
+
+    #[test]
+    fn literal_copy_appends_an_unpadded_tail_without_touching_existing_bytes() {
+        let source = b"ignored\0\xff!";
+        let mut literals = b"prefix".to_vec();
+        safecopy_literals(&mut literals, &source[7..]);
+        safecopy_literals(&mut literals, &source[source.len()..]);
+        assert_eq!(literals, b"prefix\0\xff!");
+    }
+
+    #[test]
+    fn sequence_store_accepts_the_inclusive_literal_bound_only_without_a_block() {
+        let mut store = SequenceStore {
+            max_sequences: 1,
+            max_literals: MAX_BLOCK_SIZE,
+            ..SequenceStore::default()
+        };
+        let literals = vec![b'a'; MAX_BLOCK_SIZE];
+        assert_eq!(
+            store.store_seq(&literals, REPCODE1_TO_OFFBASE, MIN_MATCH as usize),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert!(store.sequences.is_empty());
+        assert!(store.literals.is_empty());
+
+        store
+            .store_seq_only(MAX_BLOCK_SIZE, REPCODE1_TO_OFFBASE, MIN_MATCH as usize)
+            .unwrap();
+        assert_eq!(store.long_length, LongLength::Literal(0));
+        assert_eq!(store.sequences[0].literal_length, MAX_BLOCK_SIZE as u16);
+    }
+
+    #[test]
+    fn zero_literals_shift_the_repeat_code_history() {
+        let reps = [10, 20, 30];
+        assert_eq!(new_rep(reps, REPCODE1_TO_OFFBASE, false), reps);
+        assert_eq!(new_rep(reps, REPCODE1_TO_OFFBASE, true), [20, 10, 30]);
+        assert_eq!(new_rep(reps, REPCODE2_TO_OFFBASE, true), [30, 10, 20]);
+        assert_eq!(new_rep(reps, REPCODE3_TO_OFFBASE, true), [9, 10, 20]);
+        assert_eq!(new_rep(reps, offset_to_offbase(4), true), [4, 10, 20]);
+    }
+
+    #[test]
+    fn match_counts_stop_at_the_first_difference_across_segments() {
+        assert_eq!(count(b"0123456789abcdefgh", b"0123456789Abcdefgh"), 10);
+        assert_eq!(count_2segments(b"hello world", b"hello", b" worm"), 9);
+        assert_eq!(count_2segments(b"hell", b"hello", b" world"), 4);
+        assert_eq!(count_2segments(b"hello", b"helm", b"lo"), 3);
+        assert_eq!(select_addr(5, 5, "prefix", "backup"), "prefix");
+        assert_eq!(select_addr(4, 5, "prefix", "backup"), "backup");
+    }
+
+    #[test]
+    fn scalar_match_hashes_use_little_endian_keys_and_width_specific_salts() {
+        let key = b"12345678";
+        let salt = 0x0123_4567_89AB_CDEF;
+        assert_eq!(hash3_bytes(key, 12), 2800);
+        assert_eq!(hash3_bytes_salted(key, 12, salt as u32), 618);
+        assert_eq!(
+            (3..=8)
+                .map(|len| hash_bytes(key, 12, len))
+                .collect::<Vec<_>>(),
+            [1290, 1290, 962, 3634, 1459, 2658]
+        );
+        assert_eq!(
+            (4..=8)
+                .map(|len| hash_bytes_salted(key, 12, len, salt))
+                .collect::<Vec<_>>(),
+            [3472, 976, 3616, 1441, 2672]
+        );
+        let mut table = [0; 4];
+        write_tagged_index(&mut table, 0x2_A7, 0x12_3456);
+        assert_eq!(table[2], 0x1234_56A7);
+        assert!(compare_packed_tags(table[2] as usize, 0x2_A7));
+        assert!(!compare_packed_tags(table[2] as usize, 0x2_A8));
+    }
+
+    #[test]
+    fn rolling_hash_extension_and_rotation_match_full_computation() {
+        let bytes = b"rolling window";
+        let hash = rolling_hash_compute(&bytes[..bytes.len() - 1]);
+        assert_eq!(
+            rolling_hash_append(rolling_hash_compute(b"rolling"), b" window"),
+            rolling_hash_compute(bytes)
+        );
+        assert_eq!(
+            rolling_hash_rotate(
+                hash,
+                bytes[0],
+                bytes[bytes.len() - 1],
+                rolling_hash_prime_power((bytes.len() - 1) as u32)
+            ),
+            rolling_hash_compute(&bytes[1..])
+        );
+    }
+
+    #[test]
+    fn window_keeps_valid_history_across_discontinuity_overlap_and_expiration() {
+        let mut window = Window::default();
+        assert!(window.is_empty());
+        assert_eq!(window.update(b"", false, None), Ok(true));
+        assert_eq!(window.update(b"abcdefghij", false, None), Ok(false));
+        assert_eq!(window.update(b"kl", true, None), Ok(true));
+        assert_eq!(window.update(b"mnop", false, Some(3..7)), Ok(false));
+        assert!(window.has_ext_dict());
+        assert_eq!(window.external_dictionary, b"fghijkl");
+        assert_eq!((window.low_limit, window.dictionary_limit), (7, 14));
+        assert!(!index_overlap_check(14, 11));
+        assert!(index_overlap_check(14, 14));
+
+        let mut loaded = Some(14);
+        window.enforce_max_distance(18, 8, &mut loaded, None);
+        assert_eq!(loaded, Some(14));
+        assert_eq!(window.update(b"qrstuvwx", true, None), Ok(true));
+        window.enforce_max_distance(26, 8, &mut loaded, None);
+        assert_eq!(loaded, None);
+        assert!(!window.has_ext_dict());
+        assert_eq!(window.prefix, b"qrstuvwx");
+        assert_eq!((window.low_limit, window.dictionary_limit), (18, 18));
+    }
+
+    #[test]
+    fn overflow_correction_preserves_the_cycle_and_history_distances() {
+        let current = (CURRENT_MAX + 64) & !15;
+        let mut window = Window {
+            prefix: b"next".to_vec(),
+            external_dictionary: b"previous".to_vec(),
+            next_index: u64::from(current + 4),
+            dictionary_limit: current,
+            low_limit: current - 8,
+            overflow_corrections: 0,
+        };
+        assert!(!window.can_overflow_correct(4, 32, Some(24), 56));
+        assert!(window.can_overflow_correct(4, 32, Some(24), 57));
+        assert!(!window.need_overflow_correction(4, 32, None, 57, CURRENT_MAX));
+        assert!(window.need_overflow_correction(4, 32, None, current, current + 4));
+        let correction = window.correct_overflow(4, 32, current);
+        assert_eq!(correction, current - 48);
+        assert_eq!(
+            (window.low_limit, window.dictionary_limit, window.next_index),
+            (40, 48, 52)
+        );
+        assert_eq!(window.external_dictionary, b"previous");
+        assert_eq!(window.prefix, b"next");
+    }
+
+    #[test]
+    fn window_registers_a_wide_segment_end_before_blockwise_correction() {
+        let current = CURRENT_MAX;
+        let mut window = Window {
+            prefix: b"prefix".to_vec(),
+            next_index: u64::from(u32::MAX) - 1,
+            dictionary_limit: current - 8,
+            low_limit: current - 8,
+            ..Window::default()
+        };
+
+        assert_eq!(window.update(b"next", true, None), Ok(true));
+        let end = u64::from(u32::MAX) + 3;
+        assert_eq!(window.next_index, end);
+        assert!(!window.need_overflow_correction(4, 32, None, current - 4, current));
+        assert!(window.need_overflow_correction(4, 32, None, current, current + 4));
+
+        let correction = window.correct_overflow(4, 32, current);
+        assert_eq!(window.next_index, end - u64::from(correction));
+        assert_eq!(window.prefix, b"prefixnext");
+
+        let rebased_end = u32::try_from(window.next_index).unwrap();
+        assert_eq!(window.update(b"new", false, None), Ok(false));
+        assert_eq!(window.dictionary_limit, rebased_end);
+        assert_eq!(window.external_dictionary, b"prefixnext");
+    }
+}
+
+#[cfg(test)]
+mod context_parameter_tests {
+    use super::*;
+
+    fn encoder_for_option_tests() -> Encoder {
+        // The frame encoder's constructor is owned by a later migration task.
+        Encoder {
+            options: EncoderOptions::default(),
+            _producer: None,
+            stage: CompressionStage::Created,
+            parameters_changed: false,
+            tuning: ContextTuning {
+                force_window: false,
+                dictionary_attachment: DictionaryAttachPolicy::Auto,
+                input_buffer_mode: BufferMode::Buffered,
+                output_buffer_mode: BufferMode::Buffered,
+                post_block_splitter: ParameterSwitch::Auto,
+                max_block_size: None,
+                deterministic_ref_prefix: false,
+                prefetch_dictionary_tables: ParameterSwitch::Auto,
+                search_for_external_repcodes: ParameterSwitch::Auto,
+            },
+            applied_parameters: None,
+            dictionary_id: 0,
+            dictionary_content_size: 0,
+            workspace: workspace::Workspace::default(),
+            allocation_policy: workspace::AllocationPolicy::default(),
+            block_size_max: MAX_BLOCK_SIZE,
+            pledged_size: None,
+            consumed_size: 0,
+            produced_size: 0,
+            checksum: Xxh64::new(0),
+            worker_pool: None,
+            sequence_collector: None,
+            first_block: true,
+            initialized: false,
+            sequence_store: SequenceStore::default(),
+            ldm_state: None,
+            ldm_sequences: EMPTY_RAW_SEQUENCE_STORE,
+            external_sequences: EMPTY_RAW_SEQUENCE_STORE,
+            block_state: None,
+            entropy_scratch: Vec::new(),
+            presplit_scratch: None,
+            buffering_policy: BufferingPolicy::Direct,
+            input_buffer: Vec::new(),
+            input_to_compress: 0,
+            input_target: 0,
+            output_buffer: Vec::new(),
+            output_flushed: 0,
+            stream_stage: StreamStage::Init,
+            frame_ended: false,
+            expected_input: None,
+            stable_input_not_consumed: 0,
+            expected_output_remaining: None,
+            local_dictionary: None,
+            prepared_dictionary: None,
+            prefix_dictionary: None,
+            mt_context: None,
+            block_split_context: None,
+            producer_output: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bulk_options_preserve_auto_and_normalize_requested_values() {
+        use EncoderParameter::*;
+
+        let mut encoder = encoder_for_option_tests();
+        let mut options = EncoderOptions {
+            level: 0,
+            source_size_hint: Some(0),
+            target_compressed_block_size: Some(0),
+            ..EncoderOptions::default()
+        };
+        options.search.window_log = Some(0);
+        options.workers.job_size = Some(0);
+        options.workers.overlap_log = Some(0);
+        encoder.set_options(options).unwrap();
+        assert_eq!(*encoder.options(), EncoderOptions::default());
+
+        options.level = i32::MIN;
+        options.source_size_hint = Some(i32::MAX as u64);
+        options.target_compressed_block_size = Some(1);
+        options.workers.workers = usize::MAX;
+        options.workers.job_size = Some(1);
+        options.workers.overlap_log = Some(u32::MAX);
+        encoder.set_options(options).unwrap();
+        assert_eq!(
+            encoder.get_parameter(CompressionLevel),
+            MIN_COMPRESSION_LEVEL
+        );
+        assert_eq!(encoder.get_parameter(SourceSizeHint), i32::MAX);
+        assert_eq!(encoder.get_parameter(TargetCompressedBlockSize), 1340);
+        assert_eq!(
+            encoder.get_parameter(Workers),
+            *parameter_bounds(Workers).end()
+        );
+        assert_eq!(encoder.get_parameter(JobSize), 512 * 1024);
+        assert_eq!(encoder.get_parameter(OverlapLog), 9);
+
+        options.workers.job_size = Some(usize::MAX);
+        encoder.set_options(options).unwrap();
+        assert_eq!(
+            encoder.get_parameter(JobSize),
+            *parameter_bounds(JobSize).end()
+        );
+    }
+
+    #[test]
+    fn bulk_options_reject_invalid_values_without_replacing_current_options() {
+        let mut encoder = encoder_for_option_tests();
+        let initial = *encoder.options();
+        let mut bad_window = initial;
+        bad_window.search.window_log = Some(1);
+        for invalid in [
+            bad_window,
+            EncoderOptions {
+                source_size_hint: Some(1 << 32),
+                ..initial
+            },
+            EncoderOptions {
+                target_compressed_block_size: Some(MAX_BLOCK_SIZE + 1),
+                ..initial
+            },
+        ] {
+            let options = EncoderOptions {
+                level: 9,
+                ..invalid
+            };
+            assert_eq!(
+                encoder.set_options(options),
+                Err(CodecError::ParameterOutOfBounds)
+            );
+            assert_eq!(*encoder.options(), initial);
+        }
+    }
+
+    #[test]
+    fn pledge_distinguishes_empty_from_unknown_and_cannot_change_midstream() {
+        let mut encoder = encoder_for_option_tests();
+        for (requested, expected) in [
+            (Some(0), Some(0)),
+            (Some(u64::MAX - 1), Some(u64::MAX - 1)),
+            (Some(u64::MAX), None),
+            (Some(17), Some(17)),
+            (None, None),
+        ] {
+            encoder.set_pledged_size(requested).unwrap();
+            assert_eq!(encoder.pledged_size, expected);
+        }
+
+        encoder.set_pledged_size(Some(17)).unwrap();
+        encoder.stream_stage = StreamStage::Load;
+        assert_eq!(encoder.set_pledged_size(None), Err(CodecError::WrongStage));
+        assert_eq!(encoder.pledged_size, Some(17));
+    }
+
+    #[test]
+    fn bulk_options_cannot_replace_requested_settings_during_a_flush() {
+        let mut encoder = encoder_for_option_tests();
+        let initial = EncoderOptions {
+            level: 9,
+            ..EncoderOptions::default()
+        };
+        encoder.set_options(initial).unwrap();
+        encoder.stream_stage = StreamStage::Flush;
+        assert_eq!(
+            encoder.set_options(EncoderOptions::default()),
+            Err(CodecError::WrongStage)
+        );
+        assert_eq!(encoder.get_parameter(EncoderParameter::CompressionLevel), 9);
+    }
+
+    #[test]
+    fn requested_bounds_distinguish_rejection_from_clamping() {
+        assert_eq!(
+            check_encoder_bounds(EncoderParameter::WindowLog, 0),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+        assert_eq!(
+            check_encoder_bounds(EncoderParameter::WindowLog, 10),
+            Ok(())
+        );
+        assert_eq!(
+            clamp_typed_parameter(EncoderParameter::WindowLog, u32::MAX),
+            10
+        );
+        assert_eq!(
+            clamp_parameter(EncoderParameter::CompressionLevel, i32::MIN),
+            MIN_COMPRESSION_LEVEL
+        );
+        assert_eq!(
+            clamp_parameter(EncoderParameter::CompressionLevel, i32::MAX),
+            MAX_COMPRESSION_LEVEL
+        );
+        assert!(is_update_authorized(EncoderParameter::HashLog));
+        assert!(is_update_authorized(EncoderParameter::BlockSplitterLevel));
+        assert!(!is_update_authorized(EncoderParameter::WindowLog));
+        assert!(!is_update_authorized(EncoderParameter::Workers));
+    }
+
+    #[test]
+    fn parameter_queries_preserve_requested_and_automatic_settings() {
+        let mut options = EncoderOptions {
+            level: -5,
+            ..EncoderOptions::default()
+        };
+        options.frame.write_dictionary_id = false;
+        options.workers.workers = 4;
+        options.workers.job_size = Some(512 * 1024);
+        let tuning = ContextTuning {
+            force_window: false,
+            dictionary_attachment: DictionaryAttachPolicy::Reload,
+            input_buffer_mode: BufferMode::Stable,
+            output_buffer_mode: BufferMode::Buffered,
+            post_block_splitter: ParameterSwitch::Auto,
+            max_block_size: None,
+            deterministic_ref_prefix: false,
+            prefetch_dictionary_tables: ParameterSwitch::Disable,
+            search_for_external_repcodes: ParameterSwitch::Auto,
+        };
+        for (parameter, expected) in [
+            (EncoderParameter::CompressionLevel, -5),
+            (EncoderParameter::WindowLog, 0),
+            (EncoderParameter::DictionaryIdFlag, 0),
+            (EncoderParameter::Workers, 4),
+            (EncoderParameter::JobSize, 512 * 1024),
+            (EncoderParameter::DictionaryAttachment, 3),
+            (EncoderParameter::StableInput, 1),
+            (EncoderParameter::StableOutput, 0),
+            (EncoderParameter::MaxBlockSize, 0),
+            (EncoderParameter::PrefetchDictionaryTables, 2),
+        ] {
+            assert_eq!(
+                get_context_parameter(&options, &tuning, parameter),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn table_log_adjustments_account_for_dictionary_and_tree_slots() {
+        assert_eq!(dict_and_window_log(12, 3500, 0), 12);
+        assert_eq!(dict_and_window_log(12, 3000, 1024), 12);
+        assert_eq!(dict_and_window_log(12, 3500, 1024), 13);
+        let max_log = *CompressionParameters::WINDOW_LOG_RANGE.end();
+        assert_eq!(dict_and_window_log(max_log, 1, 1u64 << max_log), max_log);
+        assert_eq!(cycle_log(16, Strategy::Lazy2), 16);
+        assert_eq!(cycle_log(16, Strategy::BtLazy2), 15);
+    }
+
+    #[test]
+    fn search_overrides_do_not_replace_unset_or_zero_fields() {
+        let mut parameters = CompressionParameters::for_level(-5, None, 0);
+        let expected = CompressionParameters {
+            hash_log: 17,
+            strategy: Strategy::DoubleFast,
+            ..parameters
+        };
+        override_compression_parameters(
+            &mut parameters,
+            SearchOverrides {
+                hash_log: Some(17),
+                target_length: Some(0),
+                strategy: Some(Strategy::DoubleFast),
+                ..SearchOverrides::default()
+            },
+        );
+        assert_equal_compression_parameters(parameters, expected);
+        assert_eq!(parameters, expected);
+    }
+
+    #[test]
+    fn block_reset_invalidates_prior_entropy_and_restores_repeat_offsets() {
+        let mut block = CompressedBlockState {
+            repeat_offsets: [2, 3, 5],
+            ..CompressedBlockState::default()
+        };
+        block.entropy.fse.offset = FseEncodingTable::Valid(fse::EncodeTable::rle(1));
+        reset_compressed_block_state(&mut block);
+        assert_eq!(block.repeat_offsets, INITIAL_REPEAT_OFFSETS);
+        assert!(matches!(block.entropy.fse.offset, FseEncodingTable::Empty));
+    }
+
+    #[test]
+    fn match_reset_keeps_table_storage_but_excludes_old_history() {
+        let mut state = MatchState {
+            window: Window {
+                next_index: 16,
+                ..Window::default()
+            },
+            loaded_dictionary_end: Some(12),
+            next_to_update: 15,
+            hash_log3: 0,
+            row_hash_log: 0,
+            tags: vec![],
+            hash_cache: [0; ROW_HASH_CACHE_SIZE],
+            hash_salt: 0x0123_4567_89AB_CDEF,
+            hash_salt_entropy: 0xFEDC_BA98,
+            hash_table: vec![12],
+            hash_table3: vec![],
+            chain_table: vec![],
+            force_non_contiguous: false,
+            dedicated_dictionary_search: false,
+            optimal: None,
+            dictionary_match_state: None,
+            parameters: CompressionParameters::for_level(3, None, 0),
+            ldm_sequences: None,
+            prefetch_dictionary_tables: false,
+            lazy_skipping: false,
+        };
+        invalidate_match_state(&mut state);
+        assert_eq!(state.window.low_limit, 16);
+        assert_eq!(state.window.dictionary_limit, 16);
+        assert_eq!(state.next_to_update, 16);
+        assert_eq!(state.loaded_dictionary_end, None);
+        assert_eq!(state.hash_table, [12]);
+        advance_hash_salt(&mut state);
+        assert_eq!(state.hash_salt, 0xA777_2B29_19C4_0B1C);
+    }
+}
 
 #[cfg(test)]
 mod sequence_store_tests {

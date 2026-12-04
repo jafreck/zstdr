@@ -1,14 +1,20 @@
 //! Modern and skippable frames, with standard-format dispatch to the v0.5-v0.7 readers.
 
-use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
+use std::{mem::size_of, ops::Range, sync::Arc};
 
-use zstd_core::{fse, huffman, xxhash::Xxh64};
+use zstd_core::{
+    bytes::ByteReader,
+    fse, huffman,
+    xxhash::{xxh64, Xxh64},
+};
 pub use zstd_legacy::LegacyVersion;
 
 use crate::wire::{
     BlockHeader, BlockType, FrameFormat, FrameHeader, HeaderProbe, SequenceAlphabet,
-    BLOCK_HEADER_SIZE, DICTIONARY_MAGIC, INITIAL_REPEAT_OFFSETS, MAX_BLOCK_SIZE,
-    MAX_FRAME_HEADER_SIZE, MIN_WINDOW_LOG, REPEAT_OFFSET_COUNT,
+    BLOCK_HEADER_SIZE, DICTIONARY_ID_FIELD_SIZES, DICTIONARY_MAGIC, FRAME_CHECKSUM_SIZE,
+    FRAME_CONTENT_SIZE_FIELD_SIZES, FRAME_MAGIC, FRAME_MAGIC_SIZE, INITIAL_REPEAT_OFFSETS,
+    MAX_BLOCK_SIZE, MAX_FRAME_HEADER_SIZE, MIN_WINDOW_LOG, REPEAT_OFFSET_COUNT,
+    SKIPPABLE_MAGIC_MASK, SKIPPABLE_MAGIC_START,
 };
 use crate::{
     CodecError, DecodeStatus, DecompressionDictionary, DictionaryContentType, ResetDirective,
@@ -134,7 +140,97 @@ pub(crate) fn dictionary_id(dict: &[u8]) -> u32 {
         .map_or(0, u32::from_le_bytes)
 }
 
-#[derive(Debug, Default)]
+const DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT: usize = 4;
+const DDICT_HASHSET_MAX_LOAD_FACTOR_SIZE_MULT: usize = 3;
+const DDICT_HASHSET_TABLE_BASE_SIZE: usize = 64;
+const DDICT_HASHSET_RESIZE_FACTOR: usize = 2;
+
+#[derive(Clone, Debug)]
+struct DDictHashSet {
+    slots: Vec<Option<Arc<DecompressionDictionary>>>,
+    count: usize,
+}
+
+impl DDictHashSet {
+    fn new() -> Result<Self> {
+        Self::with_table_size(DDICT_HASHSET_TABLE_BASE_SIZE)
+    }
+
+    fn with_table_size(size: usize) -> Result<Self> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(size)?;
+        slots.resize_with(size, || None);
+        Ok(Self { slots, count: 0 })
+    }
+
+    fn index(&self, id: u32) -> usize {
+        xxh64(&id.to_ne_bytes(), 0) as usize & (self.slots.len() - 1)
+    }
+
+    fn emplace(&mut self, dictionary: Arc<DecompressionDictionary>) -> Result<()> {
+        if self.count == self.slots.len() {
+            return Err(CodecError::Generic);
+        }
+        let id = dictionary.id();
+        let mask = self.slots.len() - 1;
+        let mut index = self.index(id);
+        loop {
+            match &self.slots[index] {
+                None => {
+                    self.slots[index] = Some(dictionary);
+                    self.count += 1;
+                    return Ok(());
+                }
+                Some(existing) if existing.id() == id => {
+                    self.slots[index] = Some(dictionary);
+                    return Ok(());
+                }
+                Some(_) => index = (index + 1) & mask,
+            }
+        }
+    }
+
+    fn expand(&mut self) -> Result<()> {
+        let size = self
+            .slots
+            .len()
+            .checked_mul(DDICT_HASHSET_RESIZE_FACTOR)
+            .ok_or(CodecError::AllocationFailed)?;
+        let mut expanded = Self::with_table_size(size)?;
+        for dictionary in self.slots.iter().flatten() {
+            expanded.emplace(Arc::clone(dictionary))?;
+        }
+        *self = expanded;
+        Ok(())
+    }
+
+    fn get(&self, id: u32) -> Option<&Arc<DecompressionDictionary>> {
+        let mask = self.slots.len() - 1;
+        let mut index = self.index(id);
+        for _ in 0..self.slots.len() {
+            let dictionary = self.slots[index].as_ref()?;
+            // The reference treats a zero ID as the probe terminator.
+            if dictionary.id() == id || dictionary.id() == 0 {
+                return Some(dictionary);
+            }
+            index = (index + 1) & mask;
+        }
+        None
+    }
+
+    fn add(&mut self, dictionary: Arc<DecompressionDictionary>) -> Result<()> {
+        // Integer division in the reference precedes the final multiplication.
+        if self.count * DDICT_HASHSET_MAX_LOAD_FACTOR_COUNT_MULT / self.slots.len()
+            * DDICT_HASHSET_MAX_LOAD_FACTOR_SIZE_MULT
+            != 0
+        {
+            self.expand()?;
+        }
+        self.emplace(dictionary)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 enum DecodeStage {
     #[default]
     GetFrameHeaderSize,
@@ -147,7 +243,7 @@ enum DecodeStage {
     SkipFrame,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum StreamStage {
     #[default]
     Init,
@@ -157,7 +253,7 @@ enum StreamStage {
     Flush,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum DictionaryUse {
     #[default]
     None,
@@ -165,13 +261,28 @@ enum DictionaryUse {
     Once(Arc<DecompressionDictionary>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+enum HistoryBuffer {
+    Output(Arc<()>),
+    Dictionary(Arc<[u8]>),
+}
+
+#[derive(Clone, Debug)]
 struct HistorySegment {
-    buffer_id: Arc<()>,
+    buffer: HistoryBuffer,
     bytes: Range<usize>,
 }
 
-#[derive(Debug, Default)]
+impl HistorySegment {
+    fn dictionary_bytes(&self) -> Option<&[u8]> {
+        match &self.buffer {
+            HistoryBuffer::Dictionary(bytes) => Some(&bytes[self.bytes.clone()]),
+            HistoryBuffer::Output(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct History {
     prefix: Option<HistorySegment>,
     external: Option<HistorySegment>,
@@ -182,22 +293,32 @@ impl History {
     fn check_continuity(&mut self, buffer_id: &Arc<()>, start: usize, capacity: usize) {
         if capacity == 0
             || self.prefix.as_ref().is_some_and(|prefix| {
-                Arc::ptr_eq(&prefix.buffer_id, buffer_id) && prefix.bytes.end == start
+                matches!(&prefix.buffer, HistoryBuffer::Output(id) if Arc::ptr_eq(id, buffer_id))
+                    && prefix.bytes.end == start
             })
         {
             return;
         }
         self.external = self.prefix.replace(HistorySegment {
-            buffer_id: Arc::clone(buffer_id),
+            buffer: HistoryBuffer::Output(Arc::clone(buffer_id)),
             bytes: start..start,
+        });
+    }
+
+    fn ref_dict_content(&mut self, dictionary: Arc<[u8]>, start: usize) {
+        let bytes = start..dictionary.len();
+        self.external = self.prefix.replace(HistorySegment {
+            buffer: HistoryBuffer::Dictionary(dictionary),
+            bytes,
         });
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct FrameState {
     entropy: EntropyTables,
     history: History,
+    dictionary_id: u32,
     stage: DecodeStage,
     expected: usize,
     header: Option<FrameHeader>,
@@ -210,6 +331,32 @@ struct FrameState {
     // Scalar decoding uses one owned literal buffer instead of an output-tail
     // or split allocation. The block decoder bounds it by the block limit.
     literals: Vec<u8>,
+}
+
+impl FrameState {
+    fn begin(&mut self, format: FrameFormat) {
+        let mut literals = std::mem::take(&mut self.literals);
+        literals.clear();
+        *self = Self {
+            expected: starting_input_length(format),
+            literals,
+            ..Self::default()
+        };
+    }
+
+    fn insert_dictionary(&mut self, dictionary: Arc<[u8]>) -> Result<()> {
+        let history_start =
+            if dictionary.len() >= 8 && dictionary.starts_with(&DICTIONARY_MAGIC.to_le_bytes()) {
+                self.dictionary_id = dictionary_id(&dictionary);
+                let (entropy, history_start) = load_decompression_entropy(&dictionary)?;
+                self.entropy = entropy;
+                history_start
+            } else {
+                0
+            };
+        self.history.ref_dict_content(dictionary, history_start);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -233,14 +380,139 @@ pub enum FrameKind {
     Legacy(LegacyVersion),
 }
 
+const SKIPPABLE_HEADER_SIZE: usize = FRAME_MAGIC_SIZE + size_of::<u32>();
+
+fn skippable_variant(magic: u32) -> Option<u8> {
+    (magic & SKIPPABLE_MAGIC_MASK == SKIPPABLE_MAGIC_START)
+        .then_some((magic & !SKIPPABLE_MAGIC_MASK) as u8)
+}
+
 /// Recognizes the four-byte magic only. A shorter or unknown prefix returns `None`.
-pub fn identify_frame(_src: &[u8]) -> Option<FrameKind> {
-    todo!()
+pub fn identify_frame(src: &[u8]) -> Option<FrameKind> {
+    let magic = u32::from_le_bytes(*src.first_chunk()?);
+    if magic == FRAME_MAGIC {
+        Some(FrameKind::Standard)
+    } else if let Some(variant) = skippable_variant(magic) {
+        Some(FrameKind::Skippable { variant })
+    } else {
+        zstd_legacy::detect_version(src).map(FrameKind::Legacy)
+    }
+}
+
+pub fn is_skippable_frame(src: &[u8]) -> bool {
+    matches!(identify_frame(src), Some(FrameKind::Skippable { .. }))
+}
+
+fn starting_input_length(format: FrameFormat) -> usize {
+    match format {
+        FrameFormat::Standard => FRAME_MAGIC_SIZE + 1,
+        FrameFormat::Magicless => 1,
+    }
+}
+
+fn frame_header_size_internal(src: &[u8], format: FrameFormat) -> Result<usize> {
+    let prefix_size = starting_input_length(format);
+    let descriptor = *src
+        .get(prefix_size - 1)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let single_segment = descriptor & 0x20 != 0;
+    let content_code = usize::from(descriptor >> 6);
+    Ok(prefix_size
+        + usize::from(!single_segment)
+        + DICTIONARY_ID_FIELD_SIZES[usize::from(descriptor & 3)]
+        + FRAME_CONTENT_SIZE_FIELD_SIZES[content_code]
+        + usize::from(single_segment && content_code == 0))
+}
+
+/// Computes the standard header width from its descriptor, without probing the magic.
+pub fn frame_header_size(src: &[u8]) -> Result<usize> {
+    frame_header_size_internal(src, FrameFormat::Standard)
 }
 
 /// Probes a modern or skippable header. NeedMore is a total input size, not a delta.
-pub fn probe_header(_src: &[u8], _format: FrameFormat) -> Result<HeaderProbe> {
-    todo!()
+pub fn probe_header(src: &[u8], format: FrameFormat) -> Result<HeaderProbe> {
+    let prefix_size = starting_input_length(format);
+    if src.len() < prefix_size {
+        if format == FrameFormat::Standard && !FRAME_MAGIC.to_le_bytes().starts_with(src) {
+            let mut magic = SKIPPABLE_MAGIC_START.to_le_bytes();
+            magic[..src.len()].copy_from_slice(src);
+            if skippable_variant(u32::from_le_bytes(magic)).is_none() {
+                return Err(CodecError::UnknownPrefix);
+            }
+        }
+        return Ok(HeaderProbe::NeedMore {
+            required: prefix_size,
+        });
+    }
+
+    if format == FrameFormat::Standard {
+        let mut reader = ByteReader::new(src);
+        let magic = u32::from_le_bytes(reader.read_array()?);
+        if magic != FRAME_MAGIC {
+            let variant = skippable_variant(magic).ok_or(CodecError::UnknownPrefix)?;
+            if src.len() < SKIPPABLE_HEADER_SIZE {
+                return Ok(HeaderProbe::NeedMore {
+                    required: SKIPPABLE_HEADER_SIZE,
+                });
+            }
+            return Ok(HeaderProbe::Complete(FrameHeader::Skippable {
+                variant,
+                payload_size: u32::from_le_bytes(reader.read_array()?),
+            }));
+        }
+    }
+
+    let header_size = frame_header_size_internal(src, format)?;
+    if src.len() < header_size {
+        return Ok(HeaderProbe::NeedMore {
+            required: header_size,
+        });
+    }
+
+    let descriptor = src[prefix_size - 1];
+    if descriptor & 0x08 != 0 {
+        return Err(CodecError::UnsupportedFrameParameter);
+    }
+    let mut fields = ByteReader::new(&src[prefix_size..header_size]);
+    let single_segment = descriptor & 0x20 != 0;
+    let window_size = if single_segment {
+        None
+    } else {
+        let [window] = fields.read_array()?;
+        let window_log = (window >> 3) + MIN_WINDOW_LOG;
+        if i32::from(window_log) > MAX_WINDOW_LOG {
+            return Err(CodecError::WindowTooLarge);
+        }
+        let base = 1u64 << window_log;
+        Some(base + (base >> 3) * u64::from(window & 7))
+    };
+
+    let dictionary_id = match descriptor & 3 {
+        0 => 0,
+        1 => u32::from(u8::from_le_bytes(fields.read_array()?)),
+        2 => u32::from(u16::from_le_bytes(fields.read_array()?)),
+        _ => u32::from_le_bytes(fields.read_array()?),
+    };
+    let content_size = match descriptor >> 6 {
+        0 if single_segment => Some(u64::from(u8::from_le_bytes(fields.read_array()?))),
+        0 => None,
+        1 => Some(256 + u64::from(u16::from_le_bytes(fields.read_array()?))),
+        2 => Some(u64::from(u32::from_le_bytes(fields.read_array()?))),
+        _ => Some(u64::from_le_bytes(fields.read_array()?)),
+    };
+    let window_size = window_size
+        .or(content_size)
+        .ok_or(CodecError::CorruptionDetected)?;
+
+    Ok(HeaderProbe::Complete(FrameHeader::Standard {
+        // The reference also treats the all-ones value as unknown when it is on the wire.
+        content_size: content_size.filter(|&size| size != u64::MAX),
+        window_size,
+        block_size_max: window_size.min(MAX_BLOCK_SIZE as u64) as usize,
+        header_size,
+        dictionary_id,
+        checksum: descriptor & 4 != 0,
+    }))
 }
 
 pub fn block_header(_src: &[u8]) -> Result<BlockHeader> {
@@ -248,13 +520,100 @@ pub fn block_header(_src: &[u8]) -> Result<BlockHeader> {
 }
 
 /// Inspects the first frame; a skippable frame produces `Some(0)`.
-pub fn frame_content_size(_src: &[u8]) -> Result<Option<u64>> {
-    todo!()
+pub fn frame_content_size(src: &[u8]) -> Result<Option<u64>> {
+    let size = if zstd_legacy::detect_version(src).is_some() {
+        // The size-only legacy API maps incomplete or invalid headers and zero to unknown.
+        match zstd_legacy::frame_content_size(src) {
+            Ok(size) => size.filter(|&size| size != 0 && size != u64::MAX),
+            Err(
+                CodecError::WrongSourceSize
+                | CodecError::UnknownPrefix
+                | CodecError::UnsupportedFrameParameter
+                | CodecError::WindowTooLarge,
+            ) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        match probe_header(src, FrameFormat::Standard)? {
+            HeaderProbe::Complete(FrameHeader::Standard { content_size, .. }) => content_size,
+            HeaderProbe::Complete(FrameHeader::Skippable { .. }) => Some(0),
+            HeaderProbe::NeedMore { .. } => return Err(CodecError::WrongSourceSize),
+        }
+    };
+    if size == Some(u64::MAX - 1) {
+        return Err(CodecError::WrongSourceSize);
+    }
+    Ok(size)
+}
+
+#[derive(Debug)]
+struct FrameSizeInfo {
+    compressed_size: usize,
+    decompressed_bound: u64,
+    block_count: usize,
+}
+
+fn frame_size_info(src: &[u8], format: FrameFormat) -> Result<FrameSizeInfo> {
+    if format == FrameFormat::Standard && zstd_legacy::detect_version(src).is_some() {
+        let legacy = zstd_legacy::frame_size_info(src)?;
+        return Ok(FrameSizeInfo {
+            compressed_size: legacy.compressed_size,
+            decompressed_bound: legacy.decompressed_bound,
+            block_count: legacy.block_count,
+        });
+    }
+
+    let (header_size, content_size, block_size_max, checksum) = match probe_header(src, format)? {
+        HeaderProbe::NeedMore { .. } => return Err(CodecError::WrongSourceSize),
+        HeaderProbe::Complete(FrameHeader::Skippable { .. }) => {
+            return Ok(FrameSizeInfo {
+                compressed_size: skippable_frame_size(src)?,
+                decompressed_bound: 0,
+                block_count: 0,
+            });
+        }
+        HeaderProbe::Complete(FrameHeader::Standard {
+            header_size,
+            content_size,
+            block_size_max,
+            checksum,
+            ..
+        }) => (header_size, content_size, block_size_max, checksum),
+    };
+
+    let mut remaining = &src[header_size..];
+    let mut block_count = 0;
+    loop {
+        let (header, payload_size) = block::compressed_block_size(remaining)?;
+        remaining = remaining
+            .get(BLOCK_HEADER_SIZE + payload_size..)
+            .ok_or(CodecError::WrongSourceSize)?;
+        block_count += 1;
+        if header.last {
+            break;
+        }
+    }
+    if checksum {
+        remaining = remaining
+            .get(FRAME_CHECKSUM_SIZE..)
+            .ok_or(CodecError::WrongSourceSize)?;
+    }
+
+    Ok(FrameSizeInfo {
+        compressed_size: src.len() - remaining.len(),
+        decompressed_bound: content_size
+            .unwrap_or_else(|| (block_count as u64).wrapping_mul(block_size_max as u64)),
+        block_count,
+    })
+}
+
+fn frame_compressed_size_advanced(src: &[u8], format: FrameFormat) -> Result<usize> {
+    Ok(frame_size_info(src, format)?.compressed_size)
 }
 
 /// Scans the first complete frame, including any trailer. Trailing input is allowed.
-pub fn frame_compressed_size(_src: &[u8]) -> Result<usize> {
-    todo!()
+pub fn frame_compressed_size(src: &[u8]) -> Result<usize> {
+    frame_compressed_size_advanced(src, FrameFormat::Standard)
 }
 
 /// Total declared size of a series of frames; `None` if a size is unknown.
@@ -268,8 +627,31 @@ pub fn decompress_bound(_src: &[u8]) -> Result<u64> {
 }
 
 /// Returns the variant and a borrowed payload of the first complete skippable frame.
-pub fn read_skippable_frame(_src: &[u8]) -> Result<(u8, &[u8])> {
-    todo!()
+pub fn read_skippable_frame(src: &[u8]) -> Result<(u8, &[u8])> {
+    if src.len() < SKIPPABLE_HEADER_SIZE {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let magic = u32::from_le_bytes(ByteReader::new(src).read_array()?);
+    let variant = skippable_variant(magic).ok_or(CodecError::UnsupportedFrameParameter)?;
+    let size = skippable_frame_size(src).map_err(|error| match error {
+        CodecError::UnsupportedFrameParameter => CodecError::WrongSourceSize,
+        error => error,
+    })?;
+    Ok((variant, &src[SKIPPABLE_HEADER_SIZE..size]))
+}
+
+fn skippable_frame_size(src: &[u8]) -> Result<usize> {
+    let length = src
+        .get(FRAME_MAGIC_SIZE..)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let payload_size = u32::from_le_bytes(ByteReader::new(length).read_array()?);
+    let size = payload_size
+        .checked_add(SKIPPABLE_HEADER_SIZE as u32)
+        .ok_or(CodecError::UnsupportedFrameParameter)? as usize;
+    if size > src.len() {
+        return Err(CodecError::WrongSourceSize);
+    }
+    Ok(size)
 }
 
 /// Decodes the entire span of complete frames, returning the total bytes written.
@@ -300,6 +682,7 @@ impl Default for DecoderOptions {
 
 const DEFAULT_WINDOW_LOG_LIMIT: i32 = 27;
 const DEFAULT_WINDOW_SIZE_LIMIT: usize = (1 << DEFAULT_WINDOW_LOG_LIMIT) + 1;
+const NO_FORWARD_PROGRESS_MAX: usize = 16;
 const MAX_WINDOW_LOG: i32 = if usize::BITS == 32 { 30 } else { 31 };
 const MIN_MAX_BLOCK_SIZE: i32 = 1024;
 const WILDCOPY_OVERLENGTH: u64 = 32;
@@ -367,7 +750,8 @@ pub struct Decoder {
     frame: FrameState,
     stream: StreamState,
     dictionary: DictionaryUse,
-    dictionaries: HashMap<u32, Arc<DecompressionDictionary>>,
+    local_dictionary: Option<Arc<DecompressionDictionary>>,
+    dictionaries: Option<DDictHashSet>,
 }
 
 impl Decoder {
@@ -385,8 +769,116 @@ impl Decoder {
         }
     }
 
-    pub fn new(_options: DecoderOptions) -> Result<Self> {
-        todo!()
+    pub fn new(options: DecoderOptions) -> Result<Self> {
+        Self::create(options, None)
+    }
+
+    /// Bounds streaming buffer storage after accounting for the decoder itself.
+    pub fn with_workspace_limit(options: DecoderOptions, workspace_size: usize) -> Result<Self> {
+        let buffer_budget = workspace_size
+            .checked_sub(Self::estimate_size())
+            .ok_or(CodecError::WorkspaceTooSmall)?;
+        Self::create(options, Some(buffer_budget))
+    }
+
+    fn create(options: DecoderOptions, fixed_workspace: Option<usize>) -> Result<Self> {
+        let mut decoder = Self {
+            options: DecoderOptions::default(),
+            additional_parameters: AdditionalDecoderParameters::default(),
+            fixed_workspace,
+            stream_active: false,
+            _legacy: None,
+            frame: FrameState::default(),
+            stream: StreamState::default(),
+            dictionary: DictionaryUse::None,
+            local_dictionary: None,
+            dictionaries: None,
+        };
+        decoder.set_options(options)?;
+        decoder.frame.begin(options.format);
+        Ok(decoder)
+    }
+
+    pub const fn estimate_size() -> usize {
+        size_of::<Self>()
+    }
+
+    /// Counts the context, its local dictionary and the buffers it owns.
+    pub fn memory_size(&self) -> usize {
+        Self::estimate_size()
+            + self
+                .local_dictionary
+                .as_deref()
+                .map_or(0, DecompressionDictionary::memory_size)
+            + self.stream.input.capacity()
+            + self.stream.output.capacity()
+            + self.frame.literals.capacity()
+    }
+
+    fn reset_parameters(&mut self) {
+        self.options = DecoderOptions::default();
+        self.additional_parameters = AdditionalDecoderParameters::default();
+    }
+
+    fn clear_dictionary(&mut self) {
+        self.dictionary = DictionaryUse::None;
+        self.local_dictionary = None;
+    }
+
+    fn select_frame_ddict(&mut self, id: u32) {
+        if !self.options.multiple_dictionaries || matches!(self.dictionary, DictionaryUse::None) {
+            return;
+        }
+        if let Some(selected) = self
+            .dictionaries
+            .as_ref()
+            .and_then(|dictionaries| dictionaries.get(id))
+            .map(Arc::clone)
+        {
+            self.clear_dictionary();
+            self.frame.dictionary_id = id;
+            self.dictionary = DictionaryUse::Persistent(selected);
+        }
+    }
+
+    /// Copies prepared frame and dictionary state from an idle decoder.
+    ///
+    /// Replaces the destination's session while keeping its workspace, streaming
+    /// buffers, window limit, and output mode. Returns [`CodecError::WrongStage`]
+    /// if the source is streaming, or [`CodecError::UnsupportedParameter`] if
+    /// the source uses multiple dictionaries and the destination has a fixed
+    /// workspace.
+    pub fn copy_context_state_from(&mut self, source: &Self) -> Result<()> {
+        if source.stream_active {
+            return Err(CodecError::WrongStage);
+        }
+        if self.fixed_workspace.is_some() && source.options.multiple_dictionaries {
+            return Err(CodecError::UnsupportedParameter);
+        }
+        self.options = DecoderOptions {
+            max_window_size: self.options.max_window_size,
+            ..source.options
+        };
+        self.frame.literals.clear();
+        self.frame = FrameState {
+            literals: std::mem::take(&mut self.frame.literals),
+            ..source.frame.clone()
+        };
+        self.additional_parameters.disable_huffman_assembly =
+            source.additional_parameters.disable_huffman_assembly;
+        self.additional_parameters.max_block_size = source.additional_parameters.max_block_size;
+        self.stream = StreamState {
+            stage: source.stream.stage,
+            input: std::mem::take(&mut self.stream.input),
+            output: std::mem::take(&mut self.stream.output),
+            oversized_duration: self.stream.oversized_duration,
+            ..StreamState::default()
+        };
+        self.stream_active = false;
+        self.dictionary.clone_from(&source.dictionary);
+        self.local_dictionary.clone_from(&source.local_dictionary);
+        self.dictionaries.clone_from(&source.dictionaries);
+        Ok(())
     }
 
     pub fn options(&self) -> &DecoderOptions {
@@ -404,6 +896,9 @@ impl Decoder {
             .is_some_and(|size| !(min_window..=max_window).contains(&size))
         {
             return Err(CodecError::ParameterOutOfBounds);
+        }
+        if self.fixed_workspace.is_some() && options.multiple_dictionaries {
+            return Err(CodecError::UnsupportedParameter);
         }
         self.options = options;
         Ok(())
@@ -630,10 +1125,9 @@ mod decompress_internal_tests {
         );
     }
 
-    #[test]
-    fn formatted_dictionary_reads_tables_in_wire_order_and_checks_history_distances() {
+    fn formatted_dictionary(id: u32) -> (Vec<u8>, usize) {
         let mut dict = DICTIONARY_MAGIC.to_le_bytes().to_vec();
-        dict.extend_from_slice(&123u32.to_le_bytes());
+        dict.extend_from_slice(&id.to_le_bytes());
         dict.extend_from_slice(&[128, 0x10]); // Two one-bit Huffman codes.
         for log in [5, 9, 5] {
             let counts = fse::NormalizedCounts {
@@ -644,12 +1138,17 @@ mod decompress_internal_tests {
             let len = fse::write_ncount(&counts, &mut header).unwrap();
             dict.extend_from_slice(&header[..len]);
         }
-        let offsets_start = dict.len();
         for distance in [1u32, 4, 8] {
             dict.extend_from_slice(&distance.to_le_bytes());
         }
         let header_size = dict.len();
         dict.extend_from_slice(b"abcdefgh");
+        (dict, header_size)
+    }
+
+    #[test]
+    fn formatted_dictionary_reads_tables_in_wire_order_and_checks_history_distances() {
+        let (mut dict, header_size) = formatted_dictionary(123);
 
         let (tables, consumed) = load_decompression_entropy(&dict).unwrap();
         assert!(tables.huffman.is_some() && tables.sequences.is_some());
@@ -668,11 +1167,227 @@ mod decompress_internal_tests {
                 "dictionary prefix length {end}"
             );
         }
-        dict[offsets_start] = 0;
+        dict[header_size - 3 * size_of::<u32>()] = 0;
         assert!(matches!(
             load_decompression_entropy(&dict),
             Err(CodecError::CorruptedDictionary)
         ));
+    }
+
+    #[test]
+    fn direct_dictionary_insertion_seeds_the_frame_and_references_only_history() {
+        let mut frame = FrameState::default();
+        frame.begin(FrameFormat::Standard);
+        frame.insert_dictionary(Arc::from(&b"abc"[..])).unwrap();
+        assert_eq!(
+            frame.history.prefix.as_ref().unwrap().dictionary_bytes(),
+            Some(&b"abc"[..])
+        );
+        assert!(frame.entropy.huffman.is_none());
+
+        let (formatted, header_size) = formatted_dictionary(123);
+        frame
+            .insert_dictionary(Arc::from(formatted.as_slice()))
+            .unwrap();
+        assert_eq!(frame.dictionary_id, 123);
+        assert!(frame.entropy.huffman.is_some() && frame.entropy.sequences.is_some());
+        assert_eq!(
+            frame.history.prefix.as_ref().unwrap().dictionary_bytes(),
+            Some(&formatted[header_size..])
+        );
+        assert_eq!(
+            frame.history.external.as_ref().unwrap().dictionary_bytes(),
+            Some(&b"abc"[..])
+        );
+        assert_eq!(
+            frame.insert_dictionary(Arc::from(&formatted[..8])),
+            Err(CodecError::CorruptedDictionary)
+        );
+
+        frame.compressed_size = 10;
+        frame.decoded_size = 20;
+        frame.begin(FrameFormat::Magicless);
+        assert_eq!(frame.expected, 1);
+        assert_eq!(
+            (
+                frame.compressed_size,
+                frame.decoded_size,
+                frame.dictionary_id
+            ),
+            (0, 0, 0)
+        );
+        assert!(frame.history.prefix.is_none() && frame.history.external.is_none());
+        assert!(frame.entropy.huffman.is_none() && frame.entropy.sequences.is_none());
+        assert_eq!(frame.entropy.repeat_offsets, INITIAL_REPEAT_OFFSETS);
+    }
+
+    #[test]
+    fn dictionary_lookup_rehashes_collisions_and_selects_replacements() {
+        let mut table = DDictHashSet::new().unwrap();
+        let ids: Vec<_> = (1..=4096)
+            .filter(|&id| table.index(id) == table.slots.len() - 1)
+            .take(17)
+            .collect();
+        let prepare = |id| {
+            let (bytes, _) = formatted_dictionary(id);
+            Arc::new(
+                DecompressionDictionary::new(bytes.into(), DictionaryContentType::Full).unwrap(),
+            )
+        };
+        let first = prepare(ids[0]);
+        table.add(Arc::clone(&first)).unwrap();
+        for &id in &ids[1..16] {
+            table.add(prepare(id)).unwrap();
+        }
+        assert_eq!(table.slots[0].as_ref().unwrap().id(), ids[1]);
+        let replacement = prepare(ids[0]);
+        table.add(Arc::clone(&replacement)).unwrap();
+        assert_eq!(table.slots.len(), DDICT_HASHSET_TABLE_BASE_SIZE * 2);
+        assert_eq!(table.count, 16);
+        table.add(prepare(ids[16])).unwrap();
+        for id in ids {
+            assert_eq!(table.get(id).unwrap().id(), id);
+        }
+        assert!(table
+            .get(first.id())
+            .is_some_and(|dict| Arc::ptr_eq(dict, &replacement)));
+
+        let mut decoder = Decoder::new(DecoderOptions {
+            multiple_dictionaries: true,
+            ..DecoderOptions::default()
+        })
+        .unwrap();
+        decoder.dictionaries = Some(table);
+        decoder.select_frame_ddict(first.id());
+        assert!(matches!(decoder.dictionary, DictionaryUse::None));
+        decoder.dictionary = DictionaryUse::Persistent(Arc::clone(&first));
+        decoder.select_frame_ddict(u32::MAX);
+        assert!(
+            matches!(&decoder.dictionary, DictionaryUse::Persistent(dict) if Arc::ptr_eq(dict, &first))
+        );
+        decoder.select_frame_ddict(first.id());
+        assert!(
+            matches!(&decoder.dictionary, DictionaryUse::Persistent(dict) if Arc::ptr_eq(dict, &replacement))
+        );
+    }
+
+    #[test]
+    fn full_dictionary_table_rejects_emplacement_without_changing_existing_entries() {
+        let prepare = |id| {
+            let (bytes, _) = formatted_dictionary(id);
+            Arc::new(
+                DecompressionDictionary::new(bytes.into(), DictionaryContentType::Full).unwrap(),
+            )
+        };
+        let mut table = DDictHashSet::with_table_size(1).unwrap();
+        let original = prepare(123);
+        table.emplace(Arc::clone(&original)).unwrap();
+
+        assert_eq!(table.emplace(prepare(456)), Err(CodecError::Generic));
+        assert_eq!(table.emplace(prepare(123)), Err(CodecError::Generic));
+        assert!(table.get(456).is_none());
+        assert!(Arc::ptr_eq(table.get(123).unwrap(), &original));
+    }
+
+    #[test]
+    fn header_probe_reports_total_requirements_and_decodes_descriptor_fields() {
+        let mut header = FRAME_MAGIC.to_le_bytes().to_vec();
+        header.extend_from_slice(&[0x67, 0x12, 0x34, 0x56, 0x78, 0x02, 0x01]);
+        assert_eq!(frame_header_size(&header[..5]), Ok(11));
+        for end in 0..11 {
+            assert_eq!(
+                probe_header(&header[..end], FrameFormat::Standard),
+                Ok(HeaderProbe::NeedMore {
+                    required: if end < 5 { 5 } else { 11 }
+                })
+            );
+        }
+        let parsed = |header_size| {
+            Ok(HeaderProbe::Complete(FrameHeader::Standard {
+                content_size: Some(514),
+                window_size: 514,
+                block_size_max: 514,
+                header_size,
+                dictionary_id: 0x7856_3412,
+                checksum: true,
+            }))
+        };
+        assert_eq!(probe_header(&header, FrameFormat::Standard), parsed(11));
+        assert_eq!(
+            probe_header(&header[4..], FrameFormat::Magicless),
+            parsed(7)
+        );
+        assert_eq!(
+            probe_header(&[0x08, 0], FrameFormat::Magicless),
+            Err(CodecError::UnsupportedFrameParameter)
+        );
+        assert_eq!(
+            probe_header(&[0, 0xF8], FrameFormat::Magicless),
+            Err(CodecError::WindowTooLarge)
+        );
+        assert_eq!(
+            probe_header(b"x", FrameFormat::Standard),
+            Err(CodecError::UnknownPrefix)
+        );
+    }
+
+    #[test]
+    fn frame_extent_skips_rle_payloads_and_checks_trailer_presence() {
+        let frame = [
+            0x28, 0xB5, 0x2F, 0xFD, 4, 1, // Unknown size, 1,152-byte window, checksum.
+            0x10, 0, 0, b'a', b'b', // Raw block of size two.
+            0x23, 0, 0, b'c', // Last block: four regenerated bytes, one stored.
+            0, 0, 0, 0, // A size scan requires but does not validate the checksum.
+            0x28, 0xB5, 0x2F, 0xFD,
+        ];
+        let info = frame_size_info(&frame, FrameFormat::Standard).unwrap();
+        assert_eq!(info.block_count, 2);
+        assert_eq!(info.decompressed_bound, 2304);
+        assert_eq!(frame_content_size(&frame), Ok(None));
+        assert_eq!(frame_compressed_size(&frame), Ok(19));
+        assert_eq!(
+            frame_compressed_size_advanced(&frame[4..], FrameFormat::Magicless),
+            Ok(15)
+        );
+        assert_eq!(
+            frame_compressed_size(&frame[..18]),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+
+    #[test]
+    fn skippable_and_legacy_magic_do_not_require_a_complete_frame() {
+        let frame = [0x5D, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, b'a', b'b', 0];
+        assert!(is_skippable_frame(&frame[..4]));
+        assert!(!is_skippable_frame(&frame[..3]));
+        assert_eq!(frame_content_size(&frame[..8]), Ok(Some(0)));
+        assert_eq!(read_skippable_frame(&frame), Ok((13, &b"ab"[..])));
+        assert_eq!(frame_compressed_size(&frame), Ok(10));
+        assert_eq!(
+            read_skippable_frame(&frame[..9]),
+            Err(CodecError::WrongSourceSize)
+        );
+
+        let overflow = [0x50, 0x2A, 0x4D, 0x18, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            frame_compressed_size(&overflow),
+            Err(CodecError::UnsupportedFrameParameter)
+        );
+        assert_eq!(
+            read_skippable_frame(&overflow),
+            Err(CodecError::WrongSourceSize)
+        );
+
+        let legacy = [0x27, 0xB5, 0x2F, 0xFD];
+        assert_eq!(
+            identify_frame(&legacy),
+            Some(FrameKind::Legacy(LegacyVersion::V07))
+        );
+        assert_eq!(frame_content_size(&legacy), Ok(None));
+        assert_eq!(
+            frame_compressed_size(&legacy),
+            Err(CodecError::WrongSourceSize)
+        );
     }
 
     #[test]
@@ -692,7 +1407,7 @@ mod decompress_internal_tests {
         assert_eq!(history.prefix.as_ref().unwrap().bytes, 10..10);
         let external = history.external.as_ref().unwrap();
         assert_eq!(external.bytes, 4..10);
-        assert!(Arc::ptr_eq(&external.buffer_id, &first));
+        assert!(matches!(&external.buffer, HistoryBuffer::Output(id) if Arc::ptr_eq(id, &first)));
     }
 }
 
@@ -701,17 +1416,110 @@ mod parameter_and_buffer_tests {
     use super::*;
 
     fn decoder() -> Decoder {
-        Decoder {
-            options: DecoderOptions::default(),
-            additional_parameters: AdditionalDecoderParameters::default(),
-            fixed_workspace: None,
-            stream_active: false,
-            _legacy: None,
-            frame: FrameState::default(),
-            stream: StreamState::default(),
-            dictionary: DictionaryUse::default(),
-            dictionaries: HashMap::new(),
-        }
+        Decoder::new(DecoderOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn context_copy_restarts_a_partial_header_and_preserves_destination_buffer_settings() {
+        let mut target =
+            Decoder::with_workspace_limit(DecoderOptions::default(), Decoder::estimate_size() + 8)
+                .unwrap();
+        assert!(matches!(
+            Decoder::with_workspace_limit(DecoderOptions::default(), Decoder::estimate_size() - 1),
+            Err(CodecError::WorkspaceTooSmall)
+        ));
+        let mut source = Decoder::new(DecoderOptions {
+            format: FrameFormat::Magicless,
+            verify_checksum: false,
+            ..DecoderOptions::default()
+        })
+        .unwrap();
+        source
+            .frame
+            .insert_dictionary(Arc::from(&b"history"[..]))
+            .unwrap();
+        source.stream.input = vec![1, 2];
+        target.stream.input = vec![3; 4];
+        target.stream.output = vec![4; 4];
+        target.frame.literals = Vec::with_capacity(16);
+        target.set_max_window_size(2048).unwrap();
+        target
+            .set_parameter(DecoderParameter::StableOutput, 1)
+            .unwrap();
+        target.stream_active = true;
+        target.stream.stage = StreamStage::LoadHeader;
+        target.stream.header[..2].copy_from_slice(&FRAME_MAGIC.to_le_bytes()[..2]);
+        target.stream.header_loaded = 2;
+        target.stream.expected_output = Some(StableOutputCursor {
+            buffer_id: Arc::new(()),
+            position: 0,
+            size: 8,
+        });
+        let memory_size = target.memory_size();
+        target.copy_context_state_from(&source).unwrap();
+        assert!(!target.stream_active);
+        assert!(matches!(target.stream.stage, StreamStage::Init));
+        assert_eq!(target.stream.header_loaded, 0);
+        assert!(target.stream.expected_output.is_none());
+        assert_eq!(target.frame.expected, 1);
+        assert_eq!(
+            target
+                .frame
+                .history
+                .prefix
+                .as_ref()
+                .unwrap()
+                .dictionary_bytes(),
+            Some(&b"history"[..])
+        );
+        assert_eq!(target.options().format, FrameFormat::Magicless);
+        assert!(!target.options().verify_checksum);
+        assert_eq!(target.options().max_window_size, Some(2048));
+        assert_eq!(target.get_parameter(DecoderParameter::StableOutput), 1);
+        assert_eq!(target.stream.input, [3; 4]);
+        assert_eq!(target.stream.output, [4; 4]);
+        assert_eq!(target.memory_size(), memory_size);
+        assert_eq!(target.check_stream_workspace(4, 4), Ok(()));
+        assert_eq!(
+            target.check_stream_workspace(4, 5),
+            Err(CodecError::AllocationFailed)
+        );
+        target.reset_parameters();
+        assert_eq!(target.options(), &DecoderOptions::default());
+    }
+
+    #[test]
+    fn context_copy_rejects_active_sources_and_preserves_incompatible_destination() {
+        let mut source = Decoder::new(DecoderOptions {
+            format: FrameFormat::Magicless,
+            multiple_dictionaries: true,
+            ..DecoderOptions::default()
+        })
+        .unwrap();
+        let mut target =
+            Decoder::with_workspace_limit(DecoderOptions::default(), Decoder::estimate_size())
+                .unwrap();
+        source.stream_active = true;
+        target.stream_active = true;
+        target.stream.stage = StreamStage::LoadHeader;
+        target.stream.header_loaded = 2;
+        assert_eq!(
+            target.copy_context_state_from(&source),
+            Err(CodecError::WrongStage)
+        );
+        source.stream_active = false;
+        assert_eq!(
+            target.copy_context_state_from(&source),
+            Err(CodecError::UnsupportedParameter)
+        );
+        assert!(target.stream_active);
+        assert!(matches!(target.stream.stage, StreamStage::LoadHeader));
+        assert_eq!(target.stream.header_loaded, 2);
+        assert_eq!(target.options(), &DecoderOptions::default());
+        assert_eq!(
+            target.frame.expected,
+            starting_input_length(FrameFormat::Standard)
+        );
     }
 
     #[test]
