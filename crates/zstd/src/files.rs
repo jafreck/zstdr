@@ -1472,7 +1472,7 @@ enum SpeedChange {
     Faster,
 }
 
-struct Adaptation {
+pub(crate) struct Adaptation {
     last_update: Instant,
     previous_update: Option<FrameProgression>,
     previous_correction: Option<FrameProgression>,
@@ -1484,7 +1484,7 @@ struct Adaptation {
 }
 
 impl Adaptation {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last_update: Instant::now(),
             previous_update: None,
@@ -1497,7 +1497,7 @@ impl Adaptation {
         }
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         encoder: &mut Encoder,
         available_to_flush: usize,
