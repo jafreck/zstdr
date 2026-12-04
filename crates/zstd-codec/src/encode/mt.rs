@@ -193,6 +193,8 @@ impl<T> Drop for PooledBuffer<T> {
 // no reinterpretation of a byte allocation or separate initial cursor is needed.
 type SequencePool = BufferPool<Sequence>;
 
+// Jobs hold a pool reference while using a context. The last reference drops
+// the cache and each encoder it owns, with no checked-out contexts left.
 pub(super) struct CompressionContextPool {
     limit: NonZeroUsize,
     available: Mutex<Vec<super::Encoder>>,
@@ -205,6 +207,19 @@ impl CompressionContextPool {
         Ok(Self {
             limit,
             available: Mutex::new(available),
+        })
+    }
+
+    fn memory_usage(&self) -> Result<usize> {
+        let available = self
+            .available
+            .lock()
+            .map_err(|_| CodecError::WorkerFailed)?;
+        let inline_bytes = size_of::<super::Encoder>();
+        let pool_bytes = size_of::<Self>() + available.capacity() * inline_bytes;
+        // The vector already reserves the inline storage for cached encoders.
+        available.iter().try_fold(pool_bytes, |total, encoder| {
+            Ok(total + (encoder.memory_usage()? - inline_bytes))
         })
     }
 }
@@ -364,7 +379,7 @@ impl OrderedLdm {
 #[derive(Default)]
 struct JobProgress {
     consumed: usize,
-    source_capacity: usize,
+    retained_input_bytes: usize,
     output: PooledBuffer<u8>,
     result: Option<Result<()>>,
 }
@@ -379,6 +394,7 @@ struct Slot {
 
 pub(super) struct MtContext {
     factory: Arc<JobPool>,
+    provided_factory: bool,
     workers: NonZeroUsize,
     job_limit: usize,
     jobs: VecDeque<Slot>,
@@ -395,6 +411,7 @@ pub(super) struct MtContext {
     rsync_mask: Option<u64>,
     input: Vec<u8>,
     prefix: Arc<[u8]>,
+    owned_prefix_bytes: usize,
     prefix_pos: Option<usize>,
     next_job_id: u32,
     frame_ended: bool,
@@ -414,12 +431,14 @@ impl MtContext {
         let job_limit = (workers.get() + 3).next_power_of_two();
         let mut jobs = VecDeque::new();
         jobs.try_reserve_exact(job_limit)?;
+        let provided_factory = factory.is_some();
         let factory = match factory {
             Some(pool) => pool,
             None => Arc::new(JobPool::new(workers, 0)?),
         };
         Ok(Self {
             factory,
+            provided_factory,
             workers,
             job_limit,
             jobs,
@@ -439,6 +458,7 @@ impl MtContext {
             rsync_mask: None,
             input: Vec::new(),
             prefix: Arc::default(),
+            owned_prefix_bytes: 0,
             prefix_pos: None,
             next_job_id: 0,
             frame_ended: false,
@@ -455,10 +475,11 @@ impl MtContext {
         let mut size = size_of::<Self>()
             + self.factory.memory_usage()?
             + self.outputs.memory_usage()?
+            + self.contexts.memory_usage()?
             + self.serial.sequences.memory_usage()?
             + self.jobs.capacity() * size_of::<Slot>()
             + self.input.capacity()
-            + self.prefix.len();
+            + self.owned_prefix_bytes;
         if let Some(bytes) = self.local_dictionary_bytes {
             size += size_of::<CompressionDictionary>() + bytes;
         }
@@ -469,7 +490,7 @@ impl MtContext {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             size += size_of::<(Mutex<JobProgress>, Condvar)>()
-                + progress.source_capacity
+                + progress.retained_input_bytes
                 + progress.output.capacity();
         }
         Ok(size)
@@ -596,6 +617,7 @@ impl MtContext {
         self.rsync_mask = rsync_mask;
         self.input.clear();
         self.prefix = prefix;
+        self.owned_prefix_bytes = 0;
         self.prefix_pos = None;
         self.dictionary = dictionary;
         self.local_dictionary_bytes = local_dictionary_bytes;
@@ -825,7 +847,11 @@ impl MtContext {
         let empty_last = last && id != 0 && source_size == 0;
         let progress = Arc::new((
             Mutex::new(JobProgress {
-                source_capacity: if empty_last { 0 } else { self.input.capacity() },
+                retained_input_bytes: if empty_last {
+                    0
+                } else {
+                    self.input.capacity() + self.owned_prefix_bytes
+                },
                 ..JobProgress::default()
             }),
             Condvar::new(),
@@ -936,7 +962,7 @@ impl MtContext {
                     }
                     Ok(())
                 });
-                p.source_capacity = 0;
+                p.retained_input_bytes = 0;
                 p.consumed = source_size;
                 p.result = Some(result);
                 wake.notify_all();
@@ -953,6 +979,7 @@ impl MtContext {
         });
         self.round_pos = source_end;
         self.prefix_pos = (!next_prefix.is_empty()).then_some(source_end - next_prefix.len());
+        self.owned_prefix_bytes = next_prefix.len();
         self.prefix = next_prefix;
         self.job_ready = prepared;
         Ok(())
@@ -1031,7 +1058,14 @@ impl MtContext {
 
 impl Drop for MtContext {
     fn drop(&mut self) {
-        self.release_frame_jobs();
+        if self.provided_factory {
+            // Drop may run on this pool. Submitted jobs own their state and
+            // can finish without the context or its slots.
+            self.job_ready = None;
+            self.jobs.clear();
+        } else {
+            self.release_frame_jobs();
+        }
     }
 }
 
@@ -1040,6 +1074,7 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use super::*;
+    use crate::encode::{context_parameter_tests::encoder_for_option_tests, LocalDictionary};
 
     fn pool_and_context() -> (Arc<JobPool>, MtContext) {
         let pool = Arc::new(JobPool::new(NonZeroUsize::MIN, 4).unwrap());
@@ -1054,6 +1089,79 @@ mod tests {
         options.workers.overlap_log = Some(1);
         let parameters = CompressionParameters::for_level(3, None, 0);
         (options, parameters)
+    }
+
+    #[test]
+    fn cached_context_memory_counts_heap_storage_and_drops_it_with_the_pool() {
+        let (_, context) = pool_and_context();
+        let empty = context.memory_usage().unwrap();
+        context
+            .contexts
+            .available
+            .lock()
+            .unwrap()
+            .push(encoder_for_option_tests());
+        assert_eq!(context.memory_usage().unwrap(), empty);
+
+        let bytes: Arc<[u8]> = Arc::from(&b"worker dictionary"[..]);
+        let retained = Arc::downgrade(&bytes);
+        let byte_count = bytes.len();
+        context.contexts.available.lock().unwrap()[0].local_dictionary = Some(LocalDictionary {
+            bytes,
+            content_type: DictionaryContentType::Raw,
+            prepared: None,
+        });
+        assert_eq!(context.memory_usage().unwrap(), empty + byte_count);
+        drop(context);
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropping_context_on_supplied_worker_does_not_wait_for_queued_jobs() {
+        let pool = Arc::new(JobPool::new(NonZeroUsize::MIN, 1).unwrap());
+        let mut context = MtContext::new(1, Some(Arc::clone(&pool))).unwrap();
+        let (options, parameters) = settings();
+        let (encoded, jobs) = mpsc::channel();
+        let encoder = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
+            publish(job.source.len(), &[1])?;
+            encoded
+                .send(job.source)
+                .map_err(|_| CodecError::WorkerFailed)
+        });
+        context
+            .init_stream(options, parameters, None, None, encoder, None)
+            .unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let (started, worker_started) = mpsc::channel();
+        let (handoff, context_to_drop) = mpsc::channel::<MtContext>();
+        let (dropped, drop_finished) = mpsc::channel();
+        pool.submit(move || {
+            started.send(()).unwrap();
+            drop(context_to_drop.recv().unwrap());
+            dropped.send(()).unwrap();
+        })
+        .unwrap();
+        worker_started
+            .recv_timeout(timeout)
+            .expect("pool worker did not start the context handoff job");
+
+        for source in [&b"queued"[..], &b"unsubmitted"[..]] {
+            let step = context.compress_stream(source, &mut [], EndDirective::Flush);
+            assert!(step.status.is_ok());
+            assert_eq!(step.consumed, source.len());
+        }
+        assert!(context.job_ready.is_some());
+        handoff.send(context).unwrap();
+
+        let finished = drop_finished.recv_timeout(timeout);
+        if finished.is_err() {
+            // Unblock a regressed Drop so the test can drain the pool and fail.
+            pool.resize(NonZeroUsize::new(2).unwrap()).unwrap();
+        }
+        pool.join().unwrap();
+        finished.unwrap();
+        assert_eq!(jobs.try_iter().collect::<Vec<_>>(), [b"queued".to_vec()]);
     }
 
     #[test]
@@ -1487,33 +1595,81 @@ mod tests {
     }
 
     #[test]
-    fn memory_usage_stops_counting_released_source_while_output_is_pending() {
+    fn memory_usage_excludes_raw_prefix_but_counts_owned_overlap() {
+        let (pool, mut context) = pool_and_context();
+        let (mut options, parameters) = settings();
+        options.workers.overlap_log = Some(9);
+        let encoder: Arc<JobEncoder> = Arc::new(|job, publish| publish(job.source.len(), &[10]));
+        context
+            .init_stream(options, parameters, None, None, Arc::clone(&encoder), None)
+            .unwrap();
+        let initialized = context.memory_usage().unwrap();
+        let raw_prefix =
+            FrameDictionary::Bytes(Arc::from(&b"raw prefix"[..]), DictionaryContentType::Raw);
+        context
+            .init_stream(
+                options,
+                parameters,
+                Some(raw_prefix),
+                None,
+                Arc::clone(&encoder),
+                None,
+            )
+            .unwrap();
+        assert_eq!(context.memory_usage().unwrap(), initialized);
+
+        let source = b"overlap";
+        let step = context.compress_stream(source, &mut [], EndDirective::Flush);
+        assert!(step.status.is_ok());
+        pool.join().unwrap();
+        let drained = context.compress_stream(&[], &mut [0; 1], EndDirective::Flush);
+        assert_eq!(drained.status, Ok(EncodeStatus::Flushed));
+        let with_overlap = context.memory_usage().unwrap();
+        context
+            .init_stream(options, parameters, None, None, encoder, None)
+            .unwrap();
+        assert_eq!(context.memory_usage().unwrap() + source.len(), with_overlap);
+    }
+
+    #[test]
+    fn memory_usage_stops_counting_released_job_input_while_output_is_pending() {
         let (pool, mut context) = pool_and_context();
         let (release, gate) = mpsc::channel();
         let gate = Mutex::new(gate);
         let (ready, started) = mpsc::channel();
         let encoder = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
+            if job.id == 0 {
+                return publish(job.source.len(), &[10]);
+            }
+            assert_eq!(&*job.prefix, b"overlap");
             publish(1, &[10])?;
             ready
-                .send(job.source.capacity())
+                .send(job.source.capacity() + job.prefix.len())
                 .map_err(|_| CodecError::WorkerFailed)?;
             gate.lock()
                 .unwrap()
                 .recv()
                 .map_err(|_| CodecError::WorkerFailed)
         });
-        let (options, parameters) = settings();
+        let (mut options, parameters) = settings();
+        options.workers.overlap_log = Some(9);
         context
             .init_stream(options, parameters, None, None, encoder, None)
             .unwrap();
+        let first = context.compress_stream(b"overlap", &mut [], EndDirective::Flush);
+        assert!(first.status.is_ok());
+        pool.join().unwrap();
+        let drained = context.compress_stream(&[], &mut [0; 1], EndDirective::Flush);
+        assert_eq!(drained.status, Ok(EncodeStatus::Flushed));
+
         let step = context.compress_stream(b"source", &mut [], EndDirective::Flush);
         assert!(step.status.is_ok());
-        let capacity = started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let input_bytes = started.recv_timeout(Duration::from_secs(5)).unwrap();
         let running = context.memory_usage().unwrap();
         release.send(()).unwrap();
         pool.join().unwrap();
 
         assert_eq!(context.to_flush_now(), 1);
-        assert_eq!(context.memory_usage().unwrap() + capacity, running);
+        assert_eq!(context.memory_usage().unwrap() + input_bytes, running);
     }
 }

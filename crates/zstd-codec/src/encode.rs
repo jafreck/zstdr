@@ -8,21 +8,22 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 pub use options::{
-    adjust_parameters, parameters_for_level, validate_parameters, BlockDelimiters, EncoderOptions,
-    LongDistanceOptions, SearchOverrides, WorkerOptions,
+    adjust_parameters, BlockDelimiters, EncoderOptions, LongDistanceOptions, SearchOverrides,
+    WorkerOptions,
 };
 pub use zstd_core::pool::JobPool;
 
 use zstd_core::{fse, huffman, xxhash::Xxh64, CodecError, DictionaryAttachPolicy, RepeatTable};
 
 use crate::wire::{
-    BufferMode, SequenceAlphabet, SymbolEncoding, BLOCK_HEADER_SIZE, FRAME_CHECKSUM_SIZE,
-    INITIAL_REPEAT_OFFSETS, MAX_BLOCK_SIZE, MAX_FSE_HEADERS_SIZE, MAX_HUFFMAN_HEADER_SIZE,
-    MAX_SEQUENCE_SYMBOL, MIN_MATCH, REPEAT_OFFSET_COUNT,
+    BufferMode, FrameFormat, SequenceAlphabet, SymbolEncoding, BLOCK_HEADER_SIZE,
+    FRAME_CHECKSUM_SIZE, INITIAL_REPEAT_OFFSETS, MAX_BLOCK_SIZE, MAX_FSE_HEADERS_SIZE,
+    MAX_HUFFMAN_HEADER_SIZE, MAX_SEQUENCE_SYMBOL, MIN_MATCH, MIN_WINDOW_LOG, REPEAT_OFFSET_COUNT,
 };
 use crate::{
     CompressionDictionary, CompressionParameters, DictionaryContentType, EncodeStatus,
-    EndDirective, ParameterSwitch, ResetDirective, Result, Sequence, Strategy, StreamProgress,
+    EndDirective, FrameParameters, ParameterSwitch, Parameters, ResetDirective, Result, Sequence,
+    Strategy, StreamProgress,
 };
 
 const SEARCH_STRENGTH: u32 = 8;
@@ -493,6 +494,22 @@ struct ContextTuning {
     search_for_external_repcodes: ParameterSwitch,
 }
 
+impl Default for ContextTuning {
+    fn default() -> Self {
+        Self {
+            force_window: false,
+            dictionary_attachment: DictionaryAttachPolicy::Auto,
+            input_buffer_mode: BufferMode::Buffered,
+            output_buffer_mode: BufferMode::Buffered,
+            post_block_splitter: ParameterSwitch::Auto,
+            max_block_size: None,
+            deterministic_ref_prefix: false,
+            prefetch_dictionary_tables: ParameterSwitch::Auto,
+            search_for_external_repcodes: ParameterSwitch::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ContextParameters {
     options: EncoderOptions,
@@ -500,6 +517,147 @@ struct ContextParameters {
     ldm: LdmParameters,
     tuning: ContextTuning,
     allocation_policy: workspace::AllocationPolicy,
+}
+
+// Explicit parameters have no associated compression level for tracing.
+const NO_COMPRESSION_LEVEL: i32 = 0;
+
+fn init_requested_parameters(level: i32) -> (EncoderOptions, ContextTuning) {
+    (
+        EncoderOptions {
+            level,
+            ..EncoderOptions::default()
+        },
+        ContextTuning::default(),
+    )
+}
+
+impl ContextParameters {
+    fn from_compression(compression: CompressionParameters) -> Self {
+        let mut context = Self::init_internal(
+            Parameters {
+                compression,
+                frame: FrameParameters::default(),
+            },
+            default_compression_level(),
+        );
+        if context.ldm.mode == ParameterSwitch::Enable {
+            ldm::adjust_parameters(&mut context.ldm, &compression);
+        }
+        context
+    }
+
+    fn init_advanced(params: Parameters) -> Result<Self> {
+        validate_parameters(params.compression)?;
+        Ok(Self::init_internal(params, NO_COMPRESSION_LEVEL))
+    }
+
+    fn init_internal(params: Parameters, level: i32) -> Self {
+        let compression = params.compression;
+        debug_assert!(validate_parameters(compression).is_ok());
+
+        let (mut options, mut tuning) = init_requested_parameters(level);
+        options.search = compression.into();
+        options.frame = params.frame;
+        options.row_match_finder =
+            resolve_row_match_finder_mode(options.row_match_finder, &compression);
+        options.long_distance.mode = resolve_enable_ldm(options.long_distance.mode, &compression);
+        options.validate_sequences =
+            resolve_external_sequence_validation(options.validate_sequences);
+        tuning.post_block_splitter =
+            resolve_block_splitter_mode(tuning.post_block_splitter, &compression);
+        tuning.max_block_size = Some(resolve_max_block_size(tuning.max_block_size));
+        tuning.search_for_external_repcodes =
+            resolve_external_repcode_search(tuning.search_for_external_repcodes, level);
+
+        Self {
+            options,
+            compression,
+            ldm: LdmParameters {
+                mode: options.long_distance.mode,
+                hash_log: 0,
+                bucket_size_log: 0,
+                min_match_length: 0,
+                hash_rate_log: 0,
+                window_log: 0,
+            },
+            tuning,
+            allocation_policy: workspace::AllocationPolicy::default(),
+        }
+    }
+
+    fn set_zstd_parameters(&mut self, params: Parameters) {
+        debug_assert!(validate_parameters(params.compression).is_ok());
+        self.compression = params.compression;
+        self.options.search = params.compression.into();
+        self.options.frame = params.frame;
+        self.options.level = NO_COMPRESSION_LEVEL;
+    }
+}
+
+fn row_match_finder_supported(strategy: Strategy) -> bool {
+    (Strategy::Greedy..=Strategy::Lazy2).contains(&strategy)
+}
+
+fn row_match_finder_used(strategy: Strategy, mode: ParameterSwitch) -> bool {
+    debug_assert_ne!(mode, ParameterSwitch::Auto);
+    mode == ParameterSwitch::Enable && row_match_finder_supported(strategy)
+}
+
+fn resolve_row_match_finder_mode(
+    mode: ParameterSwitch,
+    params: &CompressionParameters,
+) -> ParameterSwitch {
+    resolve_switch(
+        mode,
+        row_match_finder_supported(params.strategy) && params.window_log > 14,
+    )
+}
+
+fn resolve_block_splitter_mode(
+    mode: ParameterSwitch,
+    params: &CompressionParameters,
+) -> ParameterSwitch {
+    resolve_switch(
+        mode,
+        params.strategy >= Strategy::BtOpt && params.window_log >= 17,
+    )
+}
+
+fn allocate_chain_table(
+    strategy: Strategy,
+    row_match_finder: ParameterSwitch,
+    for_dds: bool,
+) -> bool {
+    debug_assert_ne!(row_match_finder, ParameterSwitch::Auto);
+    for_dds || (strategy != Strategy::Fast && !row_match_finder_used(strategy, row_match_finder))
+}
+
+fn resolve_enable_ldm(mode: ParameterSwitch, params: &CompressionParameters) -> ParameterSwitch {
+    resolve_switch(
+        mode,
+        params.strategy >= Strategy::BtOpt && params.window_log >= 27,
+    )
+}
+
+fn resolve_external_sequence_validation(validate: bool) -> bool {
+    validate
+}
+
+fn resolve_max_block_size(size: Option<usize>) -> usize {
+    size.filter(|&size| size != 0).unwrap_or(MAX_BLOCK_SIZE)
+}
+
+fn resolve_external_repcode_search(mode: ParameterSwitch, level: i32) -> ParameterSwitch {
+    resolve_switch(mode, level >= 10)
+}
+
+fn resolve_switch(mode: ParameterSwitch, enable_when_auto: bool) -> ParameterSwitch {
+    match (mode, enable_when_auto) {
+        (ParameterSwitch::Auto, true) => ParameterSwitch::Enable,
+        (ParameterSwitch::Auto, false) => ParameterSwitch::Disable,
+        (mode, _) => mode,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -705,6 +863,154 @@ fn normalize_encoder_options(mut options: EncoderOptions) -> Result<EncoderOptio
     Ok(options)
 }
 
+fn set_context_parameter(
+    options: &mut EncoderOptions,
+    tuning: &mut ContextTuning,
+    parameter: EncoderParameter,
+    value: i32,
+) -> Result<i32> {
+    use EncoderParameter::*;
+
+    let value = match parameter {
+        CompressionLevel if value == 0 => default_compression_level(),
+        CompressionLevel | Workers | OverlapLog => clamp_parameter(parameter, value),
+        JobSize if value != 0 => clamp_parameter(JobSize, value.max(mt::MIN_JOB_SIZE as i32)),
+        // The reference uses the overlap bounds even though worker dispatch needs only a flag.
+        Rsyncable => clamp_parameter(OverlapLog, value),
+        ContentSizeFlag
+        | ChecksumFlag
+        | DictionaryIdFlag
+        | ForceMaxWindow
+        | DedicatedDictionarySearch => i32::from(value != 0),
+        WindowLog | ChainLog | HashLog | SearchLog | MinMatch | Strategy | LdmHashLog
+        | LdmMinMatch | LdmBucketSizeLog | LdmHashRateLog | MaxBlockSize
+            if value == 0 =>
+        {
+            0
+        }
+        TargetCompressedBlockSize if value != 0 => {
+            let value = value.max(*parameter_bounds(parameter).start());
+            check_encoder_bounds(parameter, value)?;
+            value
+        }
+        TargetCompressedBlockSize => 0,
+        _ => {
+            check_encoder_bounds(parameter, value)?;
+            value
+        }
+    };
+
+    let as_override = || (value != 0).then_some(value as u32);
+    let enabled = value != 0;
+    match parameter {
+        CompressionLevel => options.level = value,
+        WindowLog => options.search.window_log = as_override(),
+        ChainLog => options.search.chain_log = as_override(),
+        HashLog => options.search.hash_log = as_override(),
+        SearchLog => options.search.search_log = as_override(),
+        MinMatch => options.search.min_match = as_override(),
+        TargetLength => options.search.target_length = as_override(),
+        Strategy => {
+            use crate::Strategy::*;
+            options.search.strategy = match value {
+                0 => None,
+                1 => Some(Fast),
+                2 => Some(DoubleFast),
+                3 => Some(Greedy),
+                4 => Some(Lazy),
+                5 => Some(Lazy2),
+                6 => Some(BtLazy2),
+                7 => Some(BtOpt),
+                8 => Some(BtUltra),
+                9 => Some(BtUltra2),
+                _ => return Err(CodecError::ParameterOutOfBounds),
+            };
+        }
+        Format => {
+            options.format = if enabled {
+                FrameFormat::Magicless
+            } else {
+                FrameFormat::Standard
+            };
+        }
+        ContentSizeFlag => options.frame.write_content_size = enabled,
+        ChecksumFlag => options.frame.write_checksum = enabled,
+        DictionaryIdFlag => options.frame.write_dictionary_id = enabled,
+        ForceMaxWindow => tuning.force_window = enabled,
+        DictionaryAttachment => {
+            tuning.dictionary_attachment = match value {
+                0 => DictionaryAttachPolicy::Auto,
+                1 => DictionaryAttachPolicy::Attach,
+                2 => DictionaryAttachPolicy::Copy,
+                3 => DictionaryAttachPolicy::Reload,
+                _ => return Err(CodecError::ParameterOutOfBounds),
+            };
+        }
+        Workers => options.workers.workers = value as usize,
+        JobSize => options.workers.job_size = enabled.then_some(value as usize),
+        OverlapLog => options.workers.overlap_log = as_override(),
+        Rsyncable => options.workers.rsyncable = enabled,
+        DedicatedDictionarySearch => options.dedicated_dictionary_search = enabled,
+        LdmHashLog => options.long_distance.hash_log = as_override(),
+        LdmMinMatch => options.long_distance.min_match = as_override(),
+        LdmBucketSizeLog => options.long_distance.bucket_size_log = as_override(),
+        LdmHashRateLog => options.long_distance.hash_rate_log = as_override(),
+        TargetCompressedBlockSize => {
+            options.target_compressed_block_size = enabled.then_some(value as usize);
+        }
+        SourceSizeHint => options.source_size_hint = enabled.then_some(value as u64),
+        StableInput | StableOutput => {
+            let mode = if enabled {
+                BufferMode::Stable
+            } else {
+                BufferMode::Buffered
+            };
+            if parameter == StableInput {
+                tuning.input_buffer_mode = mode;
+            } else {
+                tuning.output_buffer_mode = mode;
+            }
+        }
+        BlockDelimiters => {
+            options.block_delimiters = if enabled {
+                crate::encode::BlockDelimiters::Explicit
+            } else {
+                crate::encode::BlockDelimiters::Implicit
+            };
+        }
+        ValidateSequences => options.validate_sequences = enabled,
+        BlockSplitterLevel => options.pre_block_split_level = as_override(),
+        DeterministicRefPrefix => tuning.deterministic_ref_prefix = enabled,
+        SequenceProducerFallback => options.sequence_producer_fallback = enabled,
+        MaxBlockSize => tuning.max_block_size = enabled.then_some(value as usize),
+        LiteralCompression
+        | LongDistanceMatching
+        | SplitAfterSequences
+        | RowMatchFinder
+        | PrefetchDictionaryTables
+        | RepcodeResolution => {
+            let setting = match value {
+                0 => ParameterSwitch::Auto,
+                1 => ParameterSwitch::Enable,
+                2 => ParameterSwitch::Disable,
+                _ => return Err(CodecError::ParameterOutOfBounds),
+            };
+            *match parameter {
+                LiteralCompression => &mut options.literal_compression,
+                LongDistanceMatching => &mut options.long_distance.mode,
+                SplitAfterSequences => &mut tuning.post_block_splitter,
+                RowMatchFinder => &mut options.row_match_finder,
+                PrefetchDictionaryTables => &mut tuning.prefetch_dictionary_tables,
+                RepcodeResolution => &mut tuning.search_for_external_repcodes,
+                _ => unreachable!("only switch parameters are handled here"),
+            } = setting;
+        }
+    }
+
+    // The setter reports zero for negative levels; the requested value retains its sign.
+    Ok(value.max(0))
+}
+
 fn get_context_parameter(
     options: &EncoderOptions,
     tuning: &ContextTuning,
@@ -851,6 +1157,15 @@ pub(crate) fn sizeof_cdict(
     })
 }
 
+fn sizeof_local_dictionary(
+    owned_buffer_size: Option<usize>,
+    prepared_workspace_capacity: Option<usize>,
+    dictionary_in_workspace: bool,
+) -> usize {
+    owned_buffer_size.unwrap_or(0)
+        + sizeof_cdict(prepared_workspace_capacity, dictionary_in_workspace)
+}
+
 fn free_cdict(dictionary: Option<Arc<CompressionDictionary>>) {
     drop(dictionary);
 }
@@ -883,6 +1198,64 @@ enum CompressionParameterMode {
     Attach,
     CreateDictionary,
     Unknown,
+}
+
+fn cdict_indices_are_tagged(params: &CompressionParameters) -> bool {
+    matches!(params.strategy, Strategy::Fast | Strategy::DoubleFast)
+}
+
+/// Rejects invalid concrete settings rather than clamping them.
+pub fn validate_parameters(parameters: CompressionParameters) -> Result<()> {
+    parameters.validate()
+}
+
+fn adjust_compression_parameters(
+    mut params: CompressionParameters,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+    mode: CompressionParameterMode,
+    row_match_finder: ParameterSwitch,
+) -> CompressionParameters {
+    debug_assert!(validate_parameters(params).is_ok());
+    let source_size = source_size.filter(|&size| size != u64::MAX);
+    let (source_size, dictionary_size) = match mode {
+        CompressionParameterMode::Attach => (source_size, 0),
+        CompressionParameterMode::CreateDictionary if dictionary_size != 0 => {
+            (source_size.or(Some(513)), dictionary_size as u64)
+        }
+        _ => (source_size, dictionary_size as u64),
+    };
+
+    if let Some(size) = source_size {
+        let max_window_resize = 1u64 << (*CompressionParameters::WINDOW_LOG_RANGE.end() - 1);
+        if size <= max_window_resize && dictionary_size <= max_window_resize {
+            let last_index = (size + dictionary_size).saturating_sub(1);
+            let source_log = (u64::BITS - last_index.leading_zeros())
+                .max(*CompressionParameters::HASH_LOG_RANGE.start());
+            params.window_log = params.window_log.min(source_log);
+        }
+
+        let span_log = dict_and_window_log(params.window_log, size, dictionary_size);
+        params.hash_log = params.hash_log.min(span_log + 1);
+        params.chain_log -= cycle_log(params.chain_log, params.strategy).saturating_sub(span_log);
+    }
+
+    params.window_log = params.window_log.max(u32::from(MIN_WINDOW_LOG));
+    if mode == CompressionParameterMode::CreateDictionary && cdict_indices_are_tagged(&params) {
+        let max_log = u32::BITS - SHORT_CACHE_TAG_BITS;
+        params.hash_log = params.hash_log.min(max_log);
+        params.chain_log = params.chain_log.min(max_log);
+    }
+
+    // Auto reserves tag bits even before the row matcher is resolved for the frame.
+    let row_mode = resolve_switch(row_match_finder, true);
+    if row_match_finder_used(params.strategy, row_mode) {
+        let row_log = params.search_log.clamp(4, 6);
+        params.hash_log = params
+            .hash_log
+            .min(u32::BITS - lazy::ROW_HASH_TAG_BITS + row_log);
+    }
+    params
 }
 
 type BlockCompressor = fn(
@@ -944,6 +1317,80 @@ pub const fn default_compression_level() -> i32 {
     crate::DEFAULT_COMPRESSION_LEVEL
 }
 
+fn get_c_params_internal(
+    level: i32,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+    mode: CompressionParameterMode,
+) -> CompressionParameters {
+    let source_size = source_size.filter(|&size| size != u64::MAX);
+    let row_size = options::get_cparam_row_size(
+        source_size,
+        dictionary_size,
+        mode == CompressionParameterMode::Attach,
+    );
+    let tier = usize::from(row_size <= 256 * 1024)
+        + usize::from(row_size <= 128 * 1024)
+        + usize::from(row_size <= 16 * 1024);
+    let row = if level == 0 {
+        default_compression_level()
+    } else {
+        level.clamp(0, max_compression_level())
+    } as usize;
+    let mut params = options::DEFAULT_COMPRESSION_PARAMETERS[tier][row];
+    if level < 0 {
+        params.target_length = level.max(min_compression_level()).unsigned_abs();
+    }
+    adjust_compression_parameters(
+        params,
+        source_size,
+        dictionary_size,
+        mode,
+        ParameterSwitch::Auto,
+    )
+}
+
+/// Selects concrete search settings. A zero size hint, like `None`, is unknown.
+pub fn compression_parameters_for_level(
+    level: i32,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+) -> CompressionParameters {
+    get_c_params_internal(
+        level,
+        source_size.filter(|&size| size != 0),
+        dictionary_size,
+        CompressionParameterMode::Unknown,
+    )
+}
+
+fn get_params_internal(
+    level: i32,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+    mode: CompressionParameterMode,
+) -> Parameters {
+    Parameters {
+        compression: get_c_params_internal(level, source_size, dictionary_size, mode),
+        frame: FrameParameters::default(),
+    }
+}
+
+/// Selects concrete search settings and default frame flags.
+/// A zero size hint, like `None`, is unknown.
+pub fn parameters_for_level(
+    level: i32,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+) -> Parameters {
+    get_params_internal(
+        level,
+        source_size.filter(|&size| size != 0),
+        dictionary_size,
+        CompressionParameterMode::Unknown,
+    )
+}
+
 /// Recommended streaming input size: one maximum-size block.
 pub const RECOMMENDED_INPUT_SIZE: usize = MAX_BLOCK_SIZE;
 /// One full block at its single-pass bound, plus a block header and checksum.
@@ -1003,6 +1450,13 @@ pub trait SequenceProducer: Send {
     ) -> Result<usize>;
 }
 
+fn register_sequence_producer(
+    requested_producer: &mut Option<Box<dyn SequenceProducer>>,
+    producer: Option<Box<dyn SequenceProducer>>,
+) {
+    *requested_producer = producer;
+}
+
 struct StableInputCursor {
     source: Arc<[u8]>,
     positions: Range<usize>,
@@ -1055,8 +1509,99 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// Reports retained encoder storage in bytes using native Rust layouts.
+    ///
+    /// This excludes heap storage inside opaque Huffman and FSE encoding tables.
+    pub fn memory_usage(&self) -> Result<usize> {
+        fn vector_bytes<T>(buffer: &Vec<T>) -> usize {
+            buffer.capacity() * size_of::<T>()
+        }
+
+        fn window_bytes(window: &Window) -> usize {
+            vector_bytes(&window.prefix) + vector_bytes(&window.external_dictionary)
+        }
+
+        // The Rust context lives outside its workspace, even with fixed backing.
+        let sequence_store = &self.sequence_store;
+        let mut bytes = size_of::<Self>()
+            + self.workspace.capacity()
+            + vector_bytes(&self.input_buffer)
+            + vector_bytes(&self.output_buffer)
+            + vector_bytes(&self.entropy_scratch)
+            + vector_bytes(&sequence_store.sequences)
+            + vector_bytes(&sequence_store.literals)
+            + vector_bytes(&sequence_store.literal_length_codes)
+            + vector_bytes(&sequence_store.match_length_codes)
+            + vector_bytes(&sequence_store.offset_codes)
+            + vector_bytes(&self.ldm_sequences.sequences)
+            + vector_bytes(&self.external_sequences.sequences)
+            + vector_bytes(&self.producer_output);
+
+        if let Some(state) = &self.block_state {
+            let matches = &state.match_state;
+            bytes += window_bytes(&matches.window)
+                + vector_bytes(&matches.tags)
+                + vector_bytes(&matches.hash_table)
+                + vector_bytes(&matches.hash_table3)
+                + vector_bytes(&matches.chain_table);
+            if let Some(optimal) = &matches.optimal {
+                bytes += size_of::<OptimalState>()
+                    + vector_bytes(&optimal.matches)
+                    + vector_bytes(&optimal.prices)
+                    + optimal
+                        .literal_frequency
+                        .as_deref()
+                        .map_or(0, std::mem::size_of_val);
+            }
+        }
+        if let Some(ldm) = &self.ldm_state {
+            bytes += size_of::<LdmState>()
+                + window_bytes(&ldm.window)
+                + vector_bytes(&ldm.hash_table)
+                + vector_bytes(&ldm.bucket_offsets);
+        }
+        if let Some(collector) = &self.sequence_collector {
+            bytes += vector_bytes(&collector.sequences);
+        }
+        bytes += self
+            .presplit_scratch
+            .as_deref()
+            .map_or(0, std::mem::size_of_val);
+        bytes += self
+            .block_split_context
+            .as_deref()
+            .map_or(0, std::mem::size_of_val);
+
+        if let Some(dictionary) = &self.local_dictionary {
+            bytes += dictionary.bytes.len()
+                + dictionary
+                    .prepared
+                    .as_deref()
+                    .map_or(0, std::mem::size_of_val);
+        }
+        Ok(bytes + self.mt_memory_usage()?)
+    }
+
+    fn mt_memory_usage(&self) -> Result<usize> {
+        self.mt_context
+            .as_deref()
+            .map_or(Ok(0), mt::MtContext::memory_usage)
+    }
+
     fn sequence_store(&self) -> &SequenceStore {
         &self.sequence_store
+    }
+
+    fn clear_all_dictionaries(&mut self) {
+        self.local_dictionary = None;
+        self.prefix_dictionary = None;
+        self.prepared_dictionary = None;
+    }
+
+    fn free_context_content(&mut self) {
+        self.clear_all_dictionaries();
+        drop(self.mt_context.take());
+        self.workspace.free();
     }
 
     pub fn new(_options: EncoderOptions) -> Result<Self> {
@@ -1071,6 +1616,56 @@ impl Encoder {
     /// Reads the requested value without resolving any automatic setting.
     pub fn get_parameter(&self, parameter: EncoderParameter) -> i32 {
         get_context_parameter(&self.options, &self.tuning, parameter)
+    }
+
+    /// Updates a requested setting, without changing already applied block settings.
+    pub fn set_parameter(&mut self, parameter: EncoderParameter, value: i32) -> Result<i32> {
+        if self.stream_stage != StreamStage::Init {
+            if !is_update_authorized(parameter) {
+                return Err(CodecError::WrongStage);
+            }
+            self.parameters_changed = true;
+        }
+        if parameter == EncoderParameter::Workers
+            && value != 0
+            && self.workspace.fixed_storage().is_some()
+        {
+            return Err(CodecError::UnsupportedParameter);
+        }
+        set_context_parameter(&mut self.options, &mut self.tuning, parameter, value)
+    }
+
+    pub fn set_compression_parameters(&mut self, parameters: CompressionParameters) -> Result<()> {
+        use EncoderParameter::*;
+
+        validate_parameters(parameters)?;
+        for (parameter, value) in [
+            (WindowLog, parameters.window_log as i32),
+            (ChainLog, parameters.chain_log as i32),
+            (HashLog, parameters.hash_log as i32),
+            (SearchLog, parameters.search_log as i32),
+            (MinMatch, parameters.min_match as i32),
+            (TargetLength, parameters.target_length as i32),
+            (Strategy, parameters.strategy as i32),
+        ] {
+            self.set_parameter(parameter, value)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_frame_parameters(&mut self, parameters: FrameParameters) -> Result<()> {
+        use EncoderParameter::*;
+
+        self.set_parameter(ContentSizeFlag, i32::from(parameters.write_content_size))?;
+        self.set_parameter(ChecksumFlag, i32::from(parameters.write_checksum))?;
+        self.set_parameter(DictionaryIdFlag, i32::from(parameters.write_dictionary_id))?;
+        Ok(())
+    }
+
+    pub fn set_parameters(&mut self, parameters: Parameters) -> Result<()> {
+        validate_parameters(parameters.compression)?;
+        self.set_frame_parameters(parameters.frame)?;
+        self.set_compression_parameters(parameters.compression)
     }
 
     /// Validates and replaces requested options before a stream starts,
@@ -1104,8 +1699,26 @@ impl Encoder {
     }
 
     /// Session reset forgets the pledge but retains settings and sticky dictionary.
-    pub fn reset(&mut self, _directive: ResetDirective) -> Result<()> {
-        todo!()
+    pub fn reset(&mut self, directive: ResetDirective) -> Result<()> {
+        if matches!(
+            directive,
+            ResetDirective::Session | ResetDirective::SessionAndParameters
+        ) {
+            self.stream_stage = StreamStage::Init;
+            self.pledged_size = None;
+        }
+        if matches!(
+            directive,
+            ResetDirective::Parameters | ResetDirective::SessionAndParameters
+        ) {
+            if self.stream_stage != StreamStage::Init {
+                return Err(CodecError::WrongStage);
+            }
+            self.clear_all_dictionaries();
+            (self.options, self.tuning) = init_requested_parameters(default_compression_level());
+            self.set_sequence_producer(None);
+        }
+        Ok(())
     }
 
     /// `Some(0)` promises an empty frame; `None` makes no promise.
@@ -1254,8 +1867,8 @@ impl Encoder {
     }
 
     /// Registration persists across sessions. A producer is incompatible with workers or LDM.
-    pub fn set_sequence_producer(&mut self, _producer: Option<Box<dyn SequenceProducer>>) {
-        todo!()
+    pub fn set_sequence_producer(&mut self, producer: Option<Box<dyn SequenceProducer>>) {
+        register_sequence_producer(&mut self._producer, producer);
     }
 
     /// Returns full sequences, including a trailing-literal delimiter for each block.
@@ -1284,6 +1897,14 @@ impl Encoder {
         todo!()
     }
 }
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // Fixed workspaces own their backing boxes too; no caller storage is freed.
+        self.free_context_content();
+    }
+}
+
 pub mod ldm_geartab;
 pub mod mt;
 pub mod presplit;
@@ -2164,7 +2785,98 @@ mod compression_internal_tests {
 mod context_parameter_tests {
     use super::*;
 
-    fn encoder_for_option_tests() -> Encoder {
+    #[test]
+    fn level_presets_preserve_size_boundaries_and_public_unknown_hints() {
+        for (size, window_log) in [
+            (16_384, 14),
+            (16_385, 15),
+            (131_072, 17),
+            (131_073, 18),
+            (262_144, 18),
+            (262_145, 19),
+        ] {
+            assert_eq!(
+                compression_parameters_for_level(0, Some(size), 0).window_log,
+                window_log
+            );
+        }
+        let defaults = parameters_for_level(default_compression_level(), None, 100);
+        assert_eq!(parameters_for_level(0, Some(0), 100), defaults);
+        assert_eq!(parameters_for_level(0, Some(u64::MAX), 100), defaults);
+        assert!(defaults.frame.write_content_size);
+        assert!(!defaults.frame.write_checksum);
+        assert!(defaults.frame.write_dictionary_id);
+        let with_dictionary = parameters_for_level(3, Some(16_384), 1);
+        assert_eq!(with_dictionary.compression.window_log, 15);
+        assert_eq!(
+            with_dictionary.compression,
+            compression_parameters_for_level(3, Some(16_384), 1)
+        );
+        assert_eq!(with_dictionary.frame, defaults.frame);
+        assert_eq!(
+            compression_parameters_for_level(i32::MIN, None, 0).target_length,
+            131_072
+        );
+        assert_eq!(
+            compression_parameters_for_level(i32::MAX, None, 0),
+            compression_parameters_for_level(22, None, 0)
+        );
+    }
+
+    #[test]
+    fn level_presets_account_for_prepared_dictionary_mode() {
+        let attached = get_c_params_internal(3, None, 100, CompressionParameterMode::Attach);
+        let external = get_c_params_internal(3, None, 100, CompressionParameterMode::NoAttach);
+        let prepared = get_c_params_internal(3, None, 100, CompressionParameterMode::CreateDictionary);
+        assert_eq!(attached.window_log, 21);
+        assert_eq!(external.window_log, 14);
+        assert_eq!(prepared.window_log, 10);
+        assert_eq!(
+            get_c_params_internal(3, Some(0), 0, CompressionParameterMode::Unknown).window_log,
+            10
+        );
+    }
+
+    #[test]
+    fn sequence_producer_registration_survives_only_session_reset() {
+        struct Producer {
+            _state: Arc<()>,
+        }
+
+        impl SequenceProducer for Producer {
+            fn produce(
+                &mut self,
+                _: &[u8],
+                _: &[u8],
+                _: i32,
+                _: usize,
+                _: &mut [Sequence],
+            ) -> Result<usize> {
+                panic!("registration must not invoke the producer")
+            }
+        }
+
+        let first = Arc::new(());
+        let first_owner = Arc::downgrade(&first);
+        let second = Arc::new(());
+        let second_owner = Arc::downgrade(&second);
+        let mut encoder = encoder_for_option_tests();
+        encoder.set_sequence_producer(Some(Box::new(Producer { _state: first })));
+        encoder.reset(ResetDirective::Session).unwrap();
+        assert!(first_owner.upgrade().is_some());
+        encoder.set_sequence_producer(Some(Box::new(Producer { _state: second })));
+        assert!(first_owner.upgrade().is_none());
+        assert!(second_owner.upgrade().is_some());
+        encoder.set_sequence_producer(None);
+        assert!(second_owner.upgrade().is_none());
+        let third = Arc::new(());
+        let third_owner = Arc::downgrade(&third);
+        encoder.set_sequence_producer(Some(Box::new(Producer { _state: third })));
+        encoder.reset(ResetDirective::Parameters).unwrap();
+        assert!(third_owner.upgrade().is_none());
+    }
+
+    pub(super) fn encoder_for_option_tests() -> Encoder {
         // The frame encoder's constructor is owned by a later migration task.
         Encoder {
             options: EncoderOptions::default(),
@@ -2223,6 +2935,49 @@ mod context_parameter_tests {
         }
     }
 
+    #[test]
+    fn memory_usage_includes_retained_workspace_dictionary_and_workers() {
+        let mut encoder = encoder_for_option_tests();
+        let empty = encoder.memory_usage().unwrap();
+        encoder.workspace =
+            workspace::Workspace::fixed(vec![0; 16].into_boxed_slice(), Box::new([0; 64]), 0)
+                .unwrap();
+        encoder.output_buffer.reserve_exact(32);
+        encoder.local_dictionary = Some(LocalDictionary {
+            bytes: Arc::from(&b"dictionary"[..]),
+            content_type: DictionaryContentType::Raw,
+            prepared: None,
+        });
+        let serial = empty + 16 * size_of::<u32>() + 64 + encoder.output_buffer.capacity() + 10;
+        assert_eq!(encoder.memory_usage().unwrap(), serial);
+
+        let workers = mt::MtContext::new(1, None).unwrap();
+        let worker_bytes = workers.memory_usage().unwrap();
+        encoder.mt_context = Some(Box::new(workers));
+        assert_eq!(encoder.memory_usage().unwrap(), serial + worker_bytes);
+        encoder.reset(ResetDirective::Parameters).unwrap();
+        assert_eq!(encoder.memory_usage().unwrap(), serial + worker_bytes - 10);
+    }
+
+    #[test]
+    fn sequence_store_exposes_the_current_encoders_sequences() {
+        let mut encoder = encoder_for_option_tests();
+        assert!(encoder.sequence_store().sequence_length(0).is_none());
+        encoder.sequence_store.sequences.push(SequenceDef {
+            offset_base: 4,
+            literal_length: 5,
+            match_length_base: 7,
+        });
+        assert_eq!(
+            encoder.sequence_store().sequence_length(0),
+            Some(SequenceLength {
+                literal_length: 5,
+                match_length: MIN_MATCH + 7,
+            })
+        );
+        assert!(encoder.sequence_store().sequence_length(1).is_none());
+    }
+
     fn applied_for_stream_tests(encoder: &Encoder) -> ContextParameters {
         let compression = CompressionParameters::for_level(3, None, 0);
         ContextParameters {
@@ -2239,6 +2994,260 @@ mod context_parameter_tests {
             tuning: encoder.tuning,
             allocation_policy: workspace::AllocationPolicy::default(),
         }
+    }
+
+    #[test]
+    fn individual_setters_preserve_clamping_and_rejection_policies() {
+        use EncoderParameter::*;
+        let mut encoder = encoder_for_option_tests();
+        for (parameter, value, reported, requested) in [
+            (CompressionLevel, i32::MIN, 0, MIN_COMPRESSION_LEVEL),
+            (CompressionLevel, 0, 3, 3),
+            (WindowLog, 17, 17, 17),
+            (WindowLog, 0, 0, 0),
+            (ChecksumFlag, -1, 1, 1),
+            (JobSize, -1, 512 * 1024, 512 * 1024),
+            (OverlapLog, 99, 9, 9),
+            (TargetCompressedBlockSize, -1, 1340, 1340),
+            (
+                MaxBlockSize,
+                MAX_BLOCK_SIZE as i32,
+                MAX_BLOCK_SIZE as i32,
+                MAX_BLOCK_SIZE as i32,
+            ),
+            (MaxBlockSize, 0, 0, 0),
+        ] {
+            assert_eq!(encoder.set_parameter(parameter, value), Ok(reported));
+            assert_eq!(encoder.get_parameter(parameter), requested);
+        }
+        for (parameter, value) in [(WindowLog, 9), (ValidateSequences, 2), (RowMatchFinder, -1)] {
+            let before = encoder.get_parameter(parameter);
+            assert_eq!(
+                encoder.set_parameter(parameter, value),
+                Err(CodecError::ParameterOutOfBounds)
+            );
+            assert_eq!(encoder.get_parameter(parameter), before);
+        }
+
+        assert_eq!(encoder.set_parameter(Workers, 2), Ok(2));
+        encoder.workspace = workspace::Workspace::fixed(Box::new([]), Box::new([]), 0).unwrap();
+        assert_eq!(
+            encoder.set_parameter(Workers, -1),
+            Err(CodecError::UnsupportedParameter)
+        );
+        assert_eq!(encoder.get_parameter(Workers), 2);
+        assert_eq!(encoder.set_parameter(Workers, 0), Ok(0));
+    }
+
+    #[test]
+    fn active_stream_updates_only_authorized_requested_settings() {
+        use EncoderParameter::*;
+        let mut encoder = encoder_for_option_tests();
+        let applied = applied_for_stream_tests(&encoder);
+        let original_level = applied.options.level;
+        encoder.applied_parameters = Some(applied);
+        encoder.stream_stage = StreamStage::Load;
+
+        assert_eq!(
+            encoder.set_parameter(WindowLog, -1),
+            Err(CodecError::WrongStage)
+        );
+        assert!(!encoder.parameters_changed);
+        assert_eq!(
+            encoder.set_parameter(HashLog, -1),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+        assert!(encoder.parameters_changed);
+        assert_eq!(encoder.set_parameter(CompressionLevel, 9), Ok(9));
+        assert_eq!(encoder.get_parameter(CompressionLevel), 9);
+        assert_eq!(
+            encoder.applied_parameters.as_ref().unwrap().options.level,
+            original_level
+        );
+    }
+
+    #[test]
+    fn combined_settings_validate_compression_before_frame_flags_or_stage() {
+        let mut encoder = encoder_for_option_tests();
+        let mut params = Parameters::for_level(9, None, 0);
+        params.frame.write_checksum = true;
+        params.frame.write_dictionary_id = false;
+        let mut invalid = params;
+        invalid.compression.hash_log = 0;
+        encoder.stream_stage = StreamStage::Load;
+        assert_eq!(
+            encoder.set_parameters(invalid),
+            Err(CodecError::ParameterOutOfBounds)
+        );
+        assert_eq!(encoder.set_parameters(params), Err(CodecError::WrongStage));
+        assert_eq!(*encoder.options(), EncoderOptions::default());
+
+        encoder.stream_stage = StreamStage::Init;
+        assert_eq!(encoder.set_parameters(params), Ok(()));
+        assert_eq!(encoder.options().frame, params.frame);
+        assert_eq!(encoder.options().search, params.compression.into());
+    }
+
+    #[test]
+    fn reset_keeps_session_and_parameter_resets_independent() {
+        let mut encoder = encoder_for_option_tests();
+        let bytes: Arc<[u8]> = Arc::from(&b"dictionary"[..]);
+        encoder.local_dictionary = Some(LocalDictionary {
+            bytes: Arc::clone(&bytes),
+            content_type: DictionaryContentType::Raw,
+            prepared: None,
+        });
+        encoder
+            .set_parameter(EncoderParameter::MaxBlockSize, 1024)
+            .unwrap();
+        encoder.set_pledged_size(Some(0)).unwrap();
+        encoder.stream_stage = StreamStage::Flush;
+
+        assert_eq!(
+            encoder.reset(ResetDirective::Parameters),
+            Err(CodecError::WrongStage)
+        );
+        encoder.reset(ResetDirective::Session).unwrap();
+        assert_eq!(encoder.pledged_size, None);
+        assert_eq!(encoder.tuning.max_block_size, Some(1024));
+        assert_eq!(Arc::strong_count(&bytes), 2);
+
+        encoder.set_pledged_size(Some(23)).unwrap();
+        encoder.reset(ResetDirective::Parameters).unwrap();
+        assert_eq!(encoder.pledged_size, Some(23));
+        assert_eq!(encoder.tuning.max_block_size, None);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+        encoder.prefix_dictionary = Some(PrefixDictionary {
+            bytes: Arc::clone(&bytes),
+            content_type: DictionaryContentType::Raw,
+        });
+        encoder.stream_stage = StreamStage::Load;
+        encoder.reset(ResetDirective::SessionAndParameters).unwrap();
+        assert_eq!(encoder.pledged_size, None);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
+
+    #[test]
+    fn applied_modes_respect_strategy_window_and_explicit_overrides() {
+        use ParameterSwitch::{Auto, Disable, Enable};
+        let mut params = CompressionParameters::for_level(9, None, 0);
+        for (strategy, window_log, row, split, ldm) in [
+            (Strategy::Greedy, 14, Disable, Disable, Disable),
+            (Strategy::Lazy2, 15, Enable, Disable, Disable),
+            (Strategy::BtOpt, 16, Disable, Disable, Disable),
+            (Strategy::BtOpt, 17, Disable, Enable, Disable),
+            (Strategy::BtOpt, 26, Disable, Enable, Disable),
+            (Strategy::BtOpt, 27, Disable, Enable, Enable),
+        ] {
+            params.strategy = strategy;
+            params.window_log = window_log;
+            assert_eq!(resolve_row_match_finder_mode(Auto, &params), row);
+            assert_eq!(resolve_block_splitter_mode(Auto, &params), split);
+            assert_eq!(resolve_enable_ldm(Auto, &params), ldm);
+        }
+        params.window_log = 14;
+        assert_eq!(resolve_row_match_finder_mode(Enable, &params), Enable);
+        assert_eq!(resolve_block_splitter_mode(Enable, &params), Enable);
+        assert_eq!(resolve_enable_ldm(Enable, &params), Enable);
+        params.window_log = 27;
+        assert_eq!(resolve_block_splitter_mode(Disable, &params), Disable);
+        assert_eq!(resolve_enable_ldm(Disable, &params), Disable);
+        assert!(!row_match_finder_used(Strategy::DoubleFast, Enable));
+        assert!(row_match_finder_used(Strategy::Lazy, Enable));
+        assert!(!row_match_finder_used(Strategy::BtLazy2, Enable));
+        assert!(!resolve_external_sequence_validation(false));
+        assert!(resolve_external_sequence_validation(true));
+        assert_eq!(resolve_external_repcode_search(Auto, 9), Disable);
+        assert_eq!(resolve_external_repcode_search(Auto, 10), Enable);
+        assert_eq!(resolve_external_repcode_search(Disable, 22), Disable);
+        assert!(!allocate_chain_table(Strategy::Fast, Disable, false));
+        assert!(!allocate_chain_table(Strategy::Lazy2, Enable, false));
+        assert!(allocate_chain_table(Strategy::Lazy2, Disable, false));
+        assert!(allocate_chain_table(Strategy::Lazy2, Enable, true));
+    }
+
+    #[test]
+    fn explicit_parameter_initializers_differ_in_ldm_sizing() {
+        let mut params = Parameters::for_level(22, None, 0);
+        params.frame.write_checksum = true;
+        let explicit = ContextParameters::init_advanced(params).unwrap();
+        assert_eq!(explicit.options.level, NO_COMPRESSION_LEVEL);
+        assert_eq!(explicit.options.frame, params.frame);
+        assert_eq!(explicit.ldm.mode, ParameterSwitch::Enable);
+        assert_eq!(explicit.ldm.hash_log, 0);
+
+        let mut estimated = ContextParameters::from_compression(params.compression);
+        assert_eq!(estimated.options.level, default_compression_level());
+        assert_eq!(estimated.ldm.hash_log, 23);
+        assert_eq!(estimated.ldm.min_match_length, 32);
+        assert_eq!(estimated.tuning.max_block_size, Some(MAX_BLOCK_SIZE));
+
+        params.compression.window_log = 10;
+        estimated.set_zstd_parameters(params);
+        assert_eq!(estimated.compression, params.compression);
+        assert_eq!(estimated.options.frame, params.frame);
+        assert_eq!(estimated.options.level, NO_COMPRESSION_LEVEL);
+        assert_eq!(estimated.ldm.hash_log, 23);
+
+        params.compression.window_log = 0;
+        assert!(matches!(
+            ContextParameters::init_advanced(params),
+            Err(CodecError::ParameterOutOfBounds)
+        ));
+    }
+
+    #[test]
+    fn adjustment_distinguishes_dictionary_modes_and_tag_limits() {
+        use CompressionParameterMode::*;
+        use ParameterSwitch::{Auto, Disable};
+        let adjust = |strategy, source, dict, mode, row| {
+            let params = CompressionParameters {
+                window_log: 27,
+                hash_log: 30,
+                chain_log: 28,
+                search_log: 4,
+                strategy,
+                ..CompressionParameters::for_level(3, None, 0)
+            };
+            let params = adjust_compression_parameters(params, source, dict, mode, row);
+            (params.window_log, params.chain_log, params.hash_log)
+        };
+        assert_eq!(
+            adjust(Strategy::Fast, Some(0), 0, Unknown, Auto),
+            (10, 6, 7)
+        );
+        assert_eq!(adjust(Strategy::Fast, None, 0, Unknown, Auto), (27, 28, 30));
+        assert_eq!(
+            adjust(Strategy::Fast, None, 0, CreateDictionary, Auto),
+            (27, 24, 24)
+        );
+        assert_eq!(
+            adjust(Strategy::DoubleFast, None, 8192, CreateDictionary, Auto),
+            (14, 14, 15)
+        );
+        assert_eq!(
+            adjust(Strategy::DoubleFast, Some(513), 8192, Attach, Auto),
+            (10, 10, 11)
+        );
+        assert_eq!(
+            adjust(Strategy::BtOpt, Some(513), 8192, NoAttach, Auto),
+            (14, 15, 15)
+        );
+        assert_eq!(
+            adjust(Strategy::Lazy2, None, 0, NoAttach, Auto),
+            (27, 28, 28)
+        );
+        assert_eq!(
+            adjust(Strategy::Lazy2, None, 0, NoAttach, Disable),
+            (27, 28, 30)
+        );
+    }
+
+    #[test]
+    fn local_dictionary_footprint_excludes_referenced_bytes() {
+        assert_eq!(sizeof_local_dictionary(None, Some(4096), true), 4096);
+        assert_eq!(sizeof_local_dictionary(Some(13), Some(4096), true), 4109);
+        assert_eq!(sizeof_local_dictionary(Some(13), None, false), 13);
     }
 
     #[test]
