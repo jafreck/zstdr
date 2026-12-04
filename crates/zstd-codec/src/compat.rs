@@ -3,12 +3,19 @@
 //! success hint depends on the operation. Buffer size hints are in `encode` and `decode`.
 //! Use [`Encoder::create_cstream`] or [`Encoder::create_cstream_advanced`] to
 //! create the compression context; Rust drops it when ownership ends.
+//! Use [`Decoder::new`] to create the decompression context, or
+//! [`Decoder::with_workspace_limit`] to bound its streaming buffers. Rust
+//! manages allocation and release without C allocator callbacks.
+//! The decoder's recommended [input](crate::decode::RECOMMENDED_INPUT_SIZE)
+//! and [output](crate::decode::RECOMMENDED_OUTPUT_SIZE) sizes are capacity hints.
 
 use std::{ops::Range, sync::Arc};
 
+use crate::decode::StableOutput;
 use crate::encode::StableInputBuffer;
 use crate::{
-    Decoder, DictionaryContentType, Encoder, EndDirective, Parameters, Result, StreamProgress,
+    DecodeStatus, Decoder, DictionaryContentType, Encoder, EndDirective, Parameters, Result,
+    StreamProgress,
 };
 
 /// Resets the session, sets the level, and clears or replaces the dictionary.
@@ -82,17 +89,55 @@ pub fn compress_end(encoder: &mut Encoder, dst: &mut [u8]) -> StreamProgress<Res
 }
 
 /// Returns the initial input size hint, after replacing or clearing the dictionary.
-pub fn decompress_init(_decoder: &mut Decoder, _dictionary: Option<Arc<[u8]>>) -> Result<usize> {
-    todo!()
+pub fn decompress_init(decoder: &mut Decoder, dictionary: Option<Arc<[u8]>>) -> Result<usize> {
+    match dictionary.as_deref() {
+        Some(bytes) => decoder.init_stream_using_dict(bytes),
+        None => decoder.init_stream(),
+    }
 }
 
 /// Zero means one frame fully drained; positive values are hints, not output sizes.
+/// For stable output, use [`decompress_continue_stable`].
 pub fn decompress_continue(
-    _decoder: &mut Decoder,
-    _src: &[u8],
-    _dst: &mut [u8],
+    decoder: &mut Decoder,
+    src: &[u8],
+    dst: &mut [u8],
 ) -> StreamProgress<Result<usize>> {
-    todo!()
+    decompress_continue_with(|consumed, produced| {
+        decoder.decode_step_simple_args(src, consumed, dst, produced)
+    })
+}
+
+/// Continues decompression with stable output, returning the same hint and
+/// per-call counts as [`decompress_continue`].
+///
+/// Like ZBUFF, each call starts both cursors at zero. Retain the same output
+/// buffer while a frame is in progress. To resume an unfinished frame after
+/// producing output, use [`Decoder::decode_step_stable_simple_args`] with the
+/// previous output position.
+pub fn decompress_continue_stable(
+    decoder: &mut Decoder,
+    src: &[u8],
+    dst: &mut StableOutput<'_>,
+) -> StreamProgress<Result<usize>> {
+    decompress_continue_with(|consumed, produced| {
+        decoder.decode_step_stable_simple_args(src, consumed, dst, produced)
+    })
+}
+
+fn decompress_continue_with(
+    step: impl FnOnce(&mut usize, &mut usize) -> Result<DecodeStatus>,
+) -> StreamProgress<Result<usize>> {
+    let (mut consumed, mut produced) = (0, 0);
+    let status = step(&mut consumed, &mut produced).map(|status| match status {
+        DecodeStatus::FrameFinished => 0,
+        DecodeStatus::InProgress { next_input_hint } => next_input_hint,
+    });
+    StreamProgress {
+        consumed,
+        produced,
+        status,
+    }
 }
 
 /// Reports whether a buffered operation failed. A positive stream hint is not an error.
@@ -111,11 +156,85 @@ pub fn get_error_name<T>(result: &Result<T>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::{decompress, frame_content_size};
+    use crate::decode::{decompress, frame_content_size, DecoderOptions, DecoderParameter};
     use crate::encode::{
         parameters_for_level, EncoderParameter, RECOMMENDED_INPUT_SIZE, RECOMMENDED_OUTPUT_SIZE,
     };
     use crate::CodecError;
+
+    const RAW_FRAME: &[u8] = b"\x28\xb5\x2f\xfd\x20\x03\x19\0\0abc";
+
+    #[test]
+    fn decompress_continue_reports_frame_end_only_after_draining() -> Result<()> {
+        let input = [RAW_FRAME, RAW_FRAME].concat();
+        let mut decoder = Decoder::new(DecoderOptions::default())?;
+        assert_eq!(decompress_init(&mut decoder, None)?, 5);
+
+        let mut dst = [0; 3];
+        let first = decompress_continue(&mut decoder, &input, &mut dst[..1]);
+        assert_eq!(first.status?, 1);
+        assert_eq!((first.consumed, first.produced), (RAW_FRAME.len() - 1, 1));
+
+        let last = decompress_continue(&mut decoder, &input[first.consumed..], &mut dst[1..]);
+        assert_eq!(last.status?, 0);
+        assert_eq!((last.consumed, last.produced), (1, 2));
+        assert_eq!(&dst, b"abc");
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_continue_stable_stops_at_each_complete_frame() -> Result<()> {
+        let input = [RAW_FRAME, RAW_FRAME].concat();
+        let mut decoder = Decoder::new(DecoderOptions::default())?;
+        decoder.set_parameter(DecoderParameter::StableOutput, 1)?;
+        let mut storage = [0; 3];
+        let mut dst = StableOutput::new(&mut storage);
+
+        for src in [&input[..], &input[RAW_FRAME.len()..]] {
+            let step = decompress_continue_stable(&mut decoder, src, &mut dst);
+            assert_eq!(step.status?, 0);
+            assert_eq!((step.consumed, step.produced), (RAW_FRAME.len(), 3));
+            assert_eq!(dst.written(), b"abc");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_continue_stable_reports_hints_and_preserves_error_progress() -> Result<()> {
+        let mut decoder = Decoder::new(DecoderOptions::default())?;
+        decoder.set_parameter(DecoderParameter::StableOutput, 1)?;
+        let mut storage = [0; 3];
+        let mut dst = StableOutput::new(&mut storage);
+
+        let first = decompress_continue_stable(&mut decoder, &RAW_FRAME[..2], &mut dst);
+        assert_eq!(first.status?, 7);
+        assert_eq!((first.consumed, first.produced), (2, 0));
+
+        let failed = decompress_continue_stable(&mut decoder, b"\0", &mut dst);
+        assert_eq!(failed.status, Err(CodecError::UnknownPrefix));
+        assert_eq!((failed.consumed, failed.produced), (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_init_propagates_dictionary_failure_and_can_restart() -> Result<()> {
+        let mut decoder = Decoder::new(DecoderOptions::default())?;
+        let partial = decompress_continue(&mut decoder, b"\x28\xb5", &mut []);
+        assert!(partial.status? > 0);
+        assert_eq!(partial.consumed, 2);
+
+        let corrupt = Arc::from(&b"\x37\xa4\x30\xec\x01\0\0\0\0"[..]);
+        assert_eq!(
+            decompress_init(&mut decoder, Some(corrupt)),
+            Err(CodecError::AllocationFailed)
+        );
+        assert_eq!(decompress_init(&mut decoder, None)?, 5);
+        let skip = b"\x50\x2a\x4d\x18\0\0\0\0";
+        let step = decompress_continue(&mut decoder, skip, &mut []);
+        assert_eq!(step.status?, 0);
+        assert_eq!((step.consumed, step.produced), (skip.len(), 0));
+        Ok(())
+    }
 
     #[test]
     fn continue_hints_at_input_and_flush_leaves_the_frame_open() -> Result<()> {
