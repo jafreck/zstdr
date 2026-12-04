@@ -1,18 +1,35 @@
-use crate::{args::DisplayOptions, stdio::Stdio, trace::TraceSink, CliResult};
+use crate::{
+    args::DisplayOptions,
+    stdio::{Stdio, TransferStats},
+    trace::{TraceEvent, TraceMethod, TraceSink},
+    util, CliError, CliResult,
+};
 use std::backtrace::{Backtrace, BacktraceStatus};
-use std::fs::{self, File};
+use std::ffi::OsStr;
+use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
+use std::num::NonZeroUsize;
 use std::ops::{Range, RangeInclusive};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::panic::{self, Location};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
-use zstd_codec::encode::{LongDistanceOptions, WorkerOptions};
-use zstd_codec::FrameParameters;
-use zstd_codec::{DecoderOptions, EncoderOptions, ParameterSwitch};
+use std::time::{Instant, SystemTime};
+use zstd_codec::encode::{
+    self, EncoderParameter, FrameProgression, LongDistanceOptions, WorkerOptions,
+};
+use zstd_codec::{
+    decode, CodecError, CompressionParameters, DecodeStatus, Decoder, DecoderOptions,
+    DictionaryContentType, EncodeStatus, Encoder, EncoderOptions, EndDirective, FrameParameters,
+    ParameterSwitch, ResetDirective, Strategy,
+};
+use zstd_core::{
+    wire::{FrameFormat, FrameHeader, HeaderProbe, MAX_BLOCK_SIZE, MAX_FRAME_HEADER_SIZE},
+    StreamProgress,
+};
 
 pub use crate::args::DisplayOptions as DisplayPreferences;
 pub use zstd_codec::ParameterSwitch as ProgressSetting;
@@ -33,7 +50,8 @@ pub struct FilePreferences {
     pub sparse: ParameterSwitch,
     pub frame: FrameParameters,
     pub workers: WorkerOptions,
-    pub adaptive_levels: Option<RangeInclusive<i32>>,
+    pub adaptive_mode: bool,
+    pub adaptive_levels: RangeInclusive<i32>,
     pub row_match_finder: ParameterSwitch,
     pub long_distance: LongDistanceOptions,
     pub stream_size: Option<u64>,
@@ -50,6 +68,231 @@ pub struct FilePreferences {
     pub allow_block_devices: bool,
     pub pass_through: ParameterSwitch,
     pub mmap_dictionary: ParameterSwitch,
+}
+
+const OVERLAP_LOG_NOT_SET: Option<u32> = None;
+const LDM_PARAM_NOT_SET: Option<u32> = None;
+const DISPLAY_LEVEL_DEFAULT: i32 = 2;
+const DEFAULT_ADAPT_LEVELS: RangeInclusive<i32> = -50..=encode::MAX_COMPRESSION_LEVEL;
+
+impl Default for FilePreferences {
+    fn default() -> Self {
+        Self {
+            compression_type: CompressionType::Zstd,
+            sparse: if cfg!(target_os = "macos") {
+                ParameterSwitch::Disable
+            } else {
+                ParameterSwitch::Auto
+            },
+            frame: FrameParameters {
+                write_checksum: true,
+                ..FrameParameters::default()
+            },
+            workers: WorkerOptions {
+                workers: 1,
+                overlap_log: OVERLAP_LOG_NOT_SET,
+                ..WorkerOptions::default()
+            },
+            adaptive_mode: false,
+            adaptive_levels: DEFAULT_ADAPT_LEVELS,
+            row_match_finder: ParameterSwitch::Auto,
+            long_distance: LongDistanceOptions {
+                bucket_size_log: LDM_PARAM_NOT_SET,
+                hash_rate_log: LDM_PARAM_NOT_SET,
+                ..LongDistanceOptions::default()
+            },
+            stream_size: None,
+            target_compressed_block_size: None,
+            source_size_hint: None,
+            test_mode: false,
+            literal_compression: ParameterSwitch::Auto,
+            remove_source: false,
+            overwrite: false,
+            async_io: true,
+            memory_limit: None,
+            exclude_compressed: false,
+            patch_from: false,
+            allow_block_devices: false,
+            pass_through: ParameterSwitch::Auto,
+            mmap_dictionary: ParameterSwitch::Auto,
+        }
+    }
+}
+
+impl FilePreferences {
+    pub fn set_compression_type(&mut self, compression_type: CompressionType) {
+        self.compression_type = compression_type;
+    }
+
+    pub fn enable_overwrite(&mut self) {
+        self.overwrite = true;
+    }
+
+    pub fn set_sparse_write(&mut self, sparse: ParameterSwitch) {
+        self.sparse = sparse;
+    }
+
+    pub fn set_dict_id_flag(&mut self, enabled: bool) {
+        self.frame.write_dictionary_id = enabled;
+    }
+
+    pub fn set_checksum_flag(&mut self, enabled: bool) {
+        self.frame.write_checksum = enabled;
+    }
+
+    pub fn set_remove_source(&mut self, enabled: bool) {
+        self.remove_source = enabled;
+    }
+
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.memory_limit = (bytes != 0).then_some(bytes);
+    }
+
+    pub fn set_worker_count(&mut self, workers: usize) {
+        self.workers.workers = workers;
+    }
+
+    pub fn set_exclude_compressed(&mut self, enabled: bool) {
+        self.exclude_compressed = enabled;
+    }
+
+    pub fn set_allow_block_devices(&mut self, enabled: bool) {
+        self.allow_block_devices = enabled;
+    }
+
+    pub(crate) fn set_block_size(
+        &mut self,
+        size: usize,
+        display: &FileDisplay,
+        stderr: &mut dyn Write,
+    ) -> io::Result<()> {
+        if size != 0 && self.workers.workers == 0 {
+            display.display_level(2, stderr, |out| {
+                writeln!(out, "Setting block size is useless in single-thread mode ")
+            })?;
+        }
+        self.workers.job_size = (size != 0).then_some(size);
+        Ok(())
+    }
+
+    pub(crate) fn set_overlap_log(
+        &mut self,
+        log: Option<u32>,
+        display: &FileDisplay,
+        stderr: &mut dyn Write,
+    ) -> io::Result<()> {
+        if log.is_some_and(|log| log != 0) && self.workers.workers == 0 {
+            display.display_level(2, stderr, |out| {
+                writeln!(out, "Setting overlapLog is useless in single-thread mode ")
+            })?;
+        }
+        self.workers.overlap_log = log;
+        Ok(())
+    }
+
+    pub fn set_adaptive_mode(&mut self, enabled: bool) -> CliResult<()> {
+        if enabled && self.workers.workers == 0 {
+            return Err(CliError::Policy(
+                "Adaptive mode is not compatible with single thread mode".into(),
+            ));
+        }
+        self.adaptive_mode = enabled;
+        Ok(())
+    }
+
+    pub fn set_row_match_finder(&mut self, mode: ParameterSwitch) {
+        self.row_match_finder = mode;
+    }
+
+    pub fn set_rsyncable(&mut self, enabled: bool) -> CliResult<()> {
+        if enabled && self.workers.workers == 0 {
+            return Err(CliError::Policy(
+                "Rsyncable mode is not compatible with single thread mode".into(),
+            ));
+        }
+        self.workers.rsyncable = enabled;
+        Ok(())
+    }
+
+    pub fn set_stream_size(&mut self, size: u64) {
+        self.stream_size = (size != 0).then_some(size);
+    }
+
+    pub fn set_target_compressed_block_size(&mut self, size: usize) {
+        self.target_compressed_block_size = (size != 0).then_some(size);
+    }
+
+    pub fn set_source_size_hint(&mut self, size: u64) {
+        self.source_size_hint = (size != 0).then_some(size.min(i32::MAX as u64));
+    }
+
+    pub fn set_test_mode(&mut self, enabled: bool) {
+        self.test_mode = enabled;
+    }
+
+    pub fn set_literal_compression(&mut self, mode: ParameterSwitch) {
+        self.literal_compression = mode;
+    }
+
+    pub fn set_adapt_min(&mut self, min: i32) -> CliResult<()> {
+        if min < encode::MIN_COMPRESSION_LEVEL {
+            return Err(CodecError::ParameterOutOfBounds.into());
+        }
+        self.adaptive_levels = min..=*self.adaptive_levels.end();
+        Ok(())
+    }
+
+    pub fn set_adapt_max(&mut self, max: i32) {
+        self.adaptive_levels = *self.adaptive_levels.start()..=max;
+    }
+
+    pub fn set_long_distance_matching(&mut self, enabled: bool) {
+        self.long_distance.mode = if enabled {
+            ParameterSwitch::Enable
+        } else {
+            ParameterSwitch::Auto
+        };
+    }
+
+    pub fn set_ldm_hash_log(&mut self, log: u32) {
+        self.long_distance.hash_log = (log != 0).then_some(log);
+    }
+
+    pub fn set_ldm_min_match(&mut self, length: u32) {
+        self.long_distance.min_match = (length != 0).then_some(length);
+    }
+
+    pub fn set_ldm_bucket_size_log(&mut self, log: Option<u32>) {
+        self.long_distance.bucket_size_log = log;
+    }
+
+    pub fn set_ldm_hash_rate_log(&mut self, log: Option<u32>) {
+        self.long_distance.hash_rate_log = log;
+    }
+
+    pub fn set_patch_from(&mut self, enabled: bool) {
+        self.patch_from = enabled;
+    }
+
+    pub fn set_content_size(&mut self, enabled: bool) {
+        self.frame.write_content_size = enabled;
+    }
+
+    pub fn set_async_io(&mut self, enabled: bool) {
+        self.async_io = enabled;
+    }
+
+    pub fn set_pass_through(&mut self, enabled: bool) {
+        self.pass_through = if enabled {
+            ParameterSwitch::Enable
+        } else {
+            ParameterSwitch::Disable
+        };
+    }
+
+    pub fn set_mmap_dictionary(&mut self, mode: ParameterSwitch) {
+        self.mmap_dictionary = mode;
+    }
 }
 
 /// Owned dictionary bytes carry their own length and need no allocator tag.
@@ -113,29 +356,159 @@ pub struct FileCommand {
 
 /// Reads a regular file, enforcing the caller's byte limit before allocation. The retained
 /// bytes can be shared with a codec context; `-D` never invokes a trainer.
-pub fn load_dictionary(_path: &Path, _max_bytes: usize) -> CliResult<Arc<[u8]>> {
-    todo!()
+pub fn load_dictionary(path: &Path, max_bytes: usize) -> CliResult<Arc<[u8]>> {
+    let metadata = dictionary_file_stat(path)?;
+    read_dictionary(path, &metadata, max_bytes)
 }
 
 /// A shared destination receives each input in order. Reject the same device/inode even
 /// with force. Drain jobs and check flushes before cleanup. Remove only failed per-file
 /// outputs; keep sources for stdout, test and shared output. Any failed input fails the batch.
 pub fn process_files(
-    _command: &FileCommand,
-    _display: DisplayOptions,
-    _stdio: &mut Stdio<'_>,
-    _trace: Option<&TraceSink>,
+    command: &FileCommand,
+    display: DisplayOptions,
+    stdio: &mut Stdio<'_>,
+    trace: Option<&TraceSink>,
 ) -> CliResult<()> {
-    todo!()
+    if let FileMode::Compress {
+        options,
+        destination,
+        stream_size,
+        adaptive_levels,
+    } = &command.mode
+    {
+        let mut prefs = FilePreferences {
+            frame: options.frame,
+            workers: options.workers,
+            long_distance: options.long_distance,
+            row_match_finder: options.row_match_finder,
+            literal_compression: options.literal_compression,
+            target_compressed_block_size: options.target_compressed_block_size,
+            overwrite: command.force,
+            allow_block_devices: command.force,
+            remove_source: command.remove_source,
+            async_io: command.async_io,
+            exclude_compressed: command.exclude_compressed,
+            pass_through: command.pass_through,
+            patch_from: matches!(command.dictionary, Some(DictionaryFile::Prefix(_))),
+            ..FilePreferences::default()
+        };
+        prefs.set_stream_size(stream_size.unwrap_or_default());
+        prefs.set_source_size_hint(options.source_size_hint.unwrap_or_default());
+        if let Some(levels) = adaptive_levels {
+            prefs.set_adaptive_mode(true)?;
+            prefs.set_adapt_min(*levels.start())?;
+            prefs.set_adapt_max(*levels.end());
+        }
+        prefs.set_rsyncable(options.workers.rsyncable)?;
+        if let [input] = command.inputs.as_slice() {
+            return compress_filename(
+                &mut prefs,
+                input,
+                destination,
+                command.dictionary.as_ref(),
+                *options,
+                display,
+                stdio,
+                trace,
+            );
+        }
+        return process_file_batch(
+            command,
+            destination,
+            prefs,
+            BatchMode::Compress(*options),
+            display,
+            stdio,
+            trace,
+        );
+    }
+
+    let (options, destination, sparse, test_mode) = match &command.mode {
+        FileMode::Decompress {
+            options,
+            destination,
+            sparse,
+        } => (*options, destination, *sparse, false),
+        FileMode::Test(options) => (*options, &Destination::Auto, ParameterSwitch::Disable, true),
+        FileMode::Compress { .. } => unreachable!("compression handled above"),
+    };
+    let prefs = FilePreferences {
+        overwrite: command.force,
+        allow_block_devices: command.force,
+        remove_source: command.remove_source,
+        async_io: command.async_io,
+        pass_through: command.pass_through,
+        patch_from: matches!(command.dictionary, Some(DictionaryFile::Prefix(_))),
+        memory_limit: options.max_window_size,
+        sparse,
+        test_mode,
+        ..FilePreferences::default()
+    };
+    process_file_batch(
+        command,
+        destination,
+        prefs,
+        BatchMode::Decompress(options),
+        display,
+        stdio,
+        trace,
+    )
 }
 
 /// Lists metadata of named, seekable inputs on stdout without verifying their payloads.
 pub fn list_files(
-    _paths: &[PathBuf],
-    _display: DisplayOptions,
-    _stdio: &mut Stdio<'_>,
+    paths: &[PathBuf],
+    display: DisplayOptions,
+    stdio: &mut Stdio<'_>,
 ) -> CliResult<()> {
-    todo!()
+    if paths
+        .iter()
+        .any(|path| path.as_os_str() == "-" || path.as_os_str() == r"/*stdin*\")
+    {
+        return Err(CliError::Usage(
+            "--list does not support reading from standard input".into(),
+        ));
+    }
+    if paths.is_empty() {
+        return Err(CliError::Usage(if stdio.stdin_is_terminal {
+            "No files given".into()
+        } else {
+            "--list does not support reading from standard input\nNo files given".into()
+        }));
+    }
+    let display = FileDisplay::new(display);
+    if display.prefs.level <= 2 {
+        writeln!(
+            stdio.stdout,
+            "Frames  Skips  Compressed  Uncompressed  Ratio  Check  Filename"
+        )?;
+    }
+    let mut total = FileInfo {
+        uses_check: true,
+        ..FileInfo::default()
+    };
+    let mut failures = 0;
+    for path in paths {
+        if !list_file(&mut total, path, &display, stdio)? {
+            failures += 1;
+        }
+    }
+    if paths.len() > 1 && display.prefs.level <= 2 {
+        writeln!(
+            stdio.stdout,
+            "----------------------------------------------------------------- "
+        )?;
+        display_info_row(
+            &total,
+            format!("{} files", total.files).as_bytes(),
+            if total.uses_check { "XXH64" } else { "" },
+            &display,
+            stdio.stdout,
+        )?;
+    }
+    stdio.stdout.flush()?;
+    NonZeroUsize::new(failures).map_or(Ok(()), |count| Err(CliError::BatchFailed(count)))
 }
 
 pub(crate) const KB: usize = 1 << 10;
@@ -455,6 +828,24 @@ mod file_display_tests {
     use std::time::Duration;
 
     #[test]
+    fn display_setters_update_progress_and_summary_independently() -> io::Result<()> {
+        let mut display = FileDisplay::new(DisplayOptions {
+            level: 1,
+            progress: ProgressSetting::Auto,
+        });
+        let mut stderr = Vec::new();
+        display.display_summary(&mut stderr, |out| write!(out, "hidden"))?;
+        display.set_progress_setting(ProgressSetting::Enable);
+        display.display_progress(&mut stderr, |out| write!(out, "progress "))?;
+        display.set_progress_setting(ProgressSetting::Disable);
+        display.display_progress(&mut stderr, |out| write!(out, "hidden"))?;
+        display.set_notification_level(2);
+        display.display_summary(&mut stderr, |out| write!(out, "summary"))?;
+        assert_eq!(stderr, b"progress summary");
+        Ok(())
+    }
+
+    #[test]
     fn progress_and_summary_respect_verbosity_and_overrides() -> io::Result<()> {
         for (level, progress, expected) in [
             (0, ParameterSwitch::Enable, ""),
@@ -494,6 +885,3292 @@ mod file_display_tests {
         display.display_update_progress(&mut stderr, |out| write!(out, "first"))?;
         display.display_update_progress(&mut stderr, |out| write!(out, "second"))?;
         assert_eq!(stderr.get_ref(), b"firstsecond");
+        Ok(())
+    }
+}
+
+impl FileContext {
+    fn set_has_stdout_output(&mut self, value: bool) {
+        self.has_stdout_output = value;
+    }
+
+    fn set_total_files(&mut self, count: usize) {
+        self.total_files = count;
+    }
+
+    fn determine_has_stdin_input(&mut self, inputs: &[Input]) {
+        self.has_stdin_input |= inputs.contains(&Input::Stdin);
+    }
+
+    fn should_display_file_summary(&self, display: &FileDisplay) -> bool {
+        self.total_files <= 1 || display.prefs.level >= 3
+    }
+
+    fn should_display_multiple_file_summary(&self) -> bool {
+        self.files_processed >= 1 && self.total_files > 1
+    }
+}
+
+impl FileDisplay {
+    pub(crate) fn set_notification_level(&mut self, level: i32) {
+        self.prefs.level = level;
+    }
+
+    pub(crate) fn set_progress_setting(&mut self, setting: ProgressSetting) {
+        self.prefs.progress = setting;
+    }
+}
+
+fn path_error(path: &Path, source: io::Error) -> CliError {
+    CliError::Io {
+        path: Some(path.to_owned()),
+        source,
+    }
+}
+
+fn remove_file(
+    path: &Path,
+    expected: Option<&Metadata>,
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            if expected
+                .is_some_and(|expected| !util::is_same_file_stat(path, path, expected, &metadata))
+            {
+                return Err(path_error(
+                    path,
+                    io::Error::other("file changed before removal"),
+                ));
+            }
+            fs::remove_file(path).map_err(|error| path_error(path, error))?;
+        }
+        Ok(_) => display.display_level(2, stderr, |out| {
+            writeln!(
+                out,
+                "zstd: Refusing to remove non-regular file {}",
+                path.display()
+            )
+        })?,
+        Err(_) => display.display_level(2, stderr, |out| {
+            writeln!(
+                out,
+                "zstd: Failed to stat {} while trying to remove it",
+                path.display()
+            )
+        })?,
+    }
+    Ok(())
+}
+
+enum OpenedSource {
+    Stdin,
+    File(File, Metadata),
+}
+
+impl OpenedSource {
+    fn metadata(&self) -> Option<&Metadata> {
+        match self {
+            Self::Stdin => None,
+            Self::File(_, metadata) => Some(metadata),
+        }
+    }
+}
+
+fn open_src_file(
+    input: &Input,
+    prefs: &FilePreferences,
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> CliResult<OpenedSource> {
+    let Input::File(path) = input else {
+        display.display_level(4, stderr, |out| writeln!(out, "Using stdin for input "))?;
+        return Ok(OpenedSource::Stdin);
+    };
+    let check_type = |metadata: &Metadata| {
+        let kind = metadata.file_type();
+        if kind.is_file() || kind.is_fifo() || (prefs.allow_block_devices && kind.is_block_device())
+        {
+            Ok(())
+        } else {
+            Err(CliError::Policy(format!(
+                "{} is not a regular file -- ignored",
+                path.display()
+            )))
+        }
+    };
+    check_type(&fs::metadata(path).map_err(|error| path_error(path, error))?)?;
+    let file = File::open(path).map_err(|error| path_error(path, error))?;
+    let metadata = file.metadata().map_err(|error| path_error(path, error))?;
+    check_type(&metadata)?;
+    Ok(OpenedSource::File(file, metadata))
+}
+
+fn confirm(
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+    ctx: &FileContext,
+    prompt: &str,
+    abort: &str,
+) -> CliResult<bool> {
+    let confirmation =
+        util::require_user_confirmation(stdin, stderr, prompt, abort, b"yY", ctx.has_stdin_input);
+    if let Some(error) = confirmation.diagnostic_error.or(confirmation.input_error) {
+        return Err(error.into());
+    }
+    Ok(confirmation.accepted)
+}
+
+fn open_dst_file(
+    path: &Path,
+    source: Option<(&Path, &Metadata)>,
+    ctx: &FileContext,
+    prefs: &FilePreferences,
+    display: &FileDisplay,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> CliResult<(File, OutputKind, PathBuf)> {
+    let same_source = |destination: &Metadata| {
+        source.is_some_and(|(src, metadata)| {
+            util::is_same_file_stat(src, path, metadata, destination)
+        })
+    };
+    let refuse_same = || {
+        CliError::Policy(
+            "Refusing to open an output file which will overwrite the input file".into(),
+        )
+    };
+    let existing = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(path_error(path, error)),
+    };
+    if existing.as_ref().is_some_and(same_source) {
+        return Err(refuse_same());
+    }
+    let existed_as_regular_file = existing.as_ref().is_some_and(Metadata::is_file);
+    if existed_as_regular_file {
+        if path == Path::new(NULL_DEVICE) {
+            return Err(CliError::Policy(format!(
+                "{} is unexpectedly categorized as a regular file",
+                path.display()
+            )));
+        }
+        if !prefs.overwrite {
+            let not_overwritten = || {
+                CliError::Policy(format!(
+                    "{} already exists; not overwritten",
+                    path.display()
+                ))
+            };
+            if display.prefs.level <= 1 {
+                return Err(not_overwritten());
+            }
+            write!(stderr, "zstd: {} already exists; ", path.display())?;
+            if !confirm(stdin, stderr, ctx, "overwrite (y/n) ? ", "Not overwritten ")? {
+                return Err(not_overwritten());
+            }
+        }
+        remove_file(path, existing.as_ref(), display, stderr)?;
+    }
+    let mut options = OpenOptions::new();
+    let mode = if source.is_some_and(|(_, metadata)| metadata.is_file()) {
+        TEMPORARY_FILE_PERMISSIONS
+    } else {
+        DEFAULT_FILE_PERMISSIONS
+    };
+    options.write(true).mode(mode);
+    let mut opened_path = path.to_owned();
+    if existing.is_none() {
+        // Resolve a dangling link explicitly so its referent can still be created exclusively.
+        // The initial metadata lookup rejects loops; bound this walk in case links change.
+        for _ in 0..40 {
+            match fs::symlink_metadata(&opened_path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let target =
+                        fs::read_link(&opened_path).map_err(|error| path_error(path, error))?;
+                    opened_path.set_file_name(target);
+                }
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(path_error(path, error)),
+            }
+        }
+    }
+    if existing.is_none() || existed_as_regular_file {
+        // A path created during confirmation or between unlink and open is not ours to truncate.
+        options.create_new(true);
+    }
+    let file = options
+        .open(&opened_path)
+        .map_err(|error| path_error(path, error))?;
+    let actual = file.metadata().map_err(|error| path_error(path, error))?;
+    if same_source(&actual) {
+        return Err(refuse_same());
+    }
+    if actual.is_file() && existing.is_some() && !existed_as_regular_file {
+        return Err(path_error(
+            path,
+            io::Error::other("output file changed before opening"),
+        ));
+    }
+    Ok((
+        file,
+        OutputKind::NamedFile {
+            existed_as_regular_file,
+        },
+        opened_path,
+    ))
+}
+
+fn dictionary_file_stat(path: &Path) -> CliResult<Metadata> {
+    let metadata = fs::metadata(path).map_err(|error| path_error(path, error))?;
+    if !metadata.is_file() {
+        return Err(CliError::Policy(format!(
+            "Dictionary {} must be a regular file.",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
+fn read_dictionary(path: &Path, metadata: &Metadata, limit: usize) -> CliResult<DictionaryBuffer> {
+    let size = usize::try_from(metadata.len())
+        .ok()
+        .filter(|&size| size <= limit)
+        .ok_or_else(|| {
+            CliError::Policy(format!(
+                "Dictionary file {} is too large (> {limit} bytes)",
+                path.display()
+            ))
+        })?;
+    let mut file = File::open(path).map_err(|error| path_error(path, error))?;
+    let opened = file.metadata().map_err(|error| path_error(path, error))?;
+    if !opened.is_file() || !util::is_same_file_stat(path, path, metadata, &opened) {
+        return Err(path_error(
+            path,
+            io::Error::other("dictionary changed before opening"),
+        ));
+    }
+    let mut bytes = allocate_io_buffer(size).map_err(|error| path_error(path, error))?;
+    file.read_exact(&mut bytes)
+        .map_err(|error| path_error(path, error))?;
+    // Both original allocation modes use owned immutable bytes: safe std has no mmap.
+    // Arc ownership also replaces explicit free/munmap and keeps the codec borrow valid.
+    Ok(bytes.into())
+}
+
+fn extract_filename(path: &Path) -> &OsStr {
+    let bytes = path.as_os_str().as_bytes();
+    OsStr::from_bytes(bytes.rsplit(|&byte| byte == b'/').next().unwrap_or(bytes))
+}
+
+fn check_filename_collisions(
+    paths: &[PathBuf],
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    let mut names: Vec<_> = paths.iter().map(|path| extract_filename(path)).collect();
+    names.sort_unstable_by(|a, b| util::compare_str(a, b));
+    for pair in names.windows(2).filter(|pair| pair[0] == pair[1]) {
+        display.display_level(2, stderr, |out| {
+            writeln!(
+                out,
+                "WARNING: Two files have same filename: {}",
+                pair[0].to_string_lossy()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn create_filename_from_output_dir(path: &Path, directory: &Path) -> PathBuf {
+    directory.join(extract_filename(path))
+}
+
+fn determine_compressed_name(input: &Input, directory: Option<&Path>, suffix: &str) -> Destination {
+    let Input::File(path) = input else {
+        return Destination::Stdout;
+    };
+    let mut result = directory
+        .map(|dir| create_filename_from_output_dir(path, dir))
+        .unwrap_or_else(|| path.clone())
+        .into_os_string();
+    result.push(suffix);
+    Destination::File(result.into())
+}
+
+fn get_largest_file_size(inputs: &[Input]) -> Option<u64> {
+    inputs.iter().try_fold(0, |largest, input| match input {
+        Input::Stdin => None,
+        Input::File(path) => util::get_file_size(path).map(|size| size.max(largest)),
+    })
+}
+
+fn multi_files_concat_warning(
+    ctx: &FileContext,
+    prefs: &mut FilePreferences,
+    destination: &Destination,
+    display: &FileDisplay,
+    display_level_cutoff: i32,
+    stdio: &mut Stdio<'_>,
+) -> CliResult<()> {
+    if prefs.remove_source && (ctx.has_stdout_output || prefs.test_mode) {
+        return Err(CliError::Policy(
+            if ctx.has_stdout_output {
+                "It's not allowed to remove input files when processed output is piped to stdout."
+            } else {
+                "Test mode shall not remove input files!"
+            }
+            .into(),
+        ));
+    }
+    if prefs.test_mode || ctx.total_files <= 1 {
+        return Ok(());
+    }
+    display.display_level(2, stdio.stderr, |out| match destination {
+        Destination::Stdout => writeln!(
+            out,
+            "zstd: WARNING: all input files will be processed and concatenated into stdout. "
+        ),
+        Destination::File(path) => writeln!(
+            out,
+            "zstd: WARNING: all input files will be processed and concatenated into a single output file: {} ",
+            path.display()
+        ),
+        _ => Ok(()),
+    })?;
+    if !matches!(destination, Destination::File(_) | Destination::Stdout) {
+        return Ok(());
+    }
+    display.display_level(2, stdio.stderr, |out| {
+        writeln!(
+            out,
+            "The concatenated output CANNOT regenerate original file names nor directory structure. "
+        )
+    })?;
+    if prefs.remove_source {
+        display.display_level(2, stdio.stderr, |out| {
+            writeln!(
+                out,
+                "Since it's a destructive operation, input files will not be removed. "
+            )
+        })?;
+        prefs.set_remove_source(false);
+    }
+    if ctx.has_stdout_output || prefs.overwrite {
+        return Ok(());
+    }
+    if display.prefs.level <= display_level_cutoff
+        || !confirm(
+            stdio.stdin,
+            stdio.stderr,
+            ctx,
+            "Proceed? (y/n): ",
+            "Aborting...",
+        )?
+    {
+        return Err(CliError::Policy(
+            "Concatenating multiple processed inputs into a single output loses file metadata. Aborting.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn highbit64(value: u64) -> u32 {
+    value.ilog2()
+}
+
+fn adjust_memory_limit_for_patch(
+    prefs: &mut FilePreferences,
+    dictionary_size: u64,
+    source_size: Option<u64>,
+) -> CliResult<()> {
+    let source_size = source_size.ok_or_else(|| {
+        CliError::Policy("Using --patch-from with stdin requires --stream-size".into())
+    })?;
+    let max_size = (prefs.memory_limit.unwrap_or_default() as u64)
+        .max(dictionary_size)
+        .max(source_size);
+    let max_window = 1u64 << CompressionParameters::WINDOW_LOG_RANGE.end();
+    if max_size > max_window {
+        return Err(CliError::Policy(format!(
+            "Can't handle files larger than {} GB",
+            max_window / GB as u64
+        )));
+    }
+    prefs.set_memory_limit(max_size as usize);
+    Ok(())
+}
+
+fn cycle_log(chain_log: u32, strategy: Strategy) -> u32 {
+    debug_assert!(chain_log > 1);
+    chain_log - u32::from(strategy >= Strategy::BtLazy2)
+}
+
+fn adjust_parameters_for_patch(
+    prefs: &mut FilePreferences,
+    options: &mut EncoderOptions,
+    dictionary_size: u64,
+    source_size: Option<u64>,
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> CliResult<()> {
+    adjust_memory_limit_for_patch(prefs, dictionary_size, source_size)?;
+    let file_log = source_size
+        .filter(|&size| size != 0)
+        .map_or(1, |size| highbit64(size) + 1);
+    let parameters =
+        encode::parameters_for_level(options.level, source_size, dictionary_size as usize)
+            .compression;
+    let range = CompressionParameters::WINDOW_LOG_RANGE;
+    if file_log > *range.end() {
+        display.display_level(1, stderr, |out| {
+            writeln!(
+                out,
+                "Max window log exceeded by file (compression ratio will suffer)"
+            )
+        })?;
+    }
+    options.search.window_log = Some(file_log.clamp(*range.start(), *range.end()));
+    if file_log > cycle_log(parameters.chain_log, parameters.strategy) {
+        if prefs.long_distance.mode != ParameterSwitch::Enable {
+            display.display_level(2, stderr, |out| {
+                writeln!(out, "long mode automatically triggered")
+            })?;
+        }
+        prefs.set_long_distance_matching(true);
+    }
+    if parameters.strategy >= Strategy::BtOpt {
+        display.display_level(4, stderr, |out| {
+            writeln!(out, "[Optimal parser notes] Consider the following to improve patch size at the cost of speed:")?;
+            writeln!(out, "- Set a larger targetLength (e.g. --zstd=targetLength=4096)")?;
+            writeln!(out, "- Set a larger chainLog (e.g. --zstd=chainLog={})", CompressionParameters::CHAIN_LOG_RANGE.end())?;
+            writeln!(out, "- Set a larger LDM hashLog (e.g. --zstd=ldmHashLog={})", CompressionParameters::LDM_HASH_LOG_RANGE.end())?;
+            writeln!(out, "- Set a smaller LDM rateLog (e.g. --zstd=ldmHashRateLog={})", CompressionParameters::LDM_HASH_RATE_LOG_RANGE.start())?;
+            writeln!(out, "Also consider playing around with searchLog and hashLog")
+        })?;
+    }
+    Ok(())
+}
+
+struct CompressionResources<'io> {
+    dictionary: Option<(PathBuf, Metadata)>,
+    dictionary_bytes: u64,
+    encoder: Encoder,
+    write: WritePool<'io>,
+    read: ReadPool<'io>,
+}
+
+impl<'io> CompressionResources<'io> {
+    fn new(
+        scope: &'io thread::Scope<'io, '_>,
+        prefs: &mut FilePreferences,
+        dictionary: Option<&DictionaryFile>,
+        max_source_size: Option<u64>,
+        mut options: EncoderOptions,
+        display: &FileDisplay,
+        stderr: &mut dyn Write,
+    ) -> CliResult<Self> {
+        display.display_level(6, stderr, |out| writeln!(out, "FIO_createCResources "))?;
+        let dictionary = dictionary
+            .map(|dictionary| {
+                let path = match dictionary {
+                    DictionaryFile::Dictionary(path) | DictionaryFile::Prefix(path) => path,
+                };
+                dictionary_file_stat(path).map(|metadata| (path.to_owned(), metadata))
+            })
+            .transpose()?;
+        let dictionary_bytes = dictionary.as_ref().map_or(0, |(_, stat)| stat.len());
+        if prefs.patch_from {
+            adjust_parameters_for_patch(
+                prefs,
+                &mut options,
+                dictionary_bytes,
+                prefs.stream_size.or(max_source_size),
+                display,
+                stderr,
+            )?;
+        }
+
+        if prefs.adaptive_mode
+            && prefs.long_distance.mode != ParameterSwitch::Enable
+            && options.search.window_log.is_none_or(|log| log == 0)
+        {
+            options.search.window_log = Some(ADAPT_WINDOW_LOG_DEFAULT);
+        }
+        options.frame = prefs.frame;
+        options.workers = prefs.workers;
+        options.long_distance = prefs.long_distance;
+        options.row_match_finder = prefs.row_match_finder;
+        options.literal_compression = prefs.literal_compression;
+        options.source_size_hint = prefs.source_size_hint;
+        options.target_compressed_block_size = prefs.target_compressed_block_size;
+        options.dedicated_dictionary_search = true;
+        display.display_level(5, stderr, |out| {
+            writeln!(out, "set nb workers = {} ", options.workers.workers)
+        })?;
+        if let Some(log) = options.workers.overlap_log {
+            display.display_level(3, stderr, |out| writeln!(out, "set overlapLog = {log} "))?;
+        }
+
+        let mut encoder = Encoder::new(options)?;
+        if let Some((path, stat)) = &dictionary {
+            display.display_level(4, stderr, |out| {
+                writeln!(out, "Loading {} as dictionary ", path.display())
+            })?;
+            let limit = if prefs.patch_from {
+                prefs.memory_limit.unwrap_or_default()
+            } else {
+                DICT_SIZE_MAX
+            };
+            let bytes = read_dictionary(path, stat, limit)?;
+            if prefs.patch_from {
+                encoder.set_prefix(bytes, DictionaryContentType::Raw)?;
+            } else {
+                encoder.load_dictionary(bytes, DictionaryContentType::Auto)?;
+            }
+        }
+
+        Ok(Self {
+            encoder,
+            dictionary,
+            dictionary_bytes,
+            write: WritePool::new(
+                scope,
+                prefs.async_io,
+                prefs.sparse,
+                prefs.test_mode,
+                encode::RECOMMENDED_OUTPUT_SIZE,
+            )?,
+            read: ReadPool::new(scope, prefs.async_io, encode::RECOMMENDED_INPUT_SIZE)?,
+        })
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let write = self.write.free();
+        write.and(self.read.free())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeedChange {
+    NoChange,
+    Slower,
+    Faster,
+}
+
+struct Adaptation {
+    last_update: Instant,
+    previous_update: Option<FrameProgression>,
+    previous_correction: Option<FrameProgression>,
+    change: SpeedChange,
+    flush_waiting: bool,
+    input_presented: u64,
+    input_blocked: u64,
+    last_job: u32,
+}
+
+impl Adaptation {
+    fn new() -> Self {
+        Self {
+            last_update: Instant::now(),
+            previous_update: None,
+            previous_correction: None,
+            change: SpeedChange::NoChange,
+            flush_waiting: false,
+            input_presented: 0,
+            input_blocked: 0,
+            last_job: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        encoder: &mut Encoder,
+        available_to_flush: usize,
+        consumed: usize,
+        levels: &RangeInclusive<i32>,
+        level: &mut i32,
+    ) -> CliResult<()> {
+        self.input_presented += 1;
+        self.input_blocked += u64::from(consumed == 0);
+        self.flush_waiting |= available_to_flush == 0;
+        if self.last_update.elapsed().as_micros() <= REFRESH_RATE_MICROS {
+            return Ok(());
+        }
+        self.last_update = Instant::now();
+        let progress = encoder.frame_progression();
+        let workers = encoder.options().workers.workers;
+        if progress.current_job_id > 1 {
+            let previous = self.previous_update.replace(progress);
+            let produced = progress.produced - previous.map_or(0, |p| p.produced);
+            let flushed = progress.flushed - previous.map_or(0, |p| p.flushed);
+            if (progress.consumed == previous.map_or(0, |p| p.consumed)
+                && progress.active_workers == 0)
+                || (produced > flushed * 9 / 8 && !self.flush_waiting)
+            {
+                self.change = SpeedChange::Slower;
+            }
+            self.flush_waiting = false;
+        }
+        if progress.current_job_id <= self.last_job {
+            return Ok(());
+        }
+        if progress.current_job_id as usize > workers + 1 {
+            if self.input_blocked == 0 {
+                self.change = SpeedChange::Slower;
+            } else if self.change == SpeedChange::NoChange {
+                let previous = self.previous_correction.replace(progress);
+                let produced = progress.produced - previous.map_or(0, |p| p.produced);
+                let flushed = progress.flushed - previous.map_or(0, |p| p.flushed);
+                let ingested = progress.ingested - previous.map_or(0, |p| p.ingested);
+                let consumed = progress.consumed - previous.map_or(0, |p| p.consumed);
+                if self.input_blocked > self.input_presented / 8
+                    && flushed * 33 / 32 > produced
+                    && ingested * 33 / 32 > consumed
+                {
+                    self.change = SpeedChange::Faster;
+                }
+            }
+            self.input_blocked = 0;
+            self.input_presented = 0;
+        }
+
+        match self.change {
+            SpeedChange::Slower => {
+                *level = (*level + 1)
+                    .min(encode::MAX_COMPRESSION_LEVEL)
+                    .min(*levels.end());
+                *level += i32::from(*level == 0);
+            }
+            SpeedChange::Faster => {
+                *level = (*level - 1).max(*levels.start());
+                *level -= i32::from(*level == 0);
+            }
+            SpeedChange::NoChange => {}
+        }
+        if self.change != SpeedChange::NoChange {
+            encoder.set_parameter(EncoderParameter::CompressionLevel, *level)?;
+        }
+        self.change = SpeedChange::NoChange;
+        self.last_job = progress.current_job_id;
+        Ok(())
+    }
+}
+
+const COMPRESSED_FILE_EXTENSIONS: &[&str] = &[
+    ZSTD_EXTENSION,
+    TZSTD_EXTENSION,
+    GZ_EXTENSION,
+    TGZ_EXTENSION,
+    LZMA_EXTENSION,
+    XZ_EXTENSION,
+    TXZ_EXTENSION,
+    LZ4_EXTENSION,
+    TLZ4_EXTENSION,
+    ".7z",
+    ".aa3",
+    ".aac",
+    ".aar",
+    ".ace",
+    ".alac",
+    ".ape",
+    ".apk",
+    ".apng",
+    ".arc",
+    ".archive",
+    ".arj",
+    ".ark",
+    ".asf",
+    ".avi",
+    ".avif",
+    ".ba",
+    ".br",
+    ".bz2",
+    ".cab",
+    ".cdx",
+    ".chm",
+    ".cr2",
+    ".divx",
+    ".dmg",
+    ".dng",
+    ".docm",
+    ".docx",
+    ".dotm",
+    ".dotx",
+    ".dsft",
+    ".ear",
+    ".eftx",
+    ".emz",
+    ".eot",
+    ".epub",
+    ".f4v",
+    ".flac",
+    ".flv",
+    ".gho",
+    ".gif",
+    ".gifv",
+    ".gnp",
+    ".iso",
+    ".jar",
+    ".jpeg",
+    ".jpg",
+    ".jxl",
+    ".lz",
+    ".lzh",
+    ".m4a",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp2",
+    ".mp3",
+    ".mp4",
+    ".mpa",
+    ".mpc",
+    ".mpe",
+    ".mpeg",
+    ".mpg",
+    ".mpl",
+    ".mpv",
+    ".msi",
+    ".odp",
+    ".ods",
+    ".odt",
+    ".ogg",
+    ".ogv",
+    ".otp",
+    ".ots",
+    ".ott",
+    ".pea",
+    ".png",
+    ".pptx",
+    ".qt",
+    ".rar",
+    ".s7z",
+    ".sfx",
+    ".sit",
+    ".sitx",
+    ".sqx",
+    ".svgz",
+    ".swf",
+    ".tbz2",
+    ".tib",
+    ".tlz",
+    ".vob",
+    ".war",
+    ".webm",
+    ".webp",
+    ".wma",
+    ".wmv",
+    ".woff",
+    ".woff2",
+    ".wvl",
+    ".xlsx",
+    ".xpi",
+    ".xps",
+    ".zip",
+    ".zipx",
+    ".zoo",
+    ".zpaq",
+];
+
+impl CompressionType {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Zstd => ZSTD_EXTENSION,
+            Self::Gzip => GZ_EXTENSION,
+            Self::Xz => XZ_EXTENSION,
+            Self::Lzma => LZMA_EXTENSION,
+            Self::Lz4 => LZ4_EXTENSION,
+        }
+    }
+}
+
+fn display_compression_parameters(
+    prefs: &FilePreferences,
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    display.display_level(4, stderr, |out| {
+        write!(out, "--format={}", prefs.compression_type.suffix())?;
+        write!(
+            out,
+            "{}{}{} --block-size={}",
+            match prefs.sparse {
+                ParameterSwitch::Auto => "",
+                ParameterSwitch::Enable => " --sparse",
+                ParameterSwitch::Disable => " --no-sparse",
+            },
+            if prefs.frame.write_dictionary_id {
+                ""
+            } else {
+                " --no-dictID"
+            },
+            if prefs.frame.write_checksum {
+                ""
+            } else {
+                " --no-check"
+            },
+            prefs.workers.job_size.unwrap_or_default(),
+        )?;
+        if prefs.adaptive_mode {
+            let levels = &prefs.adaptive_levels;
+            write!(out, " --adapt=min={},max={}", levels.start(), levels.end())?;
+        }
+        write!(
+            out,
+            "{}{}",
+            match prefs.row_match_finder {
+                ParameterSwitch::Auto => "",
+                ParameterSwitch::Enable => " --row-match-finder",
+                ParameterSwitch::Disable => " --no-row-match-finder",
+            },
+            if prefs.workers.rsyncable {
+                " --rsyncable"
+            } else {
+                ""
+            },
+        )?;
+        if let Some(size) = prefs.stream_size {
+            write!(out, " --stream-size={}", size as u32)?;
+        }
+        if let Some(size) = prefs.source_size_hint {
+            write!(out, " --size-hint={size}")?;
+        }
+        if let Some(size) = prefs.target_compressed_block_size {
+            write!(out, " --target-compressed-block-size={}", size as u32)?;
+        }
+        writeln!(
+            out,
+            "{} --memory={} --threads={}{} --{}content-size",
+            match prefs.literal_compression {
+                ParameterSwitch::Auto => "",
+                ParameterSwitch::Enable => " --compress-literals",
+                ParameterSwitch::Disable => " --no-compress-literals",
+            },
+            prefs.memory_limit.unwrap_or(128 * MB),
+            prefs.workers.workers,
+            if prefs.exclude_compressed {
+                " --exclude-compressed"
+            } else {
+                ""
+            },
+            if prefs.frame.write_content_size {
+                ""
+            } else {
+                "no-"
+            },
+        )
+    })
+}
+
+fn human_size(size: u64, display: &FileDisplay, width: usize, suffix_width: usize) -> String {
+    let util::HumanReadableSize {
+        value,
+        precision,
+        suffix,
+    } = if display.prefs.level < 4 {
+        util::make_human_readable_size(size)
+    } else if size < 1 << 53 {
+        util::HumanReadableSize {
+            value: size as f64,
+            precision: 0,
+            suffix: " B",
+        }
+    } else {
+        util::HumanReadableSize {
+            value: size as f64 / MB as f64,
+            precision: 2,
+            suffix: " MiB",
+        }
+    };
+    format!("{value:>width$.precision$}{suffix:>suffix_width$}")
+}
+
+fn display_compression_progress(
+    display: &mut FileDisplay,
+    stderr: &mut dyn Write,
+    ctx: &FileContext,
+    input_name: &str,
+    file_size: Option<u64>,
+    level: i32,
+    progress: FrameProgression,
+) -> io::Result<()> {
+    let verbose = display.prefs.level >= 3;
+    let consumed = human_size(
+        progress.consumed,
+        display,
+        if verbose { 5 } else { 6 },
+        if verbose { 0 } else { 4 },
+    );
+    let produced = human_size(progress.produced, display, 5, 0);
+    let buffered = human_size(
+        progress.ingested.saturating_sub(progress.consumed),
+        display,
+        5,
+        0,
+    );
+    let total = file_size.map(|size| human_size(size, display, 6, 4));
+    let ratio = progress.produced as f64 / progress.consumed.max(1) as f64 * 100.0;
+    display.display_update_progress(stderr, |out| {
+        write!(out, "\r{:79}\r", "")?;
+        if verbose {
+            write!(
+                out,
+                "(L{level}) Buffered:{buffered} - Consumed:{consumed} - Compressed:{produced} => {ratio:.2}% "
+            )?;
+        } else {
+            if ctx.total_files > 1 {
+                write!(out, "Compress: {}/{} files. Current: ", ctx.current_file_index + 1, ctx.total_files)?;
+                let bytes = input_name.as_bytes();
+                if bytes.len() > 18 {
+                    write!(out, "...{} ", String::from_utf8_lossy(&bytes[bytes.len() - 15..]))?;
+                } else {
+                    write!(out, "{input_name:>18} ")?;
+                }
+            }
+            write!(out, "Read:{consumed} ")?;
+            if let Some(total) = total {
+                write!(out, "/{total}")?;
+            }
+            write!(out, " ==> {ratio:2.0}%")?;
+        }
+        Ok(())
+    })
+}
+
+fn compress_zstd_frame(
+    resources: &mut CompressionResources<'_>,
+    prefs: &FilePreferences,
+    ctx: &FileContext,
+    input_name: &str,
+    file_size: Option<u64>,
+    mut level: i32,
+    display: &mut FileDisplay,
+    stderr: &mut dyn Write,
+) -> CliResult<TransferStats> {
+    display.display_level(6, stderr, |out| {
+        writeln!(out, "compression using zstd format ")
+    })?;
+    let encoder = &mut resources.encoder;
+    encoder.reset(ResetDirective::Session)?;
+    let pledge = file_size.or(prefs.stream_size);
+    encoder.set_pledged_size(pledge)?;
+    display.display_level(4, stderr, |out| {
+        let window_log = match encoder.options().search.window_log {
+            Some(log) if log != 0 => log,
+            _ if prefs.long_distance.mode == ParameterSwitch::Enable => {
+                FrameHeader::DEFAULT_WINDOW_LOG_LIMIT
+            }
+            _ => {
+                encode::parameters_for_level(level, file_size, 0)
+                    .compression
+                    .window_log
+            }
+        };
+        let window_size = (1u64 << window_log).min(pledge.unwrap_or(u64::MAX)).max(1);
+        writeln!(
+            out,
+            "Decompression will require {} of memory",
+            human_size(window_size, display, 0, 0)
+        )
+    })?;
+
+    let mut stats = TransferStats::default();
+    let mut adaptation = prefs.adaptive_mode.then(Adaptation::new);
+    let mut job = resources.write.acquire_job()?;
+    loop {
+        let added = resources.read.fill_buffer(encode::RECOMMENDED_INPUT_SIZE)?;
+        stats.input_bytes += added as u64;
+        display.display_level(6, stderr, |out| {
+            writeln!(out, "fread {added} bytes from source ")
+        })?;
+        let end = resources.read.buffer().is_empty() || file_size == Some(stats.input_bytes);
+        // On first-call End the encoder derives its own pledge from the empty input.
+        let empty_unknown_input = file_size.is_none() && end && stats.input_bytes == 0;
+        if let Some(expected) = pledge.filter(|_| !empty_unknown_input) {
+            if (end && stats.input_bytes != expected) || stats.input_bytes > expected {
+                return Err(CliError::Policy(format!(
+                    "Read error : Incomplete read : {} / {expected} B",
+                    stats.input_bytes
+                )));
+            }
+        }
+        let directive = if end {
+            EndDirective::End
+        } else {
+            EndDirective::Continue
+        };
+        while end || !resources.read.buffer().is_empty() {
+            let to_flush = encoder.to_flush_now();
+            // encode_step replaces C's input/output buffer structs with slices and deltas.
+            let StreamProgress {
+                consumed,
+                produced,
+                status,
+            } = encoder.encode_step(resources.read.buffer(), &mut job.buffer, directive)?;
+            resources.read.consume_bytes(consumed);
+            if produced != 0 {
+                job.used_buffer_size = produced;
+                job = resources.write.enqueue_and_reacquire_write_job(job)?;
+                stats.output_bytes += produced as u64;
+            }
+            let finished = status == EncodeStatus::FrameFinished;
+            if finished {
+                if !end || !resources.read.buffer().is_empty() {
+                    return Err(CodecError::WrongSourceSize.into());
+                }
+            } else if let Some(adaptation) = &mut adaptation {
+                adaptation.update(
+                    encoder,
+                    to_flush,
+                    consumed,
+                    &prefs.adaptive_levels,
+                    &mut level,
+                )?;
+            }
+            if display.should_display_progress() && display.ready_for_update(Instant::now()) {
+                display_compression_progress(
+                    display,
+                    stderr,
+                    ctx,
+                    input_name,
+                    file_size,
+                    level,
+                    encoder.frame_progression(),
+                )?;
+            }
+            if finished {
+                resources.write.release_io_job(job);
+                resources.write.sparse_write_end()?;
+                return Ok(stats);
+            }
+        }
+    }
+}
+
+fn compress_filename_internal(
+    resources: &mut CompressionResources<'_>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    input_name: &str,
+    output_name: &str,
+    file_size: Option<u64>,
+    level: i32,
+    display: &mut FileDisplay,
+    stderr: &mut dyn Write,
+    trace: Option<&TraceSink>,
+) -> CliResult<()> {
+    let start = Instant::now();
+    display.display_level(5, stderr, |out| {
+        writeln!(
+            out,
+            "{input_name}: {} bytes ",
+            file_size.unwrap_or(u64::MAX)
+        )
+    })?;
+    let unsupported_format = |name, feature| {
+        CliError::Policy(format!(
+            "{input_name}: file cannot be compressed as {name} (zstd compiled without {feature}) -- ignored"
+        ))
+    };
+    let stats = match prefs.compression_type {
+        CompressionType::Zstd => compress_zstd_frame(
+            resources, prefs, ctx, input_name, file_size, level, display, stderr,
+        )?,
+        CompressionType::Gzip => return Err(unsupported_format("gzip", "ZSTD_GZCOMPRESS")),
+        CompressionType::Xz | CompressionType::Lzma => {
+            return Err(unsupported_format("xz/lzma", "ZSTD_LZMACOMPRESS"));
+        }
+        CompressionType::Lz4 => return Err(unsupported_format("lz4", "ZSTD_LZ4COMPRESS")),
+    };
+    ctx.total_bytes_input += stats.input_bytes;
+    ctx.total_bytes_output += stats.output_bytes;
+    display.display_progress(stderr, |out| write!(out, "\r{:79}\r", ""))?;
+    if ctx.should_display_file_summary(display) {
+        display.display_summary(stderr, |out| {
+            let input_size = human_size(stats.input_bytes, display, 6, 0);
+            let output_size = human_size(stats.output_bytes, display, 6, 0);
+            if stats.input_bytes == 0 {
+                writeln!(out, "{input_name:<20} :  ({input_size} => {output_size}, {output_name}) ")
+            } else {
+                let ratio = stats.output_bytes as f64 / stats.input_bytes as f64 * 100.0;
+                writeln!(
+                    out,
+                    "{input_name:<20} :{ratio:6.2}%   ({input_size} => {output_size}, {output_name}) "
+                )
+            }
+        })?;
+    }
+    let elapsed = start.elapsed();
+    // Stable std measures elapsed wall time, not the process CPU time used by clock().
+    display.display_level(4, stderr, |out| {
+        writeln!(
+            out,
+            "{input_name:<20} : Completed in {:.2} sec",
+            elapsed.as_secs_f64()
+        )
+    })?;
+    if let Some(trace) = trace {
+        trace.record(&TraceEvent {
+            method: TraceMethod::Compress {
+                level,
+                workers: prefs.workers.workers,
+            },
+            streaming: true,
+            dictionary_bytes: resources.dictionary_bytes,
+            uncompressed_bytes: stats.input_bytes,
+            compressed_bytes: stats.output_bytes,
+            elapsed,
+        })?;
+    }
+    Ok(())
+}
+
+fn compress_filename_dst_file<'io>(
+    resources: &mut CompressionResources<'io>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    input: &Input,
+    source: OpenedSource,
+    destination: &Destination,
+    level: i32,
+    display: &mut FileDisplay,
+    stdin: &'io mut (dyn Read + Send),
+    stdout: &'io mut (dyn Write + Send),
+    stderr: &mut dyn Write,
+    trace: Option<&TraceSink>,
+) -> CliResult<()> {
+    let (src_file, src_metadata) = match source {
+        OpenedSource::Stdin => (None, None),
+        OpenedSource::File(file, metadata) => (Some(file), Some(metadata)),
+    };
+    let input_path = match input {
+        Input::Stdin => None,
+        Input::File(path) => Some(path.as_path()),
+    };
+    let regular_source = src_metadata.as_ref().filter(|metadata| metadata.is_file());
+    let output_path = match destination {
+        Destination::Stdout => None,
+        Destination::File(path) => Some(path.as_path()),
+        _ => {
+            return Err(CliError::Policy(
+                "Unresolved compression destination".into(),
+            ))
+        }
+    };
+
+    let owns_destination = resources.write.target().is_none() && !prefs.test_mode;
+    let mut cleanup = None;
+    let mut metadata_handle = None;
+    if owns_destination {
+        if let Some(path) = output_path {
+            display.display_level(6, stderr, |out| {
+                writeln!(
+                    out,
+                    "FIO_compressFilename_dstFile: opening dst: {} ",
+                    path.display()
+                )
+            })?;
+            let (file, kind, opened_path) = open_dst_file(
+                path,
+                input_path.zip(src_metadata.as_ref()),
+                ctx,
+                prefs,
+                display,
+                stdin,
+                stderr,
+            )?;
+            cleanup =
+                OutputCleanup::arm(&opened_path, &file).map_err(|error| path_error(path, error))?;
+            if prefs.sparse == ParameterSwitch::Auto
+                && matches!(
+                    kind,
+                    OutputKind::NamedFile {
+                        existed_as_regular_file: false
+                    }
+                )
+            {
+                display.display_level(4, stderr, |out| {
+                    writeln!(
+                        out,
+                        "Sparse File Support is disabled when output is not a file "
+                    )
+                })?;
+            }
+            if regular_source.is_some() && cleanup.is_some() {
+                metadata_handle = Some(file.try_clone().map_err(|error| path_error(path, error))?);
+            }
+            resources.write.set_file(Some(file), kind)?;
+        } else {
+            display.display_level(4, stderr, |out| writeln!(out, "Using stdout for output "))?;
+            if prefs.sparse == ParameterSwitch::Auto {
+                display.display_level(4, stderr, |out| {
+                    writeln!(
+                        out,
+                        "Sparse File Support is automatically disabled on stdout ; try --sparse "
+                    )
+                })?;
+            }
+            resources.write.set_stdout(stdout)?;
+        }
+    }
+
+    let input_name = input_path.map_or_else(|| r"/*stdin*\".into(), Path::to_string_lossy);
+    let output_name = output_path.map_or_else(|| r"/*stdout*\".into(), Path::to_string_lossy);
+    let processing = match src_file {
+        Some(file) => resources.read.set_file(Some(file)),
+        None => resources.read.set_stdin(stdin),
+    }
+    .map_err(|error| CliError::Io {
+        path: input_path.map(Path::to_owned),
+        source: error,
+    })
+    .and_then(|()| {
+        compress_filename_internal(
+            resources,
+            prefs,
+            ctx,
+            &input_name,
+            &output_name,
+            regular_source.map(Metadata::len),
+            level,
+            display,
+            stderr,
+            trace,
+        )
+    });
+
+    let close_output = if owns_destination {
+        resources.write.close_file().map_err(|error| CliError::Io {
+            path: output_path.map(Path::to_owned),
+            source: error,
+        })
+    } else {
+        Ok(())
+    };
+    let close_input = resources.read.close_file().map_err(|error| CliError::Io {
+        path: input_path.map(Path::to_owned),
+        source: error,
+    });
+    processing.and(close_output).and(close_input)?;
+
+    if let (Some(path), Some(file), Some(metadata)) = (output_path, metadata_handle, regular_source)
+    {
+        let updated = util::set_fd_stat(Some(&file), path, metadata);
+        let times = metadata.modified().and_then(|modified| {
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(SystemTime::now())
+                    .set_modified(modified),
+            )
+        });
+        if !matches!(updated, Ok(0)) || times.is_err() {
+            display.display_level(4, stderr, |out| {
+                writeln!(
+                    out,
+                    "zstd: could not copy all metadata to {}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    if let Some(cleanup) = &mut cleanup {
+        cleanup.disarm();
+    }
+    Ok(())
+}
+
+fn verify_compression_source(
+    path: &Path,
+    metadata: &Metadata,
+    dictionary: Option<&(PathBuf, Metadata)>,
+) -> CliResult<()> {
+    if metadata.is_dir() {
+        return Err(CliError::Policy(format!(
+            "{} is a directory -- ignored",
+            path.display()
+        )));
+    }
+    if dictionary.is_some_and(|(dictionary_path, dictionary_stat)| {
+        util::is_same_file_stat(path, dictionary_path, metadata, dictionary_stat)
+    }) {
+        return Err(CliError::Policy(format!(
+            "cannot use {} as an input file and dictionary",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn compress_filename_src_file<'io>(
+    resources: &mut CompressionResources<'io>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    input: &Input,
+    destination: &Destination,
+    level: i32,
+    display: &mut FileDisplay,
+    stdio: &'io mut Stdio<'_>,
+    trace: Option<&TraceSink>,
+) -> CliResult<()> {
+    if let Input::File(path) = input {
+        if let Ok(metadata) = fs::metadata(path) {
+            verify_compression_source(path, &metadata, resources.dictionary.as_ref())?;
+        }
+        if prefs.exclude_compressed && util::is_compressed_file(path, COMPRESSED_FILE_EXTENSIONS) {
+            display.display_level(4, stdio.stderr, |out| {
+                writeln!(out, "File is already compressed : {} ", path.display())
+            })?;
+            return Ok(());
+        }
+    }
+    let source = open_src_file(input, prefs, display, stdio.stderr)?;
+    if let (Input::File(path), Some(metadata)) = (input, source.metadata()) {
+        verify_compression_source(path, metadata, resources.dictionary.as_ref())?;
+    }
+    let source_metadata = source.metadata().cloned();
+    let threaded = prefs.async_io
+        && source_metadata
+            .as_ref()
+            .and_then(util::get_file_size_stat)
+            .is_none_or(|size| size >= 3 * MAX_BLOCK_SIZE as u64);
+    resources.read.set_async(threaded)?;
+    resources.write.set_async(threaded)?;
+
+    let remove_source = prefs.remove_source && !ctx.has_stdout_output && !prefs.test_mode;
+    compress_filename_dst_file(
+        resources,
+        prefs,
+        ctx,
+        input,
+        source,
+        destination,
+        level,
+        display,
+        &mut *stdio.stdin,
+        &mut *stdio.stdout,
+        stdio.stderr,
+        trace,
+    )?;
+    ctx.files_processed += 1;
+    if let Input::File(path) = input {
+        if remove_source {
+            remove_file(path, source_metadata.as_ref(), display, stdio.stderr)?;
+        }
+    }
+    Ok(())
+}
+
+fn compress_filename(
+    prefs: &mut FilePreferences,
+    input: &Input,
+    destination: &Destination,
+    dictionary: Option<&DictionaryFile>,
+    options: EncoderOptions,
+    display: DisplayOptions,
+    stdio: &mut Stdio<'_>,
+    trace: Option<&TraceSink>,
+) -> CliResult<()> {
+    let mut ctx = FileContext::default();
+    let inputs = std::slice::from_ref(input);
+    ctx.set_total_files(inputs.len());
+    ctx.determine_has_stdin_input(inputs);
+    let suffix = prefs.compression_type.suffix();
+    let resolved = match destination {
+        Destination::Auto => determine_compressed_name(input, None, suffix),
+        Destination::FlatDirectory(dir) => determine_compressed_name(input, Some(dir), suffix),
+        Destination::MirroredDirectory(root) => match input {
+            Input::Stdin => Destination::Stdout,
+            Input::File(path) => {
+                let dir = util::create_mirrored_dest_dir_name(path, root).ok_or_else(|| {
+                    CliError::Policy(format!("Cannot mirror input path {}", path.display()))
+                })?;
+                util::mirror_source_files_directories(std::slice::from_ref(path), root);
+                determine_compressed_name(input, Some(&dir), suffix)
+            }
+        },
+        other => other.clone(),
+    };
+    ctx.set_has_stdout_output(matches!(resolved, Destination::Stdout));
+    let mut file_display = FileDisplay::new(DisplayOptions::default());
+    file_display.set_notification_level(display.level);
+    file_display.set_progress_setting(display.progress);
+    if let Some(size) = prefs.workers.job_size {
+        prefs.set_block_size(size, &file_display, stdio.stderr)?;
+    }
+    if prefs.workers.overlap_log.is_some() {
+        prefs.set_overlap_log(prefs.workers.overlap_log, &file_display, stdio.stderr)?;
+    }
+    multi_files_concat_warning(
+        &ctx,
+        prefs,
+        &resolved,
+        &file_display,
+        DISPLAY_LEVEL_DEFAULT,
+        stdio,
+    )?;
+    display_compression_parameters(prefs, &file_display, stdio.stderr)?;
+    thread::scope(|scope| {
+        let mut resources = CompressionResources::new(
+            scope,
+            prefs,
+            dictionary,
+            get_largest_file_size(inputs),
+            options,
+            &file_display,
+            stdio.stderr,
+        )?;
+        let result = compress_filename_src_file(
+            &mut resources,
+            prefs,
+            &mut ctx,
+            input,
+            &resolved,
+            options.level,
+            &mut file_display,
+            stdio,
+            trace,
+        );
+        result.and(resources.finish().map_err(CliError::from))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BatchMode {
+    Compress(EncoderOptions),
+    Decompress(DecoderOptions),
+}
+
+struct InputFailure {
+    error: CliError,
+    reported: bool,
+}
+
+impl From<CliError> for InputFailure {
+    fn from(error: CliError) -> Self {
+        Self {
+            error,
+            reported: false,
+        }
+    }
+}
+
+impl From<io::Error> for InputFailure {
+    fn from(error: io::Error) -> Self {
+        Self::from(CliError::from(error))
+    }
+}
+
+enum BatchResources<'io> {
+    Compress(CompressionResources<'io>, i32),
+    Decompress(DecompressionResources<'io>),
+}
+
+impl<'io> BatchResources<'io> {
+    fn write(&mut self) -> &mut WritePool<'io> {
+        match self {
+            Self::Compress(resources, _) => &mut resources.write,
+            Self::Decompress(resources) => &mut resources.write,
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Compress(resources, _) => resources.finish(),
+            Self::Decompress(resources) => resources.finish(),
+        }
+    }
+}
+
+// Each pool binding keeps its stream borrow until the worker has drained it.
+// Independent slots allow successive bindings to borrow the same process streams.
+struct StreamSlot<'a, T: ?Sized>(&'a Mutex<&'a mut T>);
+
+impl<T: Read + ?Sized> Read for StreamSlot<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("Input stream poisoned"))?
+            .read(buf)
+    }
+}
+
+impl<T: Write + ?Sized> Write for StreamSlot<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("Output stream poisoned"))?
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("Output stream poisoned"))?
+            .flush()
+    }
+}
+
+fn process_file_batch(
+    command: &FileCommand,
+    destination: &Destination,
+    mut prefs: FilePreferences,
+    mode: BatchMode,
+    display: DisplayOptions,
+    stdio: &mut Stdio<'_>,
+    trace: Option<&TraceSink>,
+) -> CliResult<()> {
+    let inputs = &command.inputs;
+    if inputs.is_empty() {
+        return Err(CliError::Policy("No input files to process".into()));
+    }
+    let mut ctx = FileContext::default();
+    ctx.set_total_files(inputs.len());
+    ctx.determine_has_stdin_input(inputs);
+    ctx.set_has_stdout_output(
+        !prefs.test_mode
+            && match destination {
+                Destination::Stdout => true,
+                Destination::File(_) => false,
+                // In a decode batch, stdin's implicit stdout is not a shared destination.
+                _ if matches!(mode, BatchMode::Decompress(_)) && inputs.len() > 1 => false,
+                _ => ctx.has_stdin_input,
+            },
+    );
+    let mut display = FileDisplay::new(display);
+    let shared = inputs.len() > 1
+        && !prefs.test_mode
+        && matches!(destination, Destination::Stdout | Destination::File(_));
+    let paths = if matches!(
+        destination,
+        Destination::FlatDirectory(_) | Destination::MirroredDirectory(_)
+    ) {
+        inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::File(path) => Some(path.clone()),
+                Input::Stdin => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let stdin = Mutex::new(&mut *stdio.stdin);
+    let stdout = Mutex::new(&mut *stdio.stdout);
+    let stderr = Mutex::new(&mut *stdio.stderr);
+    let mut slots: Vec<_> = (0..=inputs.len())
+        .map(|_| (StreamSlot(&stdin), StreamSlot(&stdout), StreamSlot(&stderr)))
+        .collect();
+    let mut file_stdio = slots.iter_mut().map(|(input, output, diagnostics)| Stdio {
+        stdin: input,
+        stdout: output,
+        stderr: diagnostics,
+        stdin_is_terminal: stdio.stdin_is_terminal,
+        stdout_is_terminal: stdio.stdout_is_terminal,
+        stderr_is_terminal: stdio.stderr_is_terminal,
+    });
+    let mut batch_stdio = file_stdio.next().expect("batch has a control stream slot");
+    let mut file_stdio: Vec<_> = file_stdio.collect();
+
+    thread::scope(|scope| {
+        let mut resources = match mode {
+            BatchMode::Compress(options) => {
+                if let Some(size) = prefs.workers.job_size {
+                    prefs.set_block_size(size, &display, batch_stdio.stderr)?;
+                }
+                if prefs.workers.overlap_log.is_some() {
+                    prefs.set_overlap_log(
+                        prefs.workers.overlap_log,
+                        &display,
+                        batch_stdio.stderr,
+                    )?;
+                }
+                display_compression_parameters(&prefs, &display, batch_stdio.stderr)?;
+                BatchResources::Compress(
+                    CompressionResources::new(
+                        scope,
+                        &mut prefs,
+                        command.dictionary.as_ref(),
+                        get_largest_file_size(inputs),
+                        options,
+                        &display,
+                        batch_stdio.stderr,
+                    )?,
+                    options.level,
+                )
+            }
+            BatchMode::Decompress(options) => {
+                BatchResources::Decompress(DecompressionResources::new(
+                    scope,
+                    &mut prefs,
+                    options,
+                    command.dictionary.as_ref(),
+                    &display,
+                    batch_stdio.stderr,
+                )?)
+            }
+        };
+        multi_files_concat_warning(&ctx, &mut prefs, destination, &display, 1, &mut batch_stdio)?;
+        let shared_output = if shared {
+            match destination {
+                Destination::File(path) => {
+                    if inputs.iter().any(|input| {
+                        matches!(input, Input::File(source)
+                        if source == path || util::is_same_file(source, path))
+                    }) {
+                        return Err(CliError::Policy(
+                            "Refusing to open an output file which will overwrite an input file"
+                                .into(),
+                        ));
+                    }
+                    let (file, kind, _) = open_dst_file(
+                        path,
+                        None,
+                        &ctx,
+                        &prefs,
+                        &display,
+                        batch_stdio.stdin,
+                        batch_stdio.stderr,
+                    )?;
+                    let stat = file.metadata().map_err(|error| path_error(path, error))?;
+                    resources.write().set_file(Some(file), kind)?;
+                    Some((path.as_path(), stat))
+                }
+                Destination::Stdout => {
+                    resources.write().set_stdout(&mut *batch_stdio.stdout)?;
+                    None
+                }
+                _ => unreachable!("shared destination must already be resolved"),
+            }
+        } else {
+            if let Destination::MirroredDirectory(root) = destination {
+                util::mirror_source_files_directories(&paths, root);
+            }
+            None
+        };
+
+        let mut failures = 0;
+        let entries = inputs.iter().zip(&mut file_stdio).enumerate();
+        let processing = (|| {
+            for (index, (input, stdio)) in entries {
+                ctx.current_file_index = index;
+                let before = ctx.files_processed;
+                let resolved = match (input, &shared_output) {
+                    // Check the opened destination too, including a newly created referent.
+                    (Input::File(source), Some((path, stat)))
+                        if fs::metadata(source).is_ok_and(|src_stat| {
+                            util::is_same_file_stat(source, path, &src_stat, stat)
+                        }) =>
+                    {
+                        Err(CliError::Policy(format!(
+                            "Refusing to use {} as both input and output",
+                            source.display()
+                        )))
+                    }
+                    _ => resolve_batch_destination(input, destination, &prefs, mode),
+                };
+                let result = match resolved {
+                    Ok(resolved) => match &mut resources {
+                        BatchResources::Compress(resources, level) => compress_filename_src_file(
+                            resources,
+                            &prefs,
+                            &mut ctx,
+                            input,
+                            &resolved,
+                            *level,
+                            &mut display,
+                            stdio,
+                            trace,
+                        )
+                        .map_err(InputFailure::from),
+                        BatchResources::Decompress(resources) => decompress_filename_src_file(
+                            resources,
+                            &prefs,
+                            &mut ctx,
+                            input,
+                            &resolved,
+                            &mut display,
+                            stdio,
+                            trace,
+                        ),
+                    },
+                    Err(error) => Err(error.into()),
+                };
+                match result {
+                    Ok(()) => ctx.files_processed = before + 1,
+                    Err(failure) if inputs.len() == 1 => return Err(failure.error),
+                    Err(InputFailure { error, reported }) => {
+                        ctx.files_processed = before;
+                        failures += 1;
+                        if !reported {
+                            display.display_level(1, batch_stdio.stderr, |out| {
+                                writeln!(out, "zstd: {error}")
+                            })?;
+                        }
+
+                        let write = resources.write();
+                        write.base.drain()?;
+                        // The encoder can return while holding its scratch job. Restore that slot
+                        // before rebinding the pool to the next independent output.
+                        while write.base.available_jobs.len() < write.base.total_io_jobs {
+                            write
+                                .base
+                                .available_jobs
+                                .push(IoJob::new(write.base.job_buffer_size)?);
+                        }
+                        if shared {
+                            write.sparse_write_end()?;
+                        } else if write.target().is_some() {
+                            write.close_file()?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let finish = resources.finish().map_err(CliError::from);
+        processing.and(finish)?;
+        if matches!(destination, Destination::FlatDirectory(_)) {
+            check_filename_collisions(&paths, &display, batch_stdio.stderr)?;
+        }
+        if ctx.should_display_multiple_file_summary() {
+            display.display_progress(batch_stdio.stderr, |out| write!(out, "\r{:79}\r", ""))?;
+            display.display_summary(batch_stdio.stderr, |out| match mode {
+                BatchMode::Compress(_) => {
+                    let input_size = human_size(ctx.total_bytes_input, &display, 6, 4);
+                    let output_size = human_size(ctx.total_bytes_output, &display, 6, 4);
+                    let count = ctx.files_processed;
+                    if ctx.total_bytes_input == 0 {
+                        writeln!(out, "{count:3} files compressed : ({input_size} => {output_size})")
+                    } else {
+                        let ratio = ctx.total_bytes_output as f64 / ctx.total_bytes_input as f64 * 100.0;
+                        writeln!(out, "{count:3} files compressed : {ratio:.2}% ({input_size} => {output_size})")
+                    }
+                }
+                BatchMode::Decompress(_) => writeln!(
+                    out, "{} files decompressed : {:6} bytes total ", ctx.files_processed, ctx.total_bytes_output,
+                ),
+            })?;
+        }
+        NonZeroUsize::new(failures).map_or(Ok(()), |count| Err(CliError::BatchFailed(count)))
+    })
+}
+
+fn resolve_batch_destination(
+    input: &Input,
+    destination: &Destination,
+    prefs: &FilePreferences,
+    mode: BatchMode,
+) -> CliResult<Destination> {
+    if prefs.test_mode {
+        return Ok(Destination::Auto);
+    }
+    let directory = match (destination, input) {
+        (Destination::File(_) | Destination::Stdout, _) => return Ok(destination.clone()),
+        (_, Input::Stdin) => return Ok(Destination::Stdout),
+        (Destination::Auto, _) => None,
+        (Destination::FlatDirectory(dir), _) => Some(dir.clone()),
+        (Destination::MirroredDirectory(root), Input::File(path)) => Some(
+            util::create_mirrored_dest_dir_name(path, root).ok_or_else(|| {
+                CliError::Policy(format!(
+                    "--output-dir-mirror cannot process '{}' into '{}'",
+                    path.display(),
+                    root.display()
+                ))
+            })?,
+        ),
+    };
+    match mode {
+        BatchMode::Compress(_) => Ok(determine_compressed_name(
+            input,
+            directory.as_deref(),
+            prefs.compression_type.suffix(),
+        )),
+        BatchMode::Decompress(_) => determine_decompressed_name(input, directory.as_deref()),
+    }
+}
+
+struct DecompressionResources<'io> {
+    decoder: Decoder,
+    dictionary_bytes: u64,
+    write: WritePool<'io>,
+    read: ReadPool<'io>,
+}
+
+impl<'io> DecompressionResources<'io> {
+    fn new(
+        scope: &'io thread::Scope<'io, '_>,
+        prefs: &mut FilePreferences,
+        mut options: DecoderOptions,
+        dictionary: Option<&DictionaryFile>,
+        display: &FileDisplay,
+        stderr: &mut dyn Write,
+    ) -> CliResult<Self> {
+        let dictionary = dictionary
+            .map(|dictionary| {
+                let path = match dictionary {
+                    DictionaryFile::Dictionary(path) | DictionaryFile::Prefix(path) => path,
+                };
+                dictionary_file_stat(path).map(|metadata| (path, metadata))
+            })
+            .transpose()?;
+        let dictionary_bytes = dictionary.as_ref().map_or(0, |(_, stat)| stat.len());
+        prefs
+            .memory_limit
+            .get_or_insert(1 << FrameHeader::DEFAULT_WINDOW_LOG_LIMIT);
+        if prefs.patch_from {
+            adjust_memory_limit_for_patch(prefs, dictionary_bytes, Some(0))?;
+        }
+        options.max_window_size = prefs.memory_limit;
+
+        let mut decoder = Decoder::new(options)?;
+        decoder.reset(ResetDirective::Session)?;
+        if let Some((path, stat)) = dictionary {
+            display.display_level(4, stderr, |out| {
+                writeln!(out, "Loading {} as dictionary ", path.display())
+            })?;
+            let limit = if prefs.patch_from {
+                prefs.memory_limit.expect("patch window limit was set")
+            } else {
+                DICT_SIZE_MAX
+            };
+            let bytes = read_dictionary(path, &stat, limit)?;
+            if prefs.patch_from {
+                decoder.set_prefix(bytes, DictionaryContentType::Raw)?;
+            } else {
+                decoder.load_dictionary(bytes, DictionaryContentType::Auto)?;
+            }
+        }
+
+        Ok(Self {
+            decoder,
+            dictionary_bytes,
+            write: WritePool::new(
+                scope,
+                prefs.async_io,
+                prefs.sparse,
+                prefs.test_mode,
+                decode::RECOMMENDED_OUTPUT_SIZE,
+            )?,
+            read: ReadPool::new(scope, prefs.async_io, decode::RECOMMENDED_INPUT_SIZE)?,
+        })
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let write = self.write.free();
+        write.and(self.read.free())
+    }
+}
+
+fn pass_through(resources: &mut DecompressionResources<'_>) -> io::Result<()> {
+    let block_size = (64 * KB)
+        .min(decode::RECOMMENDED_INPUT_SIZE)
+        .min(decode::RECOMMENDED_OUTPUT_SIZE);
+    loop {
+        resources.read.fill_buffer(block_size)?;
+        let input = resources.read.buffer();
+        let size = input.len().min(block_size);
+        if size == 0 {
+            return resources.write.sparse_write_end();
+        }
+        let mut job = resources.write.acquire_job()?;
+        job.buffer[..size].copy_from_slice(&input[..size]);
+        job.used_buffer_size = size;
+        resources.write.base.enqueue_job(job)?;
+        resources.read.consume_bytes(size);
+    }
+}
+
+fn display_window_error(
+    header: &[u8],
+    format: FrameFormat,
+    limit: usize,
+    input_name: &str,
+    display: &FileDisplay,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    let max_log = CompressionParameters::WINDOW_LOG_RANGE.end();
+    if let Ok(HeaderProbe::Complete(FrameHeader::Standard { window_size, .. })) =
+        decode::probe_header(header, format)
+    {
+        let log = u64::BITS - window_size.saturating_sub(1).leading_zeros();
+        display.display_level(1, stderr, |out| {
+            writeln!(
+                out,
+                "{input_name} : Window size larger than maximum : {window_size} > {limit} "
+            )
+        })?;
+        if log <= *max_log {
+            return display.display_level(1, stderr, |out| {
+                let mb = window_size.div_ceil(MB as u64);
+                writeln!(out, "{input_name} : Use --long={log} or --memory={mb}MB ")
+            });
+        }
+    }
+    display.display_level(1, stderr, |out| {
+        writeln!(
+            out,
+            "{input_name} : Window log larger than ZSTD_WINDOWLOG_MAX={max_log}; not supported "
+        )
+    })
+}
+
+fn decompress_zstd_frame(
+    resources: &mut DecompressionResources<'_>,
+    ctx: &FileContext,
+    input_name: &str,
+    already_decoded: u64,
+    display: &mut FileDisplay,
+    stderr: &mut dyn Write,
+    trace: Option<&TraceSink>,
+) -> Result<u64, InputFailure> {
+    let start = Instant::now();
+    resources
+        .decoder
+        .reset(ResetDirective::Session)
+        .map_err(CliError::from)?;
+    resources.read.fill_buffer(MAX_FRAME_HEADER_SIZE)?;
+    let mut header = [0; MAX_FRAME_HEADER_SIZE];
+    let header_size = resources.read.buffer().len().min(header.len());
+    header[..header_size].copy_from_slice(&resources.read.buffer()[..header_size]);
+    let mut decoded = 0;
+    let mut compressed = 0;
+    loop {
+        let mut job = resources.write.acquire_job()?;
+        let StreamProgress {
+            consumed,
+            produced,
+            status,
+        } = match resources
+            .decoder
+            .decode_step(resources.read.buffer(), &mut job.buffer)
+        {
+            Ok(progress) => progress,
+            Err(error) => {
+                resources.write.release_io_job(job);
+                display.display_level(1, stderr, |out| {
+                    writeln!(out, "{input_name} : Decoding error (36) : {error} ")
+                })?;
+                if error == CodecError::WindowTooLarge {
+                    let options = resources.decoder.options();
+                    display_window_error(
+                        &header[..header_size],
+                        options.format,
+                        options.max_window_size.expect("CLI window limit was set"),
+                        input_name,
+                        display,
+                        stderr,
+                    )?;
+                }
+                return Err(InputFailure {
+                    error: error.into(),
+                    reported: true,
+                });
+            }
+        };
+        if produced == 0 {
+            resources.write.release_io_job(job);
+        } else {
+            job.used_buffer_size = produced;
+            resources.write.base.enqueue_job(job)?;
+        }
+        let short = if display.prefs.level < 3 {
+            input_name.len().saturating_sub(20)
+        } else {
+            0
+        };
+        display.display_update_progress(stderr, |out| {
+            let name = String::from_utf8_lossy(&input_name.as_bytes()[short..]);
+            let size = util::make_human_readable_size(already_decoded + decoded);
+            if ctx.total_files > 1 {
+                write!(
+                    out,
+                    "\rDecompress: {:2}/{:2} files. Current: {name} : {:.*}{}...    ",
+                    ctx.current_file_index + 1,
+                    ctx.total_files,
+                    size.precision,
+                    size.value,
+                    size.suffix
+                )
+            } else {
+                write!(
+                    out,
+                    "\r{name:<20.20} : {:.*}{}...     ",
+                    size.precision, size.value, size.suffix
+                )
+            }
+        })?;
+        decoded += produced as u64;
+        compressed += consumed as u64;
+        resources.read.consume_bytes(consumed);
+        match status {
+            DecodeStatus::FrameFinished => {
+                resources.write.sparse_write_end()?;
+                if let Some(trace) = trace {
+                    trace.record(&TraceEvent {
+                        method: TraceMethod::Decompress,
+                        streaming: true,
+                        dictionary_bytes: resources.dictionary_bytes,
+                        uncompressed_bytes: decoded,
+                        compressed_bytes: compressed,
+                        elapsed: start.elapsed(),
+                    })?;
+                }
+                return Ok(decoded);
+            }
+            DecodeStatus::InProgress { next_input_hint } => {
+                let request = next_input_hint.clamp(1, decode::RECOMMENDED_INPUT_SIZE);
+                if resources.read.fill_buffer(request)? == 0 && consumed == 0 && produced == 0 {
+                    return Err(CliError::Policy(format!(
+                        "{input_name} : Read error (39) : premature end"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+}
+
+fn decompress_frames(
+    resources: &mut DecompressionResources<'_>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    destination: &Destination,
+    input_name: &str,
+    display: &mut FileDisplay,
+    stderr: &mut dyn Write,
+    trace: Option<&TraceSink>,
+) -> Result<(), InputFailure> {
+    let allow_pass_through = match prefs.pass_through {
+        ParameterSwitch::Enable => true,
+        ParameterSwitch::Disable => false,
+        ParameterSwitch::Auto => prefs.overwrite && *destination == Destination::Stdout,
+    };
+    let mut saw_frame = false;
+    let mut decoded = 0;
+    loop {
+        resources.read.fill_buffer(4)?;
+        let data = resources.read.buffer();
+        if data.is_empty() {
+            if !saw_frame {
+                return Err(
+                    CliError::Policy(format!("{input_name}: unexpected end of file")).into(),
+                );
+            }
+            break;
+        }
+        let Some(magic) = data.first_chunk::<4>() else {
+            if allow_pass_through {
+                return Ok(pass_through(resources)?);
+            }
+            return Err(CliError::Policy(format!("{input_name}: unknown header")).into());
+        };
+        if decode::identify_frame(data).is_some() {
+            decoded +=
+                decompress_zstd_frame(resources, ctx, input_name, decoded, display, stderr, trace)?;
+            saw_frame = true;
+            continue;
+        }
+        let foreign = match magic {
+            [31, 139, ..] => Some(("gzip", "HAVE_ZLIB")),
+            [0xFD, 0x37, ..] | [0x5D, 0, ..] => Some(("xz/lzma", "HAVE_LZMA")),
+            _ if u32::from_le_bytes(*magic) == LZ4_MAGIC_NUMBER => Some(("lz4", "HAVE_LZ4")),
+            _ => None,
+        };
+        if let Some((format, feature)) = foreign {
+            return Err(CliError::Policy(format!(
+                "{input_name}: {format} file cannot be uncompressed (zstd compiled without {feature}) -- ignored"
+            )).into());
+        }
+        if allow_pass_through {
+            return Ok(pass_through(resources)?);
+        }
+        return Err(CliError::Policy(format!("{input_name}: unsupported format")).into());
+    }
+
+    ctx.total_bytes_output += decoded;
+    display.display_progress(stderr, |out| write!(out, "\r{:79}\r", ""))?;
+    if ctx.should_display_file_summary(display) {
+        display.display_summary(stderr, |out| {
+            writeln!(out, "{input_name:<20}: {decoded} bytes ")
+        })?;
+    }
+    Ok(())
+}
+
+fn decompress_filename_dst_file<'io>(
+    resources: &mut DecompressionResources<'io>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    source: Option<(&Path, &Metadata)>,
+    file: OpenedSource,
+    destination: &Destination,
+    display: &mut FileDisplay,
+    stdin: &'io mut (dyn Read + Send),
+    stdout: &'io mut (dyn Write + Send),
+    stderr: &mut dyn Write,
+    trace: Option<&TraceSink>,
+) -> Result<(), InputFailure> {
+    let owns_destination = resources.write.target().is_none() && !prefs.test_mode;
+    let mut managed_output = None;
+    if owns_destination {
+        match destination {
+            Destination::Stdout => resources.write.set_stdout(stdout)?,
+            Destination::File(path) => {
+                let (file, kind, opened_path) =
+                    open_dst_file(path, source, ctx, prefs, display, stdin, stderr)?;
+                let cleanup = OutputCleanup::arm(&opened_path, &file)
+                    .map_err(|error| path_error(path, error))?;
+                let metadata_handle =
+                    if cleanup.is_some() && source.is_some_and(|(_, stat)| stat.is_file()) {
+                        Some(file.try_clone().map_err(|error| path_error(path, error))?)
+                    } else {
+                        None
+                    };
+                managed_output = Some((path, cleanup, metadata_handle));
+                resources.write.set_file(Some(file), kind)?;
+            }
+            _ => {
+                return Err(CliError::Policy("Unresolved decompression destination".into()).into());
+            }
+        }
+    }
+
+    let input_name = source.map_or_else(|| r"/*stdin*\".into(), |(path, _)| path.to_string_lossy());
+    let attach = match file {
+        OpenedSource::Stdin => resources.read.set_stdin(stdin),
+        OpenedSource::File(file, _) => resources.read.set_file(Some(file)),
+    };
+    let processing = (|| {
+        attach.map_err(|error| match source {
+            Some((path, _)) => path_error(path, error),
+            None => error.into(),
+        })?;
+        decompress_frames(
+            resources,
+            prefs,
+            ctx,
+            destination,
+            &input_name,
+            display,
+            stderr,
+            trace,
+        )
+    })();
+    let close = if owns_destination {
+        resources
+            .write
+            .close_file()
+            .map_err(|source| match destination {
+                Destination::File(path) => path_error(path, source),
+                _ => source.into(),
+            })
+    } else {
+        Ok(())
+    };
+    processing?;
+    close?;
+    if let Some((path, mut cleanup, file)) = managed_output {
+        if let (Some(file), Some((_, stat))) = (file, source) {
+            let updated = util::set_fd_stat(Some(&file), path, stat);
+            let times = stat.modified().and_then(|modified| {
+                file.set_times(
+                    FileTimes::new()
+                        .set_accessed(SystemTime::now())
+                        .set_modified(modified),
+                )
+            });
+            if !matches!(updated, Ok(0)) || times.is_err() {
+                display.display_level(4, stderr, |out| {
+                    writeln!(
+                        out,
+                        "zstd: could not copy all metadata to {}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+        if let Some(cleanup) = &mut cleanup {
+            cleanup.disarm();
+        }
+    }
+    Ok(())
+}
+
+fn decompress_filename_src_file<'io>(
+    resources: &mut DecompressionResources<'io>,
+    prefs: &FilePreferences,
+    ctx: &mut FileContext,
+    input: &Input,
+    destination: &Destination,
+    display: &mut FileDisplay,
+    stdio: &'io mut Stdio<'_>,
+    trace: Option<&TraceSink>,
+) -> Result<(), InputFailure> {
+    let path = match input {
+        Input::File(path) => Some(path.as_path()),
+        Input::Stdin => None,
+    };
+    if let Some(path) = path.filter(|path| path.is_dir()) {
+        return Err(
+            CliError::Policy(format!("{} is a directory -- ignored", path.display())).into(),
+        );
+    }
+    let source = open_src_file(input, prefs, display, stdio.stderr)?;
+    let metadata = source.metadata().cloned();
+    let threaded = prefs.async_io
+        && metadata
+            .as_ref()
+            .and_then(util::get_file_size_stat)
+            .is_none_or(|size| size >= 3 * MAX_BLOCK_SIZE as u64);
+    resources.read.set_async(threaded)?;
+    resources.write.set_async(threaded)?;
+
+    let processing = decompress_filename_dst_file(
+        resources,
+        prefs,
+        ctx,
+        path.zip(metadata.as_ref()),
+        source,
+        destination,
+        display,
+        &mut *stdio.stdin,
+        &mut *stdio.stdout,
+        stdio.stderr,
+        trace,
+    );
+    let close = resources.read.close_file().map_err(|source| match path {
+        Some(path) => path_error(path, source),
+        None => source.into(),
+    });
+    processing?;
+    close?;
+    if let Some(path) = path
+        .filter(|_| prefs.remove_source && !prefs.test_mode && *destination != Destination::Stdout)
+    {
+        remove_file(path, metadata.as_ref(), display, stdio.stderr)?;
+    }
+    Ok(())
+}
+
+const DECOMPRESSION_SUFFIXES: &[&str] = &[ZSTD_EXTENSION, TZSTD_EXTENSION, ZSTD_ALT_EXTENSION];
+const DECOMPRESSION_SUFFIX_HINT: &str = ".zst/.tzst";
+
+fn determine_decompressed_name(input: &Input, directory: Option<&Path>) -> CliResult<Destination> {
+    let Input::File(path) = input else {
+        return Ok(Destination::Stdout);
+    };
+    let bytes = path.as_os_str().as_bytes();
+    let suffix = DECOMPRESSION_SUFFIXES.iter().copied()
+        .find(|suffix| bytes.len() > suffix.len() && bytes.ends_with(suffix.as_bytes()))
+        .ok_or_else(|| CliError::Policy(format!(
+            "{}: unknown suffix ({DECOMPRESSION_SUFFIX_HINT} expected). Can't derive the output file name. Specify it with -o dstFileName. Ignoring.",
+            path.display()
+        )))?;
+    let result = directory.map_or_else(
+        || path.clone(),
+        |dir| create_filename_from_output_dir(path, dir),
+    );
+    let result = result.as_os_str().as_bytes();
+    let extension = if suffix == TZSTD_EXTENSION {
+        b".tar".as_slice()
+    } else {
+        b""
+    };
+    let stem = &result[..result.len() - suffix.len()];
+    Ok(Destination::File(
+        OsStr::from_bytes(&[stem, extension].concat()).into(),
+    ))
+}
+
+#[derive(Default)]
+struct FileInfo {
+    decompressed_size: u64,
+    compressed_size: u64,
+    window_size: u64,
+    frames: usize,
+    skippable: usize,
+    decompressed_unknown: bool,
+    uses_check: bool,
+    checksum: [u8; 4],
+    files: usize,
+    dictionary_id: u32,
+}
+
+impl FileInfo {
+    fn add(&mut self, info: &Self) {
+        self.frames += info.frames;
+        self.skippable += info.skippable;
+        self.compressed_size = self.compressed_size.wrapping_add(info.compressed_size);
+        self.decompressed_size = self.decompressed_size.wrapping_add(info.decompressed_size);
+        self.decompressed_unknown |= info.decompressed_unknown;
+        self.uses_check &= info.uses_check;
+        self.files += info.files;
+    }
+
+    fn ratio(&self) -> f64 {
+        if self.compressed_size == 0 {
+            0.0
+        } else {
+            self.decompressed_size as f64 / self.compressed_size as f64
+        }
+    }
+}
+
+enum InfoError {
+    Frame(String),
+    NotZstd { incomplete: bool },
+    File(CliError),
+    Truncated { position: u64 },
+    Diagnostics(io::Error),
+}
+
+fn analyze_frames(
+    info: &mut FileInfo,
+    file: &mut (impl Read + Seek),
+    stderr: &mut dyn Write,
+) -> Result<(), InfoError> {
+    loop {
+        let frame_start = file
+            .stream_position()
+            .map_err(|error| InfoError::Frame(error.to_string()))?;
+        let mut header = [0; MAX_FRAME_HEADER_SIZE];
+        let mut len = 0;
+        while len < header.len() {
+            match file.read(&mut header[len..]) {
+                Ok(0) => break,
+                Ok(count) => len += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(InfoError::Frame(format!(
+                        "Error while reading frame header: {error}"
+                    )))
+                }
+            }
+        }
+        if len == 0 && info.compressed_size != 0 {
+            return if frame_start == info.compressed_size {
+                Ok(())
+            } else {
+                Err(InfoError::Truncated {
+                    position: frame_start,
+                })
+            };
+        }
+        if len < 5 {
+            return Err(InfoError::NotZstd { incomplete: true });
+        }
+        let kind = decode::identify_frame(&header[..len]);
+        if !matches!(
+            kind,
+            Some(decode::FrameKind::Standard | decode::FrameKind::Skippable { .. })
+        ) {
+            return Err(InfoError::NotZstd { incomplete: false });
+        }
+        match decode::probe_header(&header[..len], FrameFormat::Standard) {
+            Ok(HeaderProbe::Complete(FrameHeader::Skippable { payload_size, .. })) => {
+                let delta = 8 + i64::from(payload_size) - len as i64;
+                file.seek_relative(delta).map_err(|error| {
+                    InfoError::Frame(format!(
+                        "Error: could not find end of skippable frame: {error}"
+                    ))
+                })?;
+                info.skippable += 1;
+            }
+            Ok(HeaderProbe::Complete(FrameHeader::Standard {
+                content_size,
+                window_size,
+                header_size,
+                dictionary_id,
+                checksum,
+                ..
+            })) => {
+                match content_size {
+                    Some(size) if size < u64::MAX - 1 => {
+                        info.decompressed_size = info.decompressed_size.wrapping_add(size);
+                    }
+                    _ => info.decompressed_unknown = true,
+                }
+                if info.dictionary_id != 0 && info.dictionary_id != dictionary_id {
+                    write!(stderr, "WARNING: File contains multiple frames with different dictionary IDs. Showing dictID 0 instead")
+                        .map_err(InfoError::Diagnostics)?;
+                    info.dictionary_id = 0;
+                } else {
+                    info.dictionary_id = dictionary_id;
+                }
+                info.window_size = window_size;
+                file.seek_relative(header_size as i64 - len as i64)
+                    .map_err(|error| {
+                        InfoError::Frame(format!(
+                            "Error: could not move to end of frame header: {error}"
+                        ))
+                    })?;
+                loop {
+                    let mut block = [0; 3];
+                    file.read_exact(&mut block).map_err(|error| {
+                        InfoError::Frame(format!("Error while reading block header: {error}"))
+                    })?;
+                    let block = u32::from_le_bytes([block[0], block[1], block[2], 0]);
+                    let payload_size = match (block >> 1) & 3 {
+                        1 => 1,
+                        3 => return Err(InfoError::Frame("Error: unsupported block type".into())),
+                        _ => i64::from(block >> 3),
+                    };
+                    file.seek_relative(payload_size).map_err(|error| {
+                        InfoError::Frame(format!("Error: could not skip to end of block: {error}"))
+                    })?;
+                    if block & 1 == 1 {
+                        break;
+                    }
+                }
+                if checksum {
+                    info.uses_check = true;
+                    file.read_exact(&mut info.checksum).map_err(|error| {
+                        InfoError::Frame(format!("Error: could not read checksum: {error}"))
+                    })?;
+                }
+                info.frames += 1;
+            }
+            Ok(HeaderProbe::NeedMore { .. }) | Err(_) => {
+                if kind == Some(decode::FrameKind::Standard) {
+                    info.decompressed_unknown = true;
+                }
+                return Err(InfoError::Frame(
+                    "Error: could not decode frame header".into(),
+                ));
+            }
+        }
+    }
+}
+
+fn get_file_info(
+    info: &mut FileInfo,
+    path: &Path,
+    stderr: &mut dyn Write,
+) -> Result<(), InfoError> {
+    let not_regular = || {
+        InfoError::File(CliError::Policy(format!(
+            "Error : {} is not a file",
+            path.display()
+        )))
+    };
+    match fs::metadata(path) {
+        Ok(stat) if stat.is_file() => (),
+        Ok(_) => return Err(not_regular()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_regular()),
+        Err(error) => return Err(InfoError::File(path_error(path, error))),
+    }
+    let file = File::open(path).map_err(|error| InfoError::File(path_error(path, error)))?;
+    let stat = file
+        .metadata()
+        .map_err(|error| InfoError::File(path_error(path, error)))?;
+    if !stat.is_file() {
+        return Err(not_regular());
+    }
+    info.compressed_size = stat.len();
+    info.files = 1;
+    analyze_frames(info, &mut io::BufReader::new(file), stderr)
+}
+
+fn display_info_row(
+    info: &FileInfo,
+    label: &[u8],
+    check: &str,
+    display: &FileDisplay,
+    stdout: &mut dyn Write,
+) -> io::Result<()> {
+    let frames = info.frames + info.skippable;
+    let skips = info.skippable;
+    let compressed = human_size(info.compressed_size, display, 6, 4);
+    if info.decompressed_unknown {
+        write!(
+            stdout,
+            "{frames:6}  {skips:5}  {compressed}                       {check:>5}  "
+        )?;
+    } else {
+        let decompressed = human_size(info.decompressed_size, display, 8, 4);
+        write!(
+            stdout,
+            "{frames:6}  {skips:5}  {compressed}  {decompressed}  {:5.3}  {check:>5}  ",
+            info.ratio(),
+        )?;
+    }
+    stdout.write_all(label)?;
+    writeln!(stdout)
+}
+
+fn display_info(
+    info: &FileInfo,
+    path: &Path,
+    display: &FileDisplay,
+    stdout: &mut dyn Write,
+) -> io::Result<()> {
+    let check = if info.uses_check { "XXH64" } else { "None" };
+    let label = path.as_os_str().as_bytes();
+    if display.prefs.level <= 2 {
+        return display_info_row(info, label, check, display, stdout);
+    }
+    stdout.write_all(label)?;
+    stdout.write_all(b" \n")?;
+    writeln!(stdout, "# Zstandard Frames: {}", info.frames)?;
+    if info.skippable != 0 {
+        writeln!(stdout, "# Skippable Frames: {}", info.skippable)?;
+    }
+    writeln!(stdout, "DictID: {}", info.dictionary_id)?;
+    let show_size = |stdout: &mut dyn Write, field, size| {
+        let human = human_size(size, display, 0, 0);
+        writeln!(stdout, "{field}: {human} ({size} B)")
+    };
+    show_size(stdout, "Window Size", info.window_size)?;
+    show_size(stdout, "Compressed Size", info.compressed_size)?;
+    if !info.decompressed_unknown {
+        show_size(stdout, "Decompressed Size", info.decompressed_size)?;
+        writeln!(stdout, "Ratio: {:.4}", info.ratio())?;
+    }
+    if info.uses_check && info.frames == 1 {
+        writeln!(
+            stdout,
+            "Check: {check} {:08x}",
+            u32::from_le_bytes(info.checksum)
+        )?;
+    } else {
+        writeln!(stdout, "Check: {check}")?;
+    }
+    writeln!(stdout)
+}
+
+fn list_file(
+    total: &mut FileInfo,
+    path: &Path,
+    display: &FileDisplay,
+    stdio: &mut Stdio<'_>,
+) -> CliResult<bool> {
+    let mut info = FileInfo::default();
+    let success = match get_file_info(&mut info, path, stdio.stderr) {
+        Ok(()) => true,
+        Err(InfoError::Frame(error)) => {
+            display.display_level(1, stdio.stderr, |out| {
+                writeln!(out, "{error} \nError while parsing \"{}\" ", path.display())
+            })?;
+            false
+        }
+        Err(InfoError::Diagnostics(error)) => return Err(error.into()),
+        Err(error) => {
+            match error {
+                InfoError::NotZstd { incomplete } => {
+                    if incomplete {
+                        display.display_level(1, stdio.stderr, |out| {
+                            writeln!(out, "Error: reached end of file with incomplete frame ")
+                        })?;
+                    }
+                    stdio.stdout.write_all(b"File \"")?;
+                    stdio.stdout.write_all(path.as_os_str().as_bytes())?;
+                    stdio.stdout.write_all(b"\" not compressed by zstd \n")?;
+                }
+                InfoError::File(error) => {
+                    display.display_level(1, stdio.stderr, |out| writeln!(out, "{error} "))?
+                }
+                InfoError::Truncated { position } => {
+                    display.display_level(1, stdio.stderr, |out| {
+                        writeln!(out, "Error: seeked to position {position}, which is beyond file size of {}\n ", info.compressed_size)
+                    })?;
+                    stdio.stdout.write_all(b"File \"")?;
+                    stdio.stdout.write_all(path.as_os_str().as_bytes())?;
+                    stdio.stdout.write_all(b"\" is truncated \n")?;
+                }
+                _ => unreachable!("other status handled above"),
+            }
+            if display.prefs.level > 2 {
+                writeln!(stdio.stdout)?;
+            }
+            return Ok(false);
+        }
+    };
+    display_info(&info, path, display, stdio.stdout)?;
+    total.add(&info);
+    Ok(success)
+}
+
+#[cfg(test)]
+mod batch_file_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn with_directory(test: impl FnOnce(&Path) -> CliResult<()>) -> CliResult<()> {
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zstd-batch-{}-{time}-{sequence}", process::id()));
+        fs::create_dir(&dir)?;
+        let result = test(&dir);
+        for entry in fs::read_dir(&dir)? {
+            fs::remove_file(entry?.path())?;
+        }
+        fs::remove_dir(dir)?;
+        result
+    }
+
+    fn operate(
+        input: &[u8],
+        level: i32,
+        run: impl FnOnce(DisplayOptions, &mut Stdio<'_>) -> CliResult<()>,
+    ) -> (CliResult<()>, Vec<u8>, String) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = run(
+            DisplayOptions {
+                level,
+                progress: ParameterSwitch::Disable,
+            },
+            &mut Stdio {
+                stdin: &mut Cursor::new(input),
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdin_is_terminal: false,
+                stdout_is_terminal: false,
+                stderr_is_terminal: false,
+            },
+        );
+        (result, stdout, String::from_utf8(stderr).unwrap())
+    }
+
+    fn command(mode: FileMode, inputs: Vec<Input>) -> FileCommand {
+        FileCommand {
+            mode,
+            inputs,
+            dictionary: None,
+            force: true,
+            remove_source: false,
+            exclude_compressed: false,
+            async_io: true,
+            pass_through: ParameterSwitch::Auto,
+        }
+    }
+
+    fn raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = zstd_core::wire::FRAME_MAGIC.to_le_bytes().to_vec();
+        frame.extend([0x20, u8::try_from(payload.len()).unwrap()]);
+        let block = ((payload.len() as u32) << 3) | 1;
+        frame.extend(&block.to_le_bytes()[..3]);
+        frame.extend(payload);
+        frame
+    }
+
+    #[test]
+    fn compression_batch_retains_order_and_continues_after_an_input_error() -> CliResult<()> {
+        with_directory(|dir| {
+            let first = dir.join("first");
+            let last = dir.join("last");
+            fs::write(&first, b"first")?;
+            fs::write(&last, b"last")?;
+            let inputs = vec![
+                Input::File(first),
+                Input::File(dir.join("missing")),
+                Input::File(last),
+            ];
+            let command = command(
+                FileMode::Compress {
+                    destination: Destination::Stdout,
+                    options: EncoderOptions::default(),
+                    stream_size: None,
+                    adaptive_levels: None,
+                },
+                inputs,
+            );
+            let (result, compressed, stderr) = operate(b"", 2, |display, stdio| {
+                process_files(&command, display, stdio, None)
+            });
+            assert!(matches!(result, Err(CliError::BatchFailed(count)) if count.get() == 1));
+            assert!(stderr.contains("2 files compressed"));
+            let mut plain = [0; 9];
+            assert_eq!(decode::decompress(&compressed, &mut plain)?, plain.len());
+            assert_eq!(&plain, b"firstlast");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn empty_inputs_produce_separate_frames_and_a_summary_without_ratio() -> CliResult<()> {
+        with_directory(|dir| {
+            let first = dir.join("first");
+            let second = dir.join("second");
+            fs::write(&first, [])?;
+            fs::write(&second, [])?;
+            let command = command(
+                FileMode::Compress {
+                    destination: Destination::FlatDirectory(dir.to_owned()),
+                    options: EncoderOptions::default(),
+                    stream_size: None,
+                    adaptive_levels: None,
+                },
+                vec![Input::File(first), Input::File(second)],
+            );
+            let (result, stdout, stderr) = operate(b"", 2, |display, stdio| {
+                process_files(&command, display, stdio, None)
+            });
+            result?;
+            assert!(stdout.is_empty());
+            let summary = stderr.trim();
+            assert!(summary.starts_with("2 files compressed : ("));
+            assert_eq!(summary.lines().count(), 1);
+            assert!(!summary.contains('%'));
+            for name in ["first.zst", "second.zst"] {
+                let frame = fs::read(dir.join(name))?;
+                assert_eq!(decode::frame_content_size(&frame)?, Some(0));
+                assert_eq!(decode::decompress(&frame, &mut [])?, 0);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn decoder_reuses_the_loaded_dictionary_for_concatenated_frames() -> CliResult<()> {
+        with_directory(|dir| {
+            let dictionary = dir.join("dictionary");
+            let bytes: Vec<u8> = (0..4096)
+                .scan(1u32, |state, _| {
+                    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    Some((*state >> 24) as u8)
+                })
+                .collect();
+            fs::write(&dictionary, &bytes)?;
+            let mut compress = command(
+                FileMode::Compress {
+                    destination: Destination::Stdout,
+                    options: EncoderOptions::default(),
+                    stream_size: None,
+                    adaptive_levels: None,
+                },
+                vec![Input::Stdin],
+            );
+            compress.dictionary = Some(DictionaryFile::Dictionary(dictionary.clone()));
+            let (result, frame, _) = operate(&bytes, 1, |display, stdio| {
+                process_files(&compress, display, stdio, None)
+            });
+            result?;
+
+            let frames = frame.repeat(2);
+            let mut decompress = command(
+                FileMode::Decompress {
+                    destination: Destination::Stdout,
+                    options: DecoderOptions::default(),
+                    sparse: ParameterSwitch::Disable,
+                },
+                vec![Input::Stdin],
+            );
+            let run = |command: &FileCommand| {
+                operate(&frames, 1, |display, stdio| {
+                    process_files(command, display, stdio, None)
+                })
+            };
+            assert!(run(&decompress).0.is_err());
+
+            decompress.dictionary = Some(DictionaryFile::Dictionary(dictionary));
+            let (result, output, _) = run(&decompress);
+            result?;
+            assert_eq!(output, bytes.repeat(2));
+
+            let missing = dir.join("missing");
+            decompress.dictionary = Some(DictionaryFile::Dictionary(missing.clone()));
+            let (result, output, _) = run(&decompress);
+            assert!(matches!(
+                result,
+                Err(CliError::Io { path: Some(path), source })
+                    if path == missing && source.kind() == io::ErrorKind::NotFound
+            ));
+            assert!(output.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pass_through_copies_multiple_buffers_and_a_short_tail() -> CliResult<()> {
+        let input = b"plain data with \0 binary bytes\n".repeat(12_001);
+        let mut command = command(
+            FileMode::Decompress {
+                destination: Destination::Stdout,
+                options: DecoderOptions::default(),
+                sparse: ParameterSwitch::Disable,
+            },
+            vec![Input::Stdin],
+        );
+        let run = |command: &FileCommand| {
+            operate(&input, 1, |display, stdio| {
+                process_files(command, display, stdio, None)
+            })
+        };
+        for async_io in [false, true] {
+            command.async_io = async_io;
+            command.pass_through = ParameterSwitch::Auto;
+            let (result, output, _) = run(&command);
+            result?;
+            assert_eq!(output, input);
+
+            command.pass_through = ParameterSwitch::Disable;
+            let (result, output, _) = run(&command);
+            assert!(
+                matches!(result, Err(CliError::Policy(message)) if message.contains("unsupported format"))
+            );
+            assert!(output.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decompression_handles_read_ahead_and_passes_through_only_unknown_input() -> CliResult<()> {
+        let mut frames = raw_frame(b"before");
+        frames.extend(zstd_core::wire::SKIPPABLE_MAGIC_START.to_le_bytes());
+        let skip_size = (2 * decode::RECOMMENDED_INPUT_SIZE + 1) as u32;
+        frames.extend(skip_size.to_le_bytes());
+        frames.resize(frames.len() + skip_size as usize, 0);
+        frames.extend(raw_frame(b"after"));
+        let command = command(
+            FileMode::Decompress {
+                destination: Destination::Stdout,
+                options: DecoderOptions::default(),
+                sparse: ParameterSwitch::Disable,
+            },
+            vec![Input::Stdin],
+        );
+        let run = |input: &[u8]| {
+            operate(input, 1, |display, stdio| {
+                process_files(&command, display, stdio, None)
+            })
+        };
+        let (result, output, _) = run(&frames);
+        result?;
+        assert_eq!(output, b"beforeafter");
+
+        frames.extend(b"tail");
+        let (result, output, _) = run(&frames);
+        result?;
+        assert_eq!(output, b"beforeaftertail");
+        assert!(run(&[]).0.is_err());
+        assert!(run(&[31, 139, 0, 0]).0.is_err());
+        assert!(run(&raw_frame(b"truncated")[..10]).0.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn listing_skips_rle_payloads_and_reports_truncated_files() -> CliResult<()> {
+        with_directory(|dir| {
+            let named = dir.join("data.zst");
+            let truncated = dir.join("truncated.zst");
+            let mut data = zstd_core::wire::FRAME_MAGIC.to_le_bytes().to_vec();
+            // A checksummed single-segment frame whose RLE block regenerates 100 bytes.
+            data.extend([0x24, 100, 0x23, 3, 0, b'x', 0x78, 0x56, 0x34, 0x12]);
+            data.extend(zstd_core::wire::SKIPPABLE_MAGIC_START.to_le_bytes());
+            data.extend(8u32.to_le_bytes());
+            fs::write(&truncated, &data)?;
+            data.extend([0; 8]);
+            fs::write(&named, data)?;
+            let (result, stdout, _) = operate(b"", 3, |display, stdio| {
+                list_files(&[named, truncated], display, stdio)
+            });
+            assert!(matches!(result, Err(CliError::BatchFailed(count)) if count.get() == 1));
+            let output = String::from_utf8(stdout).unwrap();
+            assert!(output.contains("# Zstandard Frames: 1\n# Skippable Frames: 1\n"));
+            assert!(output.contains("Decompressed Size: 100 B (100 B)"));
+            assert!(output.contains("Check: XXH64 12345678"));
+            assert!(output.contains("truncated.zst\" is truncated"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn mixed_decode_batch_removes_only_successful_named_sources() -> CliResult<()> {
+        with_directory(|dir| {
+            let bad = dir.join("bad.zst");
+            let good = dir.join("good.tzst");
+            fs::write(&bad, &raw_frame(b"truncated")[..10])?;
+            fs::write(&good, raw_frame(b"archive"))?;
+            let run = |destination| {
+                let mut command = command(
+                    FileMode::Decompress {
+                        destination,
+                        options: DecoderOptions::default(),
+                        sparse: ParameterSwitch::Auto,
+                    },
+                    vec![
+                        Input::File(bad.clone()),
+                        Input::Stdin,
+                        Input::File(good.clone()),
+                    ],
+                );
+                command.remove_source = true;
+                operate(&raw_frame(b"piped"), 1, |display, stdio| {
+                    process_files(&command, display, stdio, None)
+                })
+            };
+            let (result, stdout, _) = run(Destination::Stdout);
+            assert!(
+                matches!(result, Err(CliError::Policy(message)) if message.contains("piped to stdout"))
+            );
+            assert!(stdout.is_empty());
+            assert!(good.try_exists()?);
+
+            let (result, stdout, _) = run(Destination::Auto);
+            assert!(matches!(result, Err(CliError::BatchFailed(count)) if count.get() == 1));
+            assert_eq!(stdout, b"piped");
+            assert!(bad.try_exists()?);
+            assert!(!dir.join("bad").try_exists()?);
+            assert!(!good.try_exists()?);
+            assert_eq!(fs::read(dir.join("good.tar"))?, b"archive");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn batch_reports_window_limit_errors_once_and_continues() -> CliResult<()> {
+        with_directory(|dir| {
+            let oversized = dir.join("oversized.zst");
+            let window = (128u32 << 20) + 1;
+            let mut header = zstd_core::wire::FRAME_MAGIC.to_le_bytes().to_vec();
+            header.push(0xa0); // Single segment with a four-byte content size.
+            header.extend(window.to_le_bytes());
+            fs::write(&oversized, header)?;
+
+            for max_window_size in [None, Some(MB)] {
+                let command = command(
+                    FileMode::Decompress {
+                        destination: Destination::Auto,
+                        options: DecoderOptions {
+                            max_window_size,
+                            ..DecoderOptions::default()
+                        },
+                        sparse: ParameterSwitch::Disable,
+                    },
+                    vec![Input::File(oversized.clone()), Input::Stdin],
+                );
+                let (result, stdout, stderr) = operate(&raw_frame(b"next"), 1, |display, stdio| {
+                    process_files(&command, display, stdio, None)
+                });
+                assert!(matches!(result, Err(CliError::BatchFailed(count)) if count.get() == 1));
+                assert_eq!(stdout, b"next");
+                assert!(!dir.join("oversized").try_exists()?);
+                let limit = max_window_size.unwrap_or(128 * MB);
+                assert!(stderr.contains(&format!(
+                    "Window size larger than maximum : {window} > {limit}"
+                )));
+                assert_eq!(
+                    stderr
+                        .matches(&CodecError::WindowTooLarge.to_string())
+                        .count(),
+                    1
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn decompression_progress_excludes_the_current_step() -> CliResult<()> {
+        let command = command(
+            FileMode::Decompress {
+                destination: Destination::Stdout,
+                options: DecoderOptions::default(),
+                sparse: ParameterSwitch::Disable,
+            },
+            vec![Input::Stdin],
+        );
+        let mut frames = raw_frame(b"first");
+        frames.extend(raw_frame(b"second"));
+        let (result, stdout, stderr) = operate(&frames, 4, |mut display, stdio| {
+            display.progress = ParameterSwitch::Enable;
+            process_files(&command, display, stdio, None)
+        });
+        result?;
+        assert_eq!(stdout, b"firstsecond");
+        assert!(stderr.contains(" : 0 B..."));
+        assert!(stderr.contains(" : 5 B..."));
+        assert!(stderr.contains("11 bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_and_verbose_listing_keep_filename_bytes() -> io::Result<()> {
+        let name = b"data-\xff.zst";
+        let path = Path::new(OsStr::from_bytes(name));
+        let info = FileInfo {
+            frames: 1,
+            ..FileInfo::default()
+        };
+        for level in [2, 3] {
+            let display = FileDisplay::new(DisplayOptions {
+                level,
+                ..DisplayOptions::default()
+            });
+            let mut stdout = Vec::new();
+            display_info(&info, path, &display, &mut stdout)?;
+            assert!(stdout.windows(name.len()).any(|bytes| bytes == name));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod compression_file_tests {
+    use super::*;
+    use std::io::Cursor;
+    use zstd_codec::decode;
+
+    fn command(input: Input, destination: Destination, stream_size: Option<u64>) -> FileCommand {
+        FileCommand {
+            mode: FileMode::Compress {
+                options: EncoderOptions {
+                    frame: FilePreferences::default().frame,
+                    ..EncoderOptions::default()
+                },
+                destination,
+                stream_size,
+                adaptive_levels: None,
+            },
+            inputs: vec![input],
+            dictionary: None,
+            force: false,
+            remove_source: false,
+            exclude_compressed: false,
+            async_io: true,
+            pass_through: ParameterSwitch::Auto,
+        }
+    }
+
+    fn run_compression(command: &FileCommand, input: &[u8]) -> CliResult<Vec<u8>> {
+        let mut stdout = Vec::new();
+        process_files(
+            command,
+            DisplayOptions {
+                level: 1,
+                progress: ParameterSwitch::Disable,
+            },
+            &mut Stdio {
+                stdin: &mut Cursor::new(input),
+                stdout: &mut stdout,
+                stderr: &mut Vec::new(),
+                stdin_is_terminal: false,
+                stdout_is_terminal: false,
+                stderr_is_terminal: false,
+            },
+            None,
+        )?;
+        Ok(stdout)
+    }
+
+    fn verify_frame(frame: &[u8], data: &[u8]) -> CliResult<()> {
+        let mut decoded = vec![0; data.len()];
+        assert_eq!(decode::decompress(frame, &mut decoded)?, data.len());
+        assert_eq!(decoded, data);
+        Ok(())
+    }
+
+    #[test]
+    fn new_file_preferences_enable_cli_framing_without_search_overrides() {
+        let prefs = FilePreferences::default();
+        assert_eq!(prefs.compression_type, CompressionType::Zstd);
+        assert!(prefs.frame.write_checksum && prefs.frame.write_dictionary_id);
+        assert!(!prefs.overwrite && !prefs.remove_source);
+        assert_eq!(prefs.workers.workers, 1);
+        assert_eq!(prefs.workers.overlap_log, None);
+        assert_eq!(prefs.long_distance.bucket_size_log, None);
+        assert_eq!(prefs.long_distance.hash_rate_log, None);
+        assert_eq!(prefs.pass_through, ParameterSwitch::Auto);
+
+        let ctx = FileContext::default();
+        let display = FileDisplay::new(DisplayOptions {
+            level: 1,
+            progress: ProgressSetting::Auto,
+        });
+        assert!(ctx.should_display_file_summary(&display));
+        assert!(!ctx.should_display_multiple_file_summary());
+    }
+
+    #[test]
+    fn patch_limits_and_batch_summary_policy_follow_file_sizes() -> CliResult<()> {
+        let mut prefs = FilePreferences::default();
+        let mut options = EncoderOptions::default();
+        let mut display = FileDisplay::new(DisplayOptions {
+            level: DISPLAY_LEVEL_DEFAULT,
+            progress: ParameterSwitch::Auto,
+        });
+        let mut stderr = Vec::new();
+        assert!(adjust_memory_limit_for_patch(&mut prefs, 0, None).is_err());
+        adjust_parameters_for_patch(
+            &mut prefs,
+            &mut options,
+            4096,
+            Some(1024),
+            &display,
+            &mut stderr,
+        )?;
+        assert_eq!(prefs.memory_limit, Some(4096));
+        assert_eq!(options.search.window_log, Some(11));
+
+        let mut ctx = FileContext::default();
+        ctx.set_total_files(2);
+        assert!(!ctx.should_display_file_summary(&display));
+        assert!(!ctx.should_display_multiple_file_summary());
+        ctx.files_processed = 1;
+        assert!(ctx.should_display_multiple_file_summary());
+        display.set_notification_level(3);
+        assert!(ctx.should_display_file_summary(&display));
+        stderr.clear();
+        check_filename_collisions(&["a/input".into(), "b/input".into()], &display, &mut stderr)?;
+        assert_eq!(stderr, b"WARNING: Two files have same filename: input\n");
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_bounds_survive_updates_while_disabled() -> CliResult<()> {
+        let mut prefs = FilePreferences::default();
+        let display = FileDisplay::new(DisplayOptions {
+            level: 4,
+            progress: ParameterSwitch::Disable,
+        });
+        let mut stderr = Vec::new();
+        prefs.set_adapt_min(-7)?;
+        prefs.set_adapt_max(9);
+        prefs.set_adaptive_mode(true)?;
+        display_compression_parameters(&prefs, &display, &mut stderr)?;
+        assert!(String::from_utf8_lossy(&stderr).contains("--adapt=min=-7,max=9"));
+
+        prefs.set_adaptive_mode(false)?;
+        prefs.set_adapt_max(5);
+        stderr.clear();
+        display_compression_parameters(&prefs, &display, &mut stderr)?;
+        assert!(!String::from_utf8_lossy(&stderr).contains("--adapt="));
+
+        prefs.set_adaptive_mode(true)?;
+        stderr.clear();
+        display_compression_parameters(&prefs, &display, &mut stderr)?;
+        assert!(String::from_utf8_lossy(&stderr).contains("--adapt=min=-7,max=5"));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_pledged_stdin_finishes_with_a_progress_update() -> CliResult<()> {
+        let command = command(Input::Stdin, Destination::Stdout, Some(5));
+        let mut frame = Vec::new();
+        let mut stderr = Vec::new();
+        process_files(
+            &command,
+            DisplayOptions {
+                level: 4,
+                progress: ParameterSwitch::Auto,
+            },
+            &mut Stdio {
+                stdin: &mut io::empty(),
+                stdout: &mut frame,
+                stderr: &mut stderr,
+                stdin_is_terminal: false,
+                stdout_is_terminal: false,
+                stderr_is_terminal: false,
+            },
+            None,
+        )?;
+        assert_eq!(decode::frame_content_size(&frame)?, Some(0));
+        assert!(String::from_utf8_lossy(&stderr).contains("Buffered:"));
+        verify_frame(&frame, b"")
+    }
+
+    #[test]
+    fn streamed_compression_drains_async_output_and_checks_the_pledge() -> CliResult<()> {
+        let data = b"abcdef01234567".repeat(MAX_BLOCK_SIZE / 4);
+        let pledged = command(Input::Stdin, Destination::Stdout, Some(data.len() as u64));
+        let frame = run_compression(&pledged, &data)?;
+        assert_eq!(decode::frame_content_size(&frame)?, Some(data.len() as u64));
+        verify_frame(&frame, &data)?;
+
+        assert!(run_compression(&pledged, &data[..data.len() - 1]).is_err());
+        let unpledged = command(Input::Stdin, Destination::Stdout, None);
+        let frame = run_compression(&unpledged, &data)?;
+        assert_eq!(decode::frame_content_size(&frame)?, None);
+        verify_frame(&frame, &data)
+    }
+
+    #[test]
+    fn file_compression_protects_aliases_and_removes_only_successful_sources() -> CliResult<()> {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("zstd-compression-{}-{unique}", process::id()));
+        fs::create_dir(&directory)?;
+        let source = directory.join("source");
+        let destination = directory.join("destination.zst");
+        let data = b"content that must survive a failed compression";
+        fs::write(&source, data)?;
+        fs::hard_link(&source, &destination)?;
+
+        let mut named = command(
+            Input::File(source.clone()),
+            Destination::File(destination.clone()),
+            None,
+        );
+        named.force = true;
+        named.remove_source = true;
+        assert!(matches!(
+            run_compression(&named, &[]),
+            Err(CliError::Policy(_))
+        ));
+        assert_eq!(fs::read(&source)?, data);
+        assert_eq!(fs::read(&destination)?, data);
+        fs::remove_file(&destination)?;
+
+        let truncated = command(
+            Input::Stdin,
+            Destination::File(destination.clone()),
+            Some(2),
+        );
+        assert!(run_compression(&truncated, b"x").is_err());
+        assert!(!destination.try_exists()?);
+
+        let intermediate = directory.join("intermediate.zst");
+        let referent = directory.join("referent.zst");
+        std::os::unix::fs::symlink("intermediate.zst", &destination)?;
+        std::os::unix::fs::symlink("referent.zst", &intermediate)?;
+        assert!(matches!(
+            run_compression(&truncated, b"x"),
+            Err(CliError::Policy(_))
+        ));
+        assert!(!referent.try_exists()?);
+        let through_link = command(Input::Stdin, Destination::File(destination.clone()), None);
+        run_compression(&through_link, data)?;
+        assert_eq!(fs::read_link(&destination)?, Path::new("intermediate.zst"));
+        assert_eq!(fs::read_link(&intermediate)?, Path::new("referent.zst"));
+        let frame = fs::read(&referent)?;
+        verify_frame(&frame, data)?;
+        assert!(matches!(
+            run_compression(&through_link, b"must not replace output"),
+            Err(CliError::Policy(_))
+        ));
+        assert_eq!(fs::read(&referent)?, frame);
+        fs::remove_file(referent)?;
+        fs::remove_file(intermediate)?;
+        fs::remove_file(&destination)?;
+
+        fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o640))?;
+        let modified = fs::metadata(&source)?.modified()?;
+        assert!(run_compression(&named, &[])?.is_empty());
+        assert!(!source.try_exists()?);
+        assert_eq!(fs::metadata(&destination)?.mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&destination)?.modified()?, modified);
+        assert!(load_dictionary(&destination, 1).is_err());
+        let frame = load_dictionary(&destination, 1024)?;
+        verify_frame(&frame, data)?;
+
+        fs::remove_file(destination)?;
+        fs::remove_dir(directory)?;
         Ok(())
     }
 }
