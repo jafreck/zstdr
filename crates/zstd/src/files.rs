@@ -370,6 +370,16 @@ pub fn process_files(
     stdio: &mut Stdio<'_>,
     trace: Option<&TraceSink>,
 ) -> CliResult<()> {
+    process_files_with_patch_memory_limit(command, display, stdio, trace, None)
+}
+
+pub(crate) fn process_files_with_patch_memory_limit(
+    command: &FileCommand,
+    display: DisplayOptions,
+    stdio: &mut Stdio<'_>,
+    trace: Option<&TraceSink>,
+    patch_memory_limit: Option<usize>,
+) -> CliResult<()> {
     if let FileMode::Compress {
         options,
         destination,
@@ -390,6 +400,7 @@ pub fn process_files(
             async_io: command.async_io,
             exclude_compressed: command.exclude_compressed,
             pass_through: command.pass_through,
+            memory_limit: patch_memory_limit,
             patch_from: matches!(command.dictionary, Some(DictionaryFile::Prefix(_))),
             ..FilePreferences::default()
         };
