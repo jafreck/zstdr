@@ -77,15 +77,12 @@ pub struct Weights {
 
 /// Accept nibble-packed or FSE-compressed weights; return header bytes consumed.
 pub fn read_weights(src: &[u8]) -> Result<(Weights, usize)> {
-    let mut weights = [0; SYMBOL_COUNT];
-    let (consumed, symbols, table_log) = fse::huf_read_stats(src, &mut weights)?;
-    Ok((
-        Weights {
-            table_log,
-            weights: weights[..symbols].to_vec(),
-        },
-        consumed,
-    ))
+    let mut scratch = [0; SYMBOL_COUNT];
+    let (consumed, symbols, table_log) = fse::huf_read_stats(src, &mut scratch)?;
+    let mut weights = Vec::new();
+    weights.try_reserve_exact(symbols)?;
+    weights.extend_from_slice(&scratch[..symbols]);
+    Ok((Weights { table_log, weights }, consumed))
 }
 
 /// The heuristic uses the full alphabet declared by `counts`, including trailing zeros.

@@ -289,7 +289,8 @@ pub fn read_ncount(
     };
 
     let symbol_limit = usize::from(max_symbol) + 1;
-    let mut counts = Vec::with_capacity(symbol_limit);
+    let mut counts = Vec::new();
+    counts.try_reserve_exact(symbol_limit)?;
     let mut position: usize = 4;
     let mut threshold = 1u32 << table_log;
     let mut remaining = threshold + 1;
