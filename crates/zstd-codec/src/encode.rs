@@ -5,7 +5,7 @@ mod workspace;
 
 use std::mem::size_of;
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, TryLockError};
 
 pub use options::{
     BlockDelimiters, EncoderOptions, LongDistanceOptions, SearchOverrides, WorkerOptions,
@@ -2098,8 +2098,59 @@ impl<A: EncoderAllocator> workspace::WorkspaceAllocator for A {
     }
 }
 
+/// Shared, append-only input for stable streaming. Clones refer to the same buffer.
+#[derive(Clone, Default)]
+pub struct StableInputBuffer {
+    bytes: Arc<RwLock<Vec<u8>>>,
+}
+
+impl StableInputBuffer {
+    /// Appends bytes and returns the new end position. Append between encoder
+    /// calls: an overlapping access that holds the buffer returns `WrongStage`.
+    pub fn append(&self, bytes: &[u8]) -> Result<usize> {
+        let mut buffer = self.bytes.try_write().map_err(stable_input_lock_error)?;
+        buffer.try_reserve(bytes.len())?;
+        buffer.extend_from_slice(bytes);
+        Ok(buffer.len())
+    }
+}
+
+fn stable_input_lock_error<T>(error: TryLockError<T>) -> CodecError {
+    match error {
+        TryLockError::WouldBlock => CodecError::WrongStage,
+        TryLockError::Poisoned(_) => CodecError::Generic,
+    }
+}
+
+#[derive(Clone)]
+enum StableInputSource {
+    Fixed(Arc<[u8]>),
+    Appendable(StableInputBuffer),
+}
+
+impl StableInputSource {
+    fn same_buffer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed(a), Self::Fixed(b)) => Arc::ptr_eq(a, b),
+            (Self::Appendable(a), Self::Appendable(b)) => Arc::ptr_eq(&a.bytes, &b.bytes),
+            _ => false,
+        }
+    }
+
+    fn with_bytes<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Fixed(bytes) => read(bytes),
+            Self::Appendable(buffer) => {
+                let bytes = buffer.bytes.try_read().map_err(stable_input_lock_error)?;
+                read(&bytes)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct StableInputCursor {
-    source: Arc<[u8]>,
+    source: StableInputSource,
     positions: Range<usize>,
 }
 
@@ -3505,19 +3556,411 @@ impl Encoder {
     }
 
     /// Abandons any unfinished session and encodes one frame using the requested settings.
-    pub fn compress(&mut self, _src: &[u8], _dst: &mut [u8]) -> Result<usize> {
-        todo!()
+    pub fn compress(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        self.reset(ResetDirective::Session)?;
+        self.stable_input_not_consumed = 0;
+        self.expected_input = None;
+        let tuning = self.tuning;
+        self.tuning.input_buffer_mode = BufferMode::Stable;
+        self.tuning.output_buffer_mode = BufferMode::Stable;
+        let result = self.encode_step(src, dst, EndDirective::End);
+        self.tuning = tuning;
+
+        let progress = result?;
+        if progress.status != EncodeStatus::FrameFinished {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        debug_assert_eq!(progress.consumed, src.len());
+        Ok(progress.produced)
     }
 
     /// Counts are per call. Retry Flush/End with the unread input and fresh
-    /// output space until Flushed/FrameFinished respectively.
+    /// output space until Flushed/FrameFinished respectively. Multi-call stable
+    /// input uses `compress_stream2_simple_args` or `compress_stream2_appendable_args`.
     pub fn encode_step(
         &mut self,
-        _src: &[u8],
-        _dst: &mut [u8],
-        _directive: EndDirective,
+        src: &[u8],
+        dst: &mut [u8],
+        directive: EndDirective,
     ) -> Result<StreamProgress<EncodeStatus>> {
-        todo!()
+        let (mut consumed, mut produced) = (0, 0);
+        let status =
+            self.compress_stream2(src, None, &mut consumed, dst, &mut produced, directive)?;
+        Ok(StreamProgress {
+            consumed,
+            produced,
+            status,
+        })
+    }
+
+    fn init_compress_stream2(
+        &mut self,
+        directive: EndDirective,
+        input_size: usize,
+        use_worker_jobs: bool,
+    ) -> Result<()> {
+        let mut options = self.options;
+        let mut tuning = self.tuning;
+        self.init_local_dictionary()?;
+        let prefix = self.prefix_dictionary.take();
+        if directive == EndDirective::End {
+            self.pledged_size = Some(input_size as u64);
+        }
+        let pledge = self.pledged_size;
+        // The public dictionary facade is scaffolded separately and does not
+        // expose encoder-side prepared state yet. Do not ignore a registration.
+        if self.prepared_dictionary.is_some() {
+            return Err(CodecError::MissingInitialization);
+        }
+        let dictionary = self.local_prepared_dictionary();
+        let dictionary_id = dictionary.map_or(0, |dictionary| dictionary.id);
+        let dictionary_size = prefix.as_ref().map_or_else(
+            || dictionary.map_or(0, |dictionary| dictionary.content_size),
+            |prefix| prefix.bytes.len(),
+        );
+        let ldm = options.long_distance;
+        let mut params = ContextParameters {
+            options,
+            tuning,
+            compression: get_c_params_from_context_options(
+                &options,
+                pledge,
+                dictionary_size,
+                CompressionParameterMode::NoAttach,
+            ),
+            ldm: LdmParameters {
+                mode: ldm.mode,
+                hash_log: ldm.hash_log.unwrap_or(0),
+                min_match_length: ldm.min_match.unwrap_or(0),
+                bucket_size_log: ldm.bucket_size_log.unwrap_or(0),
+                hash_rate_log: ldm.hash_rate_log.unwrap_or(0),
+                window_log: 0,
+            },
+            allocation_policy: self.allocation_policy.clone(),
+            use_sequence_producer: self.has_ext_seq_prod(),
+        };
+        let mode = get_c_param_mode(dictionary, &params, pledge);
+        if matches!(mode, CompressionParameterMode::Attach) {
+            params.compression =
+                get_c_params_from_context_options(&options, pledge, dictionary_size, mode);
+        }
+        let compression = params.compression;
+        validate_parameters(compression)?;
+        tuning.post_block_splitter =
+            resolve_block_splitter_mode(tuning.post_block_splitter, &compression);
+        tuning.max_block_size = Some(resolve_max_block_size(tuning.max_block_size));
+        tuning.search_for_external_repcodes =
+            resolve_external_repcode_search(tuning.search_for_external_repcodes, options.level);
+        options.row_match_finder =
+            resolve_row_match_finder_mode(options.row_match_finder, &compression);
+        options.validate_sequences =
+            resolve_external_sequence_validation(options.validate_sequences);
+        options.long_distance.mode = resolve_enable_ldm(ldm.mode, &compression);
+
+        if params.use_sequence_producer && options.workers.workers != 0 {
+            return Err(CodecError::UnsupportedParameterCombination);
+        }
+        if pledge.is_some_and(|size| size <= mt::MIN_JOB_SIZE as u64) {
+            options.workers.workers = 0;
+        }
+        params.options = options;
+        params.tuning = tuning;
+        params.ldm.mode = options.long_distance.mode;
+        params.ldm.window_log = compression.window_log;
+
+        if use_worker_jobs && options.workers.workers != 0 {
+            if self.mt_context.is_none() {
+                self.mt_context = Some(Box::new(mt::MtContext::new_with_allocation_policy(
+                    options.workers.workers,
+                    self.worker_pool.clone(),
+                    self.allocation_policy.clone(),
+                )?));
+            }
+            let dictionary = if let Some(prefix) = prefix {
+                Some(mt::FrameDictionary::Bytes(
+                    prefix.bytes,
+                    prefix.content_type,
+                ))
+            } else if let Some(local) = self.local_dictionary.as_mut() {
+                // Workers own the prepared state until they finish. Retain the
+                // registration and its bytes so it can be prepared again.
+                let state = local
+                    .prepared
+                    .take()
+                    .ok_or(CodecError::MissingInitialization)?;
+                Some(mt::FrameDictionary::Prepared(mt::PreparedDictionary {
+                    state: Arc::from(state),
+                    backing: Some(Arc::clone(&local.bytes)),
+                }))
+            } else if let Some(local) = self.copied_local_dictionary.as_mut() {
+                let bytes = local
+                    .bytes
+                    .dynamic_bytes()
+                    .ok_or(CodecError::MissingInitialization)?;
+                let state = local
+                    .prepared
+                    .take()
+                    .ok_or(CodecError::MissingInitialization)?;
+                Some(mt::FrameDictionary::Prepared(mt::PreparedDictionary {
+                    state: Arc::from(state),
+                    backing: Some(Arc::from(bytes)),
+                }))
+            } else {
+                None
+            };
+            self.mt_context
+                .as_mut()
+                .ok_or(CodecError::MissingInitialization)?
+                .init_frame(&params, dictionary, pledge)?;
+            self.dictionary_id = dictionary_id;
+            self.dictionary_content_size = dictionary_size;
+            self.consumed_size = 0;
+            self.produced_size = 0;
+            self.applied_parameters = Some(params);
+        } else {
+            if options.workers.workers != 0 {
+                // Reinitialization drains the previous worker frame. Supplied
+                // sequences still go straight to the block writer.
+                if let Some(worker) = &mut self.mt_context {
+                    worker.init_frame(&params, None, pledge)?;
+                }
+                params.options.workers.workers = 0;
+            }
+            let local = self.local_dictionary.take();
+            let mut copied = self.copied_local_dictionary.take();
+            let dictionary = if let Some(prefix) = &prefix {
+                Some(FrameDictionary::Bytes(&prefix.bytes, prefix.content_type))
+            } else if let Some(local) = &local {
+                local
+                    .prepared()
+                    .map(|state| FrameDictionary::Prepared(state, &local.bytes))
+            } else if let Some(local) = &mut copied {
+                local.prepared.as_deref().map(|state| {
+                    let bytes = local
+                        .bytes
+                        .dynamic_bytes()
+                        .expect("copied dictionary has dynamic storage");
+                    FrameDictionary::Prepared(state, bytes)
+                })
+            } else {
+                None
+            };
+            let result = self.compress_begin_internal(
+                dictionary,
+                DictionaryTableLoad::Fast,
+                params,
+                pledge,
+                BufferingPolicy::Buffered,
+            );
+            self.local_dictionary = local;
+            self.copied_local_dictionary = copied;
+            result?;
+            self.input_target = if tuning.input_buffer_mode == BufferMode::Buffered {
+                // Leave a pledged single block for End so it needs no empty trailer block.
+                self.block_size_max + usize::from(pledge == Some(self.block_size_max as u64))
+            } else {
+                0
+            };
+        }
+        self.parameters_changed = false;
+        self.frame_ended = false;
+        self.stream_stage = StreamStage::Load;
+        Ok(())
+    }
+
+    fn compress_stream2(
+        &mut self,
+        src: &[u8],
+        shared_src: Option<&StableInputSource>,
+        input_pos: &mut usize,
+        dst: &mut [u8],
+        output_pos: &mut usize,
+        directive: EndDirective,
+    ) -> Result<EncodeStatus> {
+        if *output_pos > dst.len() {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        if *input_pos > src.len() {
+            return Err(CodecError::WrongSourceSize);
+        }
+        let cursor = |pos| {
+            shared_src.cloned().map(|source| StableInputCursor {
+                source,
+                positions: pos..src.len(),
+            })
+        };
+        let borrowed_one_shot = self.stream_stage == StreamStage::Init
+            && self.tuning.input_buffer_mode == BufferMode::Stable
+            && self.tuning.output_buffer_mode == BufferMode::Stable
+            && shared_src.is_none()
+            && directive == EndDirective::End
+            && self.stable_input_not_consumed == 0;
+        if self.stream_stage == StreamStage::Init {
+            let mut input_size = src.len() - *input_pos;
+            if self.tuning.input_buffer_mode == BufferMode::Stable && !borrowed_one_shot {
+                let source = shared_src.ok_or(CodecError::StabilityConditionViolated)?;
+                if self.stable_input_not_consumed != 0 {
+                    if !self.expected_input.as_ref().is_some_and(|expected| {
+                        expected.source.same_buffer(source) && *input_pos == expected.positions.end
+                    }) {
+                        return Err(CodecError::StabilityConditionViolated);
+                    }
+                    input_size += self.stable_input_not_consumed;
+                }
+                if directive == EndDirective::Continue && input_size < MAX_BLOCK_SIZE {
+                    *input_pos = src.len();
+                    self.expected_input = cursor(*input_pos);
+                    self.stable_input_not_consumed = input_size;
+                    return Ok(EncodeStatus::Pending {
+                        remaining: self.options.format.min_header_size(),
+                    });
+                }
+            } else {
+                self.stable_input_not_consumed = 0;
+            }
+            self.init_compress_stream2(directive, input_size, true)?;
+            if !borrowed_one_shot {
+                self.set_buffer_expectations(cursor(*input_pos), dst.len() - *output_pos)?;
+            }
+        }
+        if !borrowed_one_shot {
+            self.check_buffer_stability(cursor(*input_pos).as_ref(), dst.len() - *output_pos)?;
+        }
+
+        let status = if self.active_mt_context().is_some() {
+            let mt = self
+                .mt_context
+                .as_mut()
+                .ok_or(CodecError::MissingInitialization)?;
+            if self.parameters_changed {
+                let compression = get_c_params_from_context_options(
+                    &self.options,
+                    None,
+                    0,
+                    CompressionParameterMode::NoAttach,
+                );
+                mt.update_parameters(self.options.level, compression)?;
+                self.parameters_changed = false;
+            }
+            *input_pos = input_pos
+                .checked_sub(self.stable_input_not_consumed)
+                .ok_or(CodecError::StabilityConditionViolated)?;
+            self.stable_input_not_consumed = 0;
+
+            loop {
+                let step =
+                    mt.compress_stream(&src[*input_pos..], &mut dst[*output_pos..], directive);
+                *input_pos += step.consumed;
+                *output_pos += step.produced;
+                self.consumed_size += step.consumed as u64;
+                self.produced_size += step.produced as u64;
+                let status = match step.status {
+                    Ok(EncodeStatus::FrameFinished) => {
+                        self.frame_ended = true;
+                        self.cctx_trace(0);
+                        self.reset(ResetDirective::Session)?;
+                        break EncodeStatus::FrameFinished;
+                    }
+                    Ok(status) => status,
+                    Err(error) => {
+                        self.reset(ResetDirective::Session)?;
+                        self.expected_input = None;
+                        self.expected_output_remaining = None;
+                        return Err(error);
+                    }
+                };
+                let done = match directive {
+                    EndDirective::Continue => {
+                        step.consumed != 0 || step.produced != 0 || *input_pos == src.len()
+                    }
+                    EndDirective::Flush => status == EncodeStatus::Flushed,
+                    EndDirective::End => false,
+                };
+                if done || *output_pos == dst.len() {
+                    break status;
+                }
+            }
+        } else {
+            self.compress_stream_generic(src, input_pos, dst, output_pos, directive)?;
+            let remaining = self.output_buffer.len() - self.output_flushed;
+            if self.frame_ended && self.stream_stage == StreamStage::Init {
+                EncodeStatus::FrameFinished
+            } else if directive == EndDirective::Flush && remaining == 0 {
+                EncodeStatus::Flushed
+            } else {
+                EncodeStatus::Pending { remaining }
+            }
+        };
+        if status == EncodeStatus::FrameFinished {
+            self.expected_input = None;
+            self.expected_output_remaining = None;
+        } else if !borrowed_one_shot {
+            self.set_buffer_expectations(cursor(*input_pos), dst.len() - *output_pos)?;
+        }
+        Ok(status)
+    }
+
+    /// Advances explicit cursors, including on errors after worker progress.
+    /// With stable input, subsequent calls can extend the range's end but must
+    /// retain the same allocation and the updated start.
+    pub fn compress_stream2_simple_args(
+        &mut self,
+        src: &Arc<[u8]>,
+        input: &mut Range<usize>,
+        dst: &mut [u8],
+        output_pos: &mut usize,
+        directive: EndDirective,
+    ) -> Result<EncodeStatus> {
+        self.compress_stream2_with_source(
+            &StableInputSource::Fixed(Arc::clone(src)),
+            input,
+            dst,
+            output_pos,
+            directive,
+        )
+    }
+
+    /// Like `compress_stream2_simple_args`, but bytes may be appended between
+    /// calls. Set `input.end` to the new end and preserve the updated `input.start`.
+    pub fn compress_stream2_appendable_args(
+        &mut self,
+        src: &StableInputBuffer,
+        input: &mut Range<usize>,
+        dst: &mut [u8],
+        output_pos: &mut usize,
+        directive: EndDirective,
+    ) -> Result<EncodeStatus> {
+        self.compress_stream2_with_source(
+            &StableInputSource::Appendable(src.clone()),
+            input,
+            dst,
+            output_pos,
+            directive,
+        )
+    }
+
+    fn compress_stream2_with_source(
+        &mut self,
+        source: &StableInputSource,
+        input: &mut Range<usize>,
+        dst: &mut [u8],
+        output_pos: &mut usize,
+        directive: EndDirective,
+    ) -> Result<EncodeStatus> {
+        if *output_pos > dst.len() {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        source.with_bytes(|src| {
+            let available = src.get(..input.end).ok_or(CodecError::WrongSourceSize)?;
+            self.compress_stream2(
+                available,
+                Some(source),
+                &mut input.start,
+                dst,
+                output_pos,
+                directive,
+            )
+        })
     }
 
     fn next_input_size_hint(&self) -> usize {
@@ -3553,6 +3996,38 @@ impl Encoder {
         self.next_input_size_hint()
     }
 
+    /// Continues buffered compression and reports the preferred next input length.
+    pub(crate) fn compress_stream(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> StreamProgress<Result<usize>> {
+        let (mut consumed, mut produced) = (0, 0);
+        let status = self
+            .compress_stream2(
+                src,
+                None,
+                &mut consumed,
+                dst,
+                &mut produced,
+                EndDirective::Continue,
+            )
+            .map(|_| self.compress_stream_input_hint());
+        StreamProgress {
+            consumed,
+            produced,
+            status,
+        }
+    }
+
+    pub(crate) fn compress_stream_input_hint(&self) -> usize {
+        // Deferred stable input can be accepted before the first block size is set.
+        if self.applied_parameters.is_none() {
+            return 0;
+        }
+        self.next_input_size_hint_mt_or_st()
+    }
+
     fn set_buffer_expectations(
         &mut self,
         input: Option<StableInputCursor>,
@@ -3576,13 +4051,13 @@ impl Encoder {
     ) -> Result<()> {
         if let Some(params) = &self.applied_parameters {
             if params.tuning.input_buffer_mode == BufferMode::Stable {
-                // The caller can expose more of the same allocation, but cannot move the cursor.
+                // The caller can expose more of the same buffer, but cannot move the cursor.
                 let matches =
                     self.expected_input
                         .as_ref()
                         .zip(input)
                         .is_some_and(|(expected, input)| {
-                            Arc::ptr_eq(&expected.source, &input.source)
+                            expected.source.same_buffer(&input.source)
                                 && expected.positions.start == input.positions.start
                         });
                 if !matches {
@@ -3623,29 +4098,318 @@ impl Encoder {
     }
 
     /// Returns full sequences, including a trailing-literal delimiter for each block.
-    pub fn generate_sequences(&mut self, _src: &[u8]) -> Result<Vec<Sequence>> {
-        todo!()
+    pub fn generate_sequences(&mut self, src: &[u8]) -> Result<Vec<Sequence>> {
+        if self.get_parameter(EncoderParameter::TargetCompressedBlockSize) != 0
+            || self.get_parameter(EncoderParameter::Workers) != 0
+        {
+            return Err(CodecError::UnsupportedParameter);
+        }
+
+        let capacity = compress_bound(src.len())?;
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(capacity)?;
+        scratch.resize(capacity, 0);
+
+        let max_sequences = sequence_bound(src.len());
+        self.sequence_collector = Some(SequenceCollector {
+            sequences: Vec::new(),
+            max_sequences,
+        });
+        let result = self.compress(src, &mut scratch);
+        let collector = self
+            .sequence_collector
+            .take()
+            .expect("one-shot compression retains the sequence collector");
+        result?;
+        debug_assert!(collector.sequences.len() <= max_sequences);
+        Ok(collector.sequences)
     }
 
     pub fn compress_sequences(
         &mut self,
-        _src: &[u8],
-        _sequences: &[Sequence],
-        _dst: &mut [u8],
+        src: &[u8],
+        sequences: &[Sequence],
+        dst: &mut [u8],
     ) -> Result<usize> {
-        todo!()
+        self.init_compress_stream2(EndDirective::End, src.len(), false)?;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?;
+        let header = write_frame_header(dst, params, self.pledged_size, self.dictionary_id)?;
+        let checksum = params.options.frame.write_checksum;
+        if checksum && !src.is_empty() {
+            self.checksum.update(src);
+        }
+        let mut written =
+            header + self.compress_sequences_internal(src, sequences, &mut dst[header..])?;
+        if checksum {
+            dst[written..]
+                .get_mut(..FRAME_CHECKSUM_SIZE)
+                .ok_or(CodecError::DestinationTooSmall)?
+                .copy_from_slice(&(self.checksum.digest() as u32).to_le_bytes());
+            written += FRAME_CHECKSUM_SIZE;
+        }
+        Ok(written)
+    }
+
+    fn compress_sequences_internal(
+        &mut self,
+        mut src: &[u8],
+        sequences: &[Sequence],
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        if src.is_empty() {
+            // The full-source variant reserves four bytes for the empty block header.
+            if dst.len() < 4 {
+                return Err(CodecError::DestinationTooSmall);
+            }
+            return write_last_empty_block(dst);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?;
+        let mode = params.options.block_delimiters;
+        let search_repcodes = params.tuning.search_for_external_repcodes;
+        let has_producer = params.use_sequence_producer;
+        let copy = select_sequence_copier(mode);
+        let mut position = SequencePosition::default();
+        let mut written = 0;
+        while !src.is_empty() {
+            let size =
+                determine_block_size(mode, self.block_size_max, src.len(), sequences, position)?;
+            let previous_position = position;
+            reset_seq_store(&mut self.sequence_store);
+            let used = copy(
+                self,
+                &mut position,
+                sequences,
+                &src[..size],
+                search_repcodes,
+                has_producer,
+            )?;
+            if used == 0 && position == previous_position {
+                return Err(CodecError::InvalidExternalSequences);
+            }
+            let last = used == src.len();
+            let (block_src, remaining) = src.split_at(used);
+            src = remaining;
+            let out = &mut dst[written..];
+            if used < crate::wire::MIN_COMPRESSED_BLOCK_SIZE + BLOCK_HEADER_SIZE + 2 {
+                written += no_compress_block(out, block_src, last)?;
+                continue;
+            }
+
+            let params = self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::MissingInitialization)?;
+            let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+            let payload = out
+                .get_mut(BLOCK_HEADER_SIZE..)
+                .ok_or(CodecError::DestinationTooSmall)?;
+            let compressed = entropy_compress_seq_store(
+                &mut self.sequence_store,
+                &block.previous.entropy,
+                &mut block.candidate.entropy,
+                params,
+                payload,
+                used,
+            )?;
+            written += if !self.first_block && maybe_rle(&self.sequence_store) && is_rle(block_src)
+            {
+                rle_compress_block(out, block_src[0], used, last)?
+            } else if let Some(size) = compressed {
+                confirm_repcodes_and_entropy_tables(block);
+                recheck_offset_table(block);
+                write_block_header(out, size, used, last)?;
+                BLOCK_HEADER_SIZE + size
+            } else {
+                no_compress_block(out, block_src, last)?
+            };
+            if !last {
+                self.first_block = false;
+            }
+        }
+        Ok(written)
     }
 
     /// Requires explicit delimiters, matching totals, no frame checksum and no
     /// sequence validation mode. Without original bytes there is no raw fallback.
     pub fn compress_sequences_and_literals(
         &mut self,
-        _sequences: &[Sequence],
-        _literals: &[u8],
-        _decompressed_size: usize,
-        _dst: &mut [u8],
+        sequences: &[Sequence],
+        literals: &[u8],
+        decompressed_size: usize,
+        dst: &mut [u8],
     ) -> Result<usize> {
-        todo!()
+        self.init_compress_stream2(EndDirective::End, decompressed_size, false)?;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?;
+        if params.options.block_delimiters != BlockDelimiters::Explicit {
+            return Err(CodecError::UnsupportedFrameParameter);
+        }
+        if params.options.validate_sequences {
+            return Err(CodecError::UnsupportedParameter);
+        }
+        if params.options.frame.write_checksum {
+            return Err(CodecError::UnsupportedFrameParameter);
+        }
+        let header = write_frame_header(dst, params, self.pledged_size, self.dictionary_id)?;
+        let blocks = self.compress_sequences_and_literals_internal(
+            sequences,
+            literals,
+            decompressed_size,
+            &mut dst[header..],
+        )?;
+        Ok(header + blocks)
+    }
+
+    fn compress_sequences_and_literals_internal(
+        &mut self,
+        mut sequences: &[Sequence],
+        mut literals: &[u8],
+        mut remaining: usize,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let invalid = CodecError::InvalidExternalSequences;
+        if sequences.is_empty() {
+            return Err(invalid);
+        }
+        let mut written = 0;
+        if let [sequence] = sequences {
+            if sequence.literal_length == 0 {
+                // The reference writes the header before validating the empty delimiter.
+                written = write_last_empty_block(dst)?;
+            }
+        }
+        let resolve_repcodes = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::MissingInitialization)?
+            .tuning
+            .search_for_external_repcodes
+            == ParameterSwitch::Enable;
+        while !sequences.is_empty() {
+            let summary = get_1_block_summary(sequences)?;
+            if summary.block_size > self.block_size_max || summary.literal_size > literals.len() {
+                return Err(invalid);
+            }
+            remaining = remaining.checked_sub(summary.block_size).ok_or(invalid)?;
+            let (block_sequences, rest) = sequences.split_at(summary.num_sequences);
+            sequences = rest;
+            let (block_literals, rest) = literals.split_at(summary.literal_size);
+            literals = rest;
+            reset_seq_store(&mut self.sequence_store);
+            self.convert_block_sequences(block_sequences, resolve_repcodes)?;
+
+            let params = self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::MissingInitialization)?;
+            let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+            let out = &mut dst[written..];
+            let payload = out
+                .get_mut(BLOCK_HEADER_SIZE..)
+                .ok_or(CodecError::DestinationTooSmall)?;
+            let compressed = entropy_compress_seq_store_internal(
+                payload,
+                Some(block_literals),
+                &mut self.sequence_store,
+                &block.previous.entropy,
+                &mut block.candidate.entropy,
+                params,
+            )?
+            .filter(|&size| {
+                (crate::wire::MIN_COMPRESSED_BLOCK_SIZE..=self.block_size_max).contains(&size)
+            })
+            .ok_or(CodecError::CannotProduceUncompressedBlock)?;
+            confirm_repcodes_and_entropy_tables(block);
+            recheck_offset_table(block);
+            write_block_header(out, compressed, summary.block_size, sequences.is_empty())?;
+            written += BLOCK_HEADER_SIZE + compressed;
+            self.first_block = false;
+        }
+        if !literals.is_empty() || remaining != 0 {
+            return Err(invalid);
+        }
+        Ok(written)
+    }
+
+    /// Flushes buffered bytes without accepting new input or ending the frame.
+    pub fn flush_stream(&mut self, dst: &mut [u8]) -> StreamProgress<Result<usize>> {
+        self.finalize_stream(dst, EndDirective::Flush)
+    }
+
+    /// Ends the current frame. The hint includes an unwritten serial trailer.
+    pub fn end_stream(&mut self, dst: &mut [u8]) -> StreamProgress<Result<usize>> {
+        self.finalize_stream(dst, EndDirective::End)
+    }
+
+    fn finalize_stream(
+        &mut self,
+        dst: &mut [u8],
+        directive: EndDirective,
+    ) -> StreamProgress<Result<usize>> {
+        let input = self.in_buffer_for_end_flush().or_else(|| {
+            if self.stream_stage == StreamStage::Init
+                && self.tuning.input_buffer_mode == BufferMode::Stable
+            {
+                Some(if self.stable_input_not_consumed == 0 {
+                    StableInputCursor {
+                        source: StableInputSource::Fixed(Arc::default()),
+                        positions: 0..0,
+                    }
+                } else {
+                    self.expected_input.clone()?
+                })
+            } else {
+                None
+            }
+        });
+        let start = input.as_ref().map_or(0, |input| input.positions.start);
+        let (mut input_pos, mut output_pos) = (start, 0);
+        let status = if let Some(mut input) = input {
+            if directive == EndDirective::Flush {
+                input.positions.end = start;
+            }
+            let status = self.compress_stream2_with_source(
+                &input.source,
+                &mut input.positions,
+                dst,
+                &mut output_pos,
+                directive,
+            );
+            input_pos = input.positions.start;
+            status
+        } else {
+            self.compress_stream2(&[], None, &mut input_pos, dst, &mut output_pos, directive)
+        };
+        let status = status.map(|status| match status {
+            EncodeStatus::Flushed | EncodeStatus::FrameFinished => 0,
+            EncodeStatus::Pending { remaining } => {
+                if directive == EndDirective::End
+                    && self.active_mt_context().is_none()
+                    && !self.frame_ended
+                {
+                    let checksum = self
+                        .applied_parameters
+                        .as_ref()
+                        .is_some_and(|params| params.options.frame.write_checksum);
+                    remaining + BLOCK_HEADER_SIZE + usize::from(checksum) * FRAME_CHECKSUM_SIZE
+                } else {
+                    remaining
+                }
+            }
+        });
+        StreamProgress {
+            consumed: input_pos.saturating_sub(start),
+            produced: output_pos,
+            status,
+        }
     }
 }
 
@@ -5311,10 +6075,7 @@ impl Encoder {
         if params.tuning.input_buffer_mode != BufferMode::Stable {
             return None;
         }
-        self.expected_input.as_ref().map(|input| StableInputCursor {
-            source: Arc::clone(&input.source),
-            positions: input.positions.clone(),
-        })
+        self.expected_input.clone()
     }
 
     fn store_transferred_sequence(
@@ -5742,16 +6503,16 @@ mod compression_internal_tests {
     #[test]
     fn end_flush_preserves_the_expected_cursor_only_in_stable_input_mode() {
         let mut encoder = external_sequence_encoder();
-        let source: Arc<[u8]> = Arc::from(&b"abcdefgh"[..]);
+        let source = StableInputSource::Fixed(Arc::from(&b"abcdefgh"[..]));
         encoder.expected_input = Some(StableInputCursor {
-            source: Arc::clone(&source),
+            source: source.clone(),
             positions: 2..6,
         });
 
         assert!(encoder.in_buffer_for_end_flush().is_none());
         encoder.applied_parameters.as_mut().unwrap().tuning.input_buffer_mode = BufferMode::Stable;
         let input = encoder.in_buffer_for_end_flush().unwrap();
-        assert!(Arc::ptr_eq(&input.source, &source));
+        assert!(input.source.same_buffer(&source));
         assert_eq!(input.positions, 2..6);
         assert_eq!(encoder.expected_input.as_ref().unwrap().positions, 2..6);
 
@@ -7108,11 +7869,11 @@ mod context_parameter_tests {
         applied.tuning.output_buffer_mode = BufferMode::Stable;
         encoder.applied_parameters = Some(applied);
 
-        let source: Arc<[u8]> = Arc::from(&b"input"[..]);
+        let source = StableInputSource::Fixed(Arc::from(&b"input"[..]));
         encoder
             .set_buffer_expectations(
                 Some(StableInputCursor {
-                    source: Arc::clone(&source),
+                    source: source.clone(),
                     positions: 1..3,
                 }),
                 40,
@@ -7128,7 +7889,7 @@ mod context_parameter_tests {
         input.positions.start = 2;
         assert_eq!(encoder.check_buffer_stability(Some(&input), 40), violation);
         input.positions.start = 1;
-        input.source = Arc::from(input.source.as_ref());
+        input.source = StableInputSource::Fixed(Arc::from(&b"input"[..]));
         assert_eq!(encoder.check_buffer_stability(Some(&input), 40), violation);
     }
 
@@ -7787,6 +8548,24 @@ pub const fn sequence_bound(source_size: usize) -> usize {
     Sequence::bound(source_size)
 }
 
+/// Removes explicit block delimiters in place and returns the length of the compacted prefix.
+/// Delimiter literals carry into the next match; final trailing literals are implicit.
+pub fn merge_block_delimiters(sequences: &mut [Sequence]) -> usize {
+    let mut written = 0;
+    for read in 0..sequences.len() {
+        let sequence = sequences[read];
+        if sequence.offset == 0 && sequence.match_length == 0 {
+            if let Some(next) = sequences.get_mut(read + 1) {
+                next.literal_length = next.literal_length.wrapping_add(sequence.literal_length);
+            }
+        } else {
+            sequences[written] = sequence;
+            written += 1;
+        }
+    }
+    written
+}
+
 fn is_rle(src: &[u8]) -> bool {
     src.split_first()
         .is_some_and(|(first, rest)| rest.iter().all(|byte| byte == first))
@@ -8259,6 +9038,7 @@ impl Encoder {
 }
 
 struct SeqStoreSplits {
+    // The slot after the interior splits holds the final sequence index.
     positions: [usize; MAX_BLOCK_SPLITS + 1],
     count: usize,
 }
@@ -9227,6 +10007,22 @@ impl Encoder {
     /// Encodes the last input and closes an initialized direct frame.
     pub fn compress_end(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
         self.compress_end_public(dst, src)
+    }
+
+    /// Encodes one frame with explicit parameters and an optional dictionary (empty for none).
+    pub fn compress_advanced(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &[u8],
+        params: Parameters,
+    ) -> Result<usize> {
+        self.compress_advanced_internal(
+            src,
+            dst,
+            dictionary,
+            ContextParameters::init_advanced(params)?,
+        )
     }
 
     fn compress_advanced_internal(
@@ -10300,6 +11096,148 @@ mod compression_session_tests {
         let mut decoded = vec![0; src.len()];
         assert_eq!(decompress(&frame, &mut decoded)?, src.len());
         assert_eq!(decoded, src);
+        Ok(())
+    }
+
+    #[test]
+    fn stable_stream_appends_before_and_after_frame_initialization() -> Result<()> {
+        let src: Vec<u8> = (0..MAX_BLOCK_SIZE + 64).map(|i| (i % 251) as u8).collect();
+        let buffer = StableInputBuffer::default();
+        let prefix = b"ignored prefix";
+        let start = buffer.append(prefix)?;
+        let mut input = start..buffer.append(&src[..19])?;
+        let mut encoder = Encoder::create_cstream()?;
+        encoder.set_parameter(EncoderParameter::StableInput, 1)?;
+        let mut frame = vec![0; compress_bound(src.len())?];
+        let mut output_pos = 0;
+        assert_eq!(
+            encoder.compress_stream2_appendable_args(
+                &buffer,
+                &mut input,
+                &mut frame,
+                &mut output_pos,
+                EndDirective::Continue,
+            )?,
+            EncodeStatus::Pending {
+                remaining: FrameFormat::Standard.min_header_size(),
+            }
+        );
+        assert_eq!((input.start, output_pos), (input.end, 0));
+
+        let split = MAX_BLOCK_SIZE + 16;
+        let same_buffer = buffer.clone();
+        input.end = same_buffer.append(&src[19..split])?;
+        let mut wrong_cursor = input.start - 1..input.end;
+        assert_eq!(
+            encoder.compress_stream2_appendable_args(
+                &same_buffer,
+                &mut wrong_cursor,
+                &mut frame,
+                &mut output_pos,
+                EndDirective::Continue,
+            ),
+            Err(CodecError::StabilityConditionViolated)
+        );
+        encoder.compress_stream2_appendable_args(
+            &same_buffer,
+            &mut input,
+            &mut frame,
+            &mut output_pos,
+            EndDirective::Continue,
+        )?;
+        assert_eq!(input.start, input.end);
+        assert!(output_pos > 0);
+        let flush = encoder.flush_stream(&mut frame[output_pos..]);
+        assert_eq!(flush.status?, 0);
+        output_pos += flush.produced;
+
+        input.end = buffer.append(&src[split..])?;
+        let other_buffer = StableInputBuffer::default();
+        other_buffer.append(prefix)?;
+        other_buffer.append(&src)?;
+        assert_eq!(
+            encoder.compress_stream2_appendable_args(
+                &other_buffer,
+                &mut input,
+                &mut frame,
+                &mut output_pos,
+                EndDirective::Continue,
+            ),
+            Err(CodecError::StabilityConditionViolated)
+        );
+        encoder.compress_stream2_appendable_args(
+            &buffer,
+            &mut input,
+            &mut frame,
+            &mut output_pos,
+            EndDirective::Continue,
+        )?;
+        assert_eq!(input.start, input.end);
+        buffer.append(b"not exposed to the encoder")?;
+        let end = encoder.end_stream(&mut frame[output_pos..]);
+        assert_eq!(end.status?, 0);
+        output_pos += end.produced;
+        let mut decoded = vec![0; src.len()];
+        assert_eq!(decompress(&frame[..output_pos], &mut decoded)?, src.len());
+        assert_eq!(decoded, src);
+        Ok(())
+    }
+
+    #[test]
+    fn supplied_sequences_replace_an_unfinished_worker_frame() -> Result<()> {
+        let workers = std::num::NonZeroUsize::new(2).unwrap();
+        let pool = Arc::new(JobPool::new(workers, 1)?);
+        let block_size = 32 * 1024;
+        let blocks = mt::MIN_JOB_SIZE / block_size + 1;
+        let source_size = blocks * block_size;
+        let src = b"abcd".repeat(source_size / 4);
+        let literals = b"abcd".repeat(blocks);
+        let sequences = [
+            Sequence {
+                offset: 4,
+                literal_length: 4,
+                match_length: (block_size - 4) as u32,
+                repeat: None,
+            },
+            Sequence::default(),
+        ]
+        .repeat(blocks);
+        let mut encoder = Encoder::new(EncoderOptions {
+            block_delimiters: BlockDelimiters::Explicit,
+            workers: WorkerOptions {
+                workers: workers.get(),
+                job_size: Some(mt::MIN_JOB_SIZE),
+                ..WorkerOptions::default()
+            },
+            ..EncoderOptions::default()
+        })?;
+        encoder.set_worker_pool(Some(pool))?;
+        let mut frame = vec![0; compress_bound(source_size)?];
+        let mut decoded = vec![0; source_size];
+        let unfinished = vec![b'x'; mt::MIN_JOB_SIZE];
+        for literals_only in [false, true] {
+            encoder.reset(ResetDirective::Session)?;
+            let progress = encoder.encode_step(&unfinished, &mut [], EndDirective::Continue)?;
+            assert_eq!(progress.consumed, unfinished.len());
+            assert_eq!(encoder.frame_progression().current_job_id, 1);
+
+            let written = if literals_only {
+                encoder.compress_sequences_and_literals(
+                    &sequences,
+                    &literals,
+                    source_size,
+                    &mut frame,
+                )?
+            } else {
+                encoder.compress_sequences(&src, &sequences, &mut frame)?
+            };
+            let worker = encoder.mt_context.as_ref().unwrap();
+            assert_eq!(worker.frame_progression().ingested, 0);
+            assert_eq!(encoder.options().workers.workers, workers.get());
+            decoded.fill(0);
+            assert_eq!(decompress(&frame[..written], &mut decoded)?, source_size);
+            assert_eq!(decoded, src);
+        }
         Ok(())
     }
 
