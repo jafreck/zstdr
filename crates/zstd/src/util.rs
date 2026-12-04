@@ -5,17 +5,19 @@ use crate::platform::{self, PLATFORM_POSIX_VERSION};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::TryReserveError;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Metadata, Permissions};
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, FileTimes, Metadata, Permissions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{chown, fchown, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{chown, fchown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type FileStat = Metadata;
 pub const PATH_SEP: char = std::path::MAIN_SEPARATOR;
@@ -25,6 +27,24 @@ pub const HAS_MIRROR_FILE_LIST: bool = HAS_CREATE_FILE_LIST;
 pub const LIST_SIZE_INCREASE: usize = 8 * 1024;
 pub const MAX_FILE_OF_FILE_NAMES_SIZE: usize = 50 * (1 << 20);
 const HAVE_FCHMOD: bool = PLATFORM_POSIX_VERSION >= 199_309;
+const ZSTD_USE_UTIMENSAT: bool = PLATFORM_POSIX_VERSION >= 200_809 || cfg!(target_os = "freebsd");
+
+macro_rules! control {
+    ($condition:expr) => {
+        if !$condition {
+            let _ = display_level(1, |out| {
+                write!(
+                    out,
+                    "Error : {}, {} : {}",
+                    file!(),
+                    line!(),
+                    stringify!($condition)
+                )
+            });
+            process::exit(1);
+        }
+    };
+}
 
 /// Each path owns its bytes; the vector tracks the table size and capacity.
 #[derive(Debug, Default)]
@@ -249,6 +269,10 @@ fn write_trace_path(out: &mut dyn Write, prefix: &[u8], path: &Path) -> io::Resu
     out.write_all(b")")
 }
 
+pub fn chmod(path: &Path, metadata: Option<&FileStat>, mode: u32) -> io::Result<()> {
+    fchmod(None, path, metadata, mode)
+}
+
 pub fn fchmod(
     file: Option<&File>,
     path: &Path,
@@ -292,6 +316,53 @@ pub fn fchmod(
     result
 }
 
+pub fn utime(path: &Path, source: &FileStat) -> io::Result<()> {
+    let trace = trace_call(|out| write_trace_path(out, b"UTIL_utime(", path));
+    let result = (|| {
+        // std sets times on a handle, so unlike the C pathname API this
+        // requires the destination to be openable.
+        let open = |write: bool| {
+            let mut options = File::options();
+            options.read(!write).write(write);
+            // Opening a FIFO just to set its timestamps must not wait for a peer.
+            #[cfg(target_vendor = "apple")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                const O_NONBLOCK: i32 = 0x0004;
+                options.custom_flags(O_NONBLOCK);
+            }
+            options.open(path)
+        };
+        let file = match open(false) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open(true)?,
+            result => result?,
+        };
+        let timestamp = |time: SystemTime| {
+            if ZSTD_USE_UTIMENSAT {
+                return Ok(time);
+            }
+            // utime uses whole seconds, rounded down even before the epoch.
+            let nanos = match time.duration_since(UNIX_EPOCH) {
+                Ok(duration) => duration.subsec_nanos(),
+                Err(error) => (1_000_000_000 - error.duration().subsec_nanos()) % 1_000_000_000,
+            };
+            time.checked_sub(Duration::from_nanos(u64::from(nanos)))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "timestamp out of range"))
+        };
+        file.set_times(
+            FileTimes::new()
+                .set_accessed(timestamp(SystemTime::now())?)
+                .set_modified(timestamp(source.modified()?)?),
+        )
+    })();
+    trace.finish(if result.is_ok() { 0 } else { -1 });
+    result
+}
+
+pub fn set_file_stat(path: &Path, source: &FileStat) -> io::Result<u8> {
+    set_fd_stat(None, path, source)
+}
+
 /// Returns the number of failed updates after validating the destination.
 pub fn set_fd_stat(file: Option<&File>, path: &Path, source: &FileStat) -> io::Result<u8> {
     let trace = trace_call(|out| {
@@ -330,6 +401,13 @@ pub fn set_fd_stat(file: Option<&File>, path: &Path, source: &FileStat) -> io::R
     Ok(failures)
 }
 
+pub fn is_directory(path: &Path) -> bool {
+    let trace = trace_call(|out| write_trace_path(out, b"UTIL_isDirectory(", path));
+    let directory = stat(path).is_ok_and(|metadata| is_directory_stat(&metadata));
+    trace.finish(i32::from(directory));
+    directory
+}
+
 pub fn is_directory_stat(metadata: &FileStat) -> bool {
     let trace = trace_call(|out| out.write_all(b"UTIL_isDirectoryStat()"));
     let directory = metadata.is_dir();
@@ -339,6 +417,21 @@ pub fn is_directory_stat(metadata: &FileStat) -> bool {
 
 pub fn compare_str(left: &OsStr, right: &OsStr) -> Ordering {
     left.as_encoded_bytes().cmp(right.as_encoded_bytes())
+}
+
+pub fn is_same_file(left: &Path, right: &Path) -> bool {
+    let trace = trace_call(|out| {
+        out.write_all(b"UTIL_isSameFile(")?;
+        out.write_all(left.as_os_str().as_encoded_bytes())?;
+        out.write_all(b", ")?;
+        out.write_all(right.as_os_str().as_encoded_bytes())?;
+        out.write_all(b")")
+    });
+    let same = stat(left).is_ok_and(|left_stat| {
+        stat(right).is_ok_and(|right_stat| is_same_file_stat(left, right, &left_stat, &right_stat))
+    });
+    trace.finish(i32::from(same));
+    same
 }
 
 pub fn is_same_file_stat(
@@ -427,6 +520,15 @@ pub fn fake_stderr_is_console() {
     FAKE_STDERR_IS_CONSOLE.store(true, Relaxed);
 }
 
+pub fn get_file_size(path: &Path) -> Option<u64> {
+    let trace = trace_call(|out| write_trace_path(out, b"UTIL_getFileSize(", path));
+    let size = stat(path)
+        .ok()
+        .and_then(|metadata| get_file_size_stat(&metadata));
+    trace.finish(size.map_or(-1, |size| size as i32));
+    size.filter(|&size| size != u64::MAX)
+}
+
 pub fn get_file_size_stat(metadata: &FileStat) -> Option<u64> {
     is_regular_file_stat(metadata).then_some(metadata.len())
 }
@@ -485,6 +587,15 @@ pub fn make_human_readable_size(size: u64) -> HumanReadableSize {
     }
 }
 
+pub fn get_total_file_size(paths: &[PathBuf]) -> Option<u64> {
+    let trace = trace_call(|out| write!(out, "UTIL_getTotalFileSize({})", paths.len()));
+    let total = paths.iter().try_fold(0u64, |total, path| {
+        Some(total.wrapping_add(get_file_size(path)?))
+    });
+    trace.finish(total.map_or(-1, |size| size as i32));
+    total.filter(|&size| size != u64::MAX)
+}
+
 /// Reads at most one bufferful, strips LF, and includes the terminating NUL
 /// in the returned length. An empty line therefore consumes one output byte.
 pub(crate) fn read_line_from_file(
@@ -534,6 +645,444 @@ pub(crate) fn read_line_from_file(
     }
     dst[length] = 0;
     Ok(Some(length + 1))
+}
+
+pub(crate) fn read_lines_from_file(dst: &mut [u8], path: &Path) -> io::Result<usize> {
+    let file = File::open(path).inspect_err(|error| {
+        let _ = display_level(1, |out| {
+            writeln!(out, "zstd:util:readLinesFromFile: {error}")
+        });
+    })?;
+    // Dropping the read-only handle closes it; std does not expose close errors.
+    Ok(read_filename_list(dst, BufReader::new(file)))
+}
+
+fn read_filename_list(dst: &mut [u8], mut file: impl BufRead) -> usize {
+    let mut count = 0;
+    let mut pos = 0;
+    // Like fgets in the reference, a read error ends the list without counting the partial entry.
+    while let Ok(Some(length)) = read_line_from_file(&mut dst[pos..], &mut file) {
+        pos += length;
+        count += 1;
+    }
+    count
+}
+
+pub(crate) fn assemble_file_names_table2(
+    mut file_names: Vec<PathBuf>,
+    table_capacity: usize,
+) -> FileNamesTable {
+    let additional = table_capacity.saturating_sub(file_names.len());
+    control!(file_names.try_reserve_exact(additional).is_ok());
+    FileNamesTable { file_names }
+}
+
+pub fn create_file_names_table_from_file_name(path: &Path) -> io::Result<FileNamesTable> {
+    let metadata = stat(path)?;
+    let size = get_file_size_stat(&metadata)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"))?;
+    if size > MAX_FILE_OF_FILE_NAMES_SIZE as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file of filenames exceeds the size limit",
+        ));
+    }
+
+    let capacity = size as usize + 1;
+    let mut buffer = Vec::new();
+    control!(buffer.try_reserve_exact(capacity).is_ok());
+    buffer.resize(capacity, 0);
+    let count = read_lines_from_file(&mut buffer, path)?;
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file of filenames contains no entries",
+        ));
+    }
+
+    let mut names = Vec::new();
+    control!(names.try_reserve_exact(count).is_ok());
+    names.extend(
+        buffer
+            .split(|&byte| byte == 0)
+            .take(count)
+            .map(|name| PathBuf::from(OsStr::from_bytes(name))),
+    );
+    Ok(assemble_file_names_table(names))
+}
+
+pub fn assemble_file_names_table(file_names: Vec<PathBuf>) -> FileNamesTable {
+    let len = file_names.len();
+    assemble_file_names_table2(file_names, len)
+}
+
+pub fn free_file_names_table(table: Option<FileNamesTable>) {
+    drop(table);
+}
+
+pub fn allocate_file_names_table(capacity: usize) -> Result<FileNamesTable, TryReserveError> {
+    let mut file_names = Vec::new();
+    file_names.try_reserve_exact(capacity)?;
+    Ok(FileNamesTable { file_names })
+}
+
+pub fn search_file_names_table(table: &FileNamesTable, name: &Path) -> Option<usize> {
+    table
+        .file_names
+        .iter()
+        .position(|entry| entry.as_os_str() == name.as_os_str())
+}
+
+pub fn ref_filename(table: &mut FileNamesTable, filename: impl Into<PathBuf>) {
+    assert!(table.file_names.len() < table.file_names.capacity());
+    table.file_names.push(filename.into());
+}
+
+pub fn merge_file_names_table(
+    mut first: FileNamesTable,
+    mut second: FileNamesTable,
+) -> FileNamesTable {
+    control!(first
+        .file_names
+        .try_reserve_exact(second.file_names.len())
+        .is_ok());
+    first.file_names.append(&mut second.file_names);
+    first
+}
+
+fn prepare_file_list(
+    dir: &Path,
+    follow_links: bool,
+    append: &mut impl FnMut(PathBuf) -> io::Result<()>,
+) -> io::Result<()> {
+    if !HAS_CREATE_FILE_LIST {
+        let _ = display_level(1, |out| {
+            writeln!(
+                out,
+                "Directory {} ignored (compiled without _WIN32 or _POSIX_C_SOURCE) ",
+                dir.display()
+            )
+        });
+        return Ok(());
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = display_level(1, |out| {
+                write!(out, "Cannot open directory '")?;
+                out.write_all(dir.as_os_str().as_bytes())?;
+                writeln!(out, "': {error}")
+            });
+            return Ok(());
+        }
+    };
+    for entry in entries {
+        let entry = entry.inspect_err(|error| {
+            let _ = display_level(1, |out| {
+                write!(out, "readdir(")?;
+                out.write_all(dir.as_os_str().as_bytes())?;
+                writeln!(out, ") error: {error} ")
+            });
+        })?;
+        // readdir's caller appends a separator even if the input already ends in one.
+        let mut path = dir.as_os_str().to_os_string();
+        path.push("/");
+        path.push(entry.file_name());
+        let path = PathBuf::from(path);
+        if !follow_links && is_link(&path) {
+            let _ = display_level(2, |out| {
+                write!(out, "Warning : ")?;
+                out.write_all(path.as_os_str().as_bytes())?;
+                writeln!(out, " is a symbolic link, ignoring")
+            });
+        } else if is_directory(&path) {
+            prepare_file_list(&path, follow_links, append)?;
+        } else {
+            append(path)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn is_compressed_file(path: &Path, extensions: &[&str]) -> bool {
+    let extension = get_file_extension(path);
+    extensions.iter().any(|suffix| extension == *suffix)
+}
+
+pub fn get_file_extension(path: &Path) -> &OsStr {
+    let bytes = path.as_os_str().as_bytes();
+    // The reference scans the whole pathname, not just its last component.
+    match bytes.iter().rposition(|&byte| byte == b'.') {
+        Some(index) if index != 0 => OsStr::from_bytes(&bytes[index..]),
+        _ => OsStr::new(""),
+    }
+}
+
+fn pathname_has_2_dots(pathname: &Path) -> bool {
+    pathname
+        .as_os_str()
+        .as_bytes()
+        .split(|&byte| byte == PATH_SEP as u8)
+        .any(|component| component == b"..")
+}
+
+fn is_file_name_valid_for_mirrored_output(filename: &Path) -> bool {
+    !pathname_has_2_dots(filename)
+}
+
+const DIR_DEFAULT_MODE: u32 = 0o755;
+
+fn get_dir_mode(dir: &Path) -> u32 {
+    match stat(dir) {
+        Ok(metadata) if is_directory_stat(&metadata) => metadata.mode(),
+        result => {
+            let _ = (|| {
+                let mut out = io::stderr().lock();
+                match result {
+                    Ok(_) => {
+                        out.write_all(b"zstd: expected directory: ")?;
+                        out.write_all(dir.as_os_str().as_bytes())?;
+                        writeln!(out)
+                    }
+                    Err(error) => {
+                        out.write_all(b"zstd: failed to get DIR stats ")?;
+                        out.write_all(dir.as_os_str().as_bytes())?;
+                        writeln!(out, ": {error}")
+                    }
+                }
+            })();
+            DIR_DEFAULT_MODE
+        }
+    }
+}
+
+fn make_dir(dir: &Path, mode: u32) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(mode).create(dir) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result.inspect_err(|error| {
+            let _ = (|| {
+                let mut out = io::stderr().lock();
+                out.write_all(b"zstd: failed to create DIR ")?;
+                out.write_all(dir.as_os_str().as_bytes())?;
+                writeln!(out, ": {error}")
+            })();
+        }),
+    }
+}
+
+fn convert_pathname_to_dir_name(pathname: &Path) -> &Path {
+    let bytes = pathname.as_os_str().as_bytes();
+    // Keep the lexical prefix, including any repeated separators before the last one.
+    match bytes.iter().rposition(|&byte| byte == PATH_SEP as u8) {
+        Some(index) => Path::new(OsStr::from_bytes(&bytes[..index])),
+        None => Path::new("."),
+    }
+}
+
+fn trim_leading_root_char(pathname: &[u8]) -> &[u8] {
+    pathname.strip_prefix(&[PATH_SEP as u8]).unwrap_or(pathname)
+}
+
+fn trim_leading_current_dir(pathname: &[u8]) -> &[u8] {
+    pathname
+        .strip_prefix(&[b'.', PATH_SEP as u8])
+        .unwrap_or(pathname)
+}
+
+fn trim_path(pathname: &Path) -> &[u8] {
+    trim_leading_root_char(trim_leading_current_dir(pathname.as_os_str().as_bytes()))
+}
+
+fn join_dirs(first: &Path, second: &[u8]) -> PathBuf {
+    // Path::join would replace the output root if the suffix still began with '/'.
+    let mut buffer = first.as_os_str().as_bytes().to_vec();
+    if !buffer.is_empty() && !buffer.ends_with(&[PATH_SEP as u8]) {
+        buffer.push(PATH_SEP as u8);
+    }
+    buffer.extend_from_slice(second);
+    PathBuf::from(OsString::from_vec(buffer))
+}
+
+pub fn create_mirrored_dest_dir_name(src_file: &Path, out_dir_root: &Path) -> Option<PathBuf> {
+    if !is_file_name_valid_for_mirrored_output(src_file) {
+        return None;
+    }
+    let pathname = join_dirs(out_dir_root, trim_path(src_file));
+    Some(convert_pathname_to_dir_name(&pathname).to_path_buf())
+}
+
+fn mirror_src_dir(src_dir: &Path, out_dir: &Path) -> io::Result<()> {
+    let new_dir = join_dirs(out_dir, trim_path(src_dir));
+    make_dir(&new_dir, get_dir_mode(src_dir))
+}
+
+fn mirror_src_dir_recursive(src_dir: &Path, out_dir: &Path) -> io::Result<()> {
+    let bytes = src_dir.as_os_str().as_bytes();
+    let mut start = bytes.len() - trim_leading_current_dir(bytes).len();
+    for (index, &byte) in bytes.iter().enumerate().skip(start) {
+        if byte == PATH_SEP as u8 {
+            if index != start {
+                mirror_src_dir(Path::new(OsStr::from_bytes(&bytes[..index])), out_dir)?;
+            }
+            start = index + 1;
+        }
+    }
+    mirror_src_dir(src_dir, out_dir)
+}
+
+fn make_mirrored_dest_dirs_with_same_src_dir_mode<'a>(
+    src_dirs: impl IntoIterator<Item = &'a Path>,
+    out_dir: &Path,
+) {
+    for src_dir in src_dirs {
+        // A failed prefix stops this chain, but independent chains still run.
+        let _ = mirror_src_dir_recursive(src_dir, out_dir);
+    }
+}
+
+fn first_is_parent_or_same_dir_of_second(first: &[u8], second: &[u8]) -> bool {
+    second
+        .strip_prefix(first)
+        .is_some_and(|rest| rest.is_empty() || rest[0] == PATH_SEP as u8)
+}
+
+fn compare_dir(first: &Path, second: &Path) -> Ordering {
+    trim_path(first).cmp(trim_path(second))
+}
+
+fn make_unique_mirrored_dest_dirs(src_dirs: &mut [&Path], out_dir: &Path) {
+    src_dirs.sort_by(|first, second| compare_dir(first, second));
+    // Keep the last member of each run of equal directories or adjacent descendants.
+    let unique_dirs = src_dirs
+        .windows(2)
+        .filter_map(|pair| {
+            (!first_is_parent_or_same_dir_of_second(trim_path(pair[0]), trim_path(pair[1])))
+                .then_some(pair[0])
+        })
+        .chain(src_dirs.last().copied());
+    make_mirrored_dest_dirs_with_same_src_dir_mode(unique_dirs, out_dir);
+}
+
+fn make_mirrored_dest_dirs(src_files: &mut [&Path], out_dir: &Path) {
+    for src_file in src_files.iter_mut() {
+        *src_file = convert_pathname_to_dir_name(src_file);
+    }
+    make_unique_mirrored_dest_dirs(src_files, out_dir);
+}
+
+pub fn mirror_source_files_directories(input_names: &[PathBuf], out_dir: &Path) {
+    let mut src_files: Vec<_> = input_names
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|name| is_file_name_valid_for_mirrored_output(name))
+        .collect();
+    if !src_files.is_empty() {
+        let _ = make_dir(out_dir, DIR_DEFAULT_MODE);
+        make_mirrored_dest_dirs(&mut src_files, out_dir);
+    }
+}
+
+pub fn create_expanded_fnt(
+    input_names: &[PathBuf],
+    follow_links: bool,
+) -> io::Result<FileNamesTable> {
+    let mut file_names = Vec::new();
+    let mut remaining = LIST_SIZE_INCREASE;
+    let mut append = |path: PathBuf| {
+        let len = path.as_os_str().as_bytes().len() + 1;
+        // The POSIX buffer grows at most once per filename, even if it still won't fit.
+        if len > remaining {
+            remaining += LIST_SIZE_INCREASE;
+        }
+        if len <= remaining {
+            file_names.try_reserve(1).map_err(io::Error::other)?;
+            file_names.push(path);
+            remaining -= len;
+        }
+        Ok(())
+    };
+    for path in input_names {
+        if is_directory(path) {
+            prepare_file_list(path, follow_links, &mut append)?;
+        } else {
+            append(path.clone())?;
+        }
+    }
+    // Even an empty expansion has space for an added stdin entry.
+    file_names.try_reserve_exact(1).map_err(io::Error::other)?;
+    let capacity = file_names.len() + 1;
+    Ok(assemble_file_names_table2(file_names, capacity))
+}
+
+pub fn expand_fnt(table: &mut FileNamesTable, follow_links: bool) -> io::Result<()> {
+    *table = create_expanded_fnt(&table.file_names, follow_links)?;
+    Ok(())
+}
+
+pub fn create_fnt_from_ro_table(file_names: &[PathBuf]) -> Result<FileNamesTable, TryReserveError> {
+    let mut table = allocate_file_names_table(file_names.len())?;
+    table.file_names.extend_from_slice(file_names);
+    Ok(assemble_file_names_table(table.file_names))
+}
+
+pub fn count_cores(logical: bool) -> usize {
+    // As in the CLI reference, the first request determines the cached count.
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            // std does not expose physical topology; use the OS utility rather than FFI.
+            let key = if logical {
+                "hw.logicalcpu"
+            } else {
+                "hw.physicalcpu"
+            };
+            let count = (|| {
+                let output = Command::new("/usr/sbin/sysctl")
+                    .args(["-i", "-n", key])
+                    .output()?;
+                if !output.status.success() {
+                    return Err(io::Error::other(
+                        String::from_utf8_lossy(&output.stderr).trim_end(),
+                    ));
+                }
+                let value = std::str::from_utf8(&output.stdout)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                    .trim();
+                if value.is_empty() {
+                    // -i suppresses the missing-key error, which maps to one core.
+                    return Ok(1);
+                }
+                value
+                    .parse()
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })();
+            match count {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "zstd: can't get number of cpus: {error}"
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = logical;
+            thread::available_parallelism().map_or(1, usize::from)
+        }
+    })
+}
+
+pub fn count_physical_cores() -> usize {
+    count_cores(false)
+}
+
+pub fn count_logical_cores() -> usize {
+    count_cores(true)
 }
 
 #[cfg(test)]
@@ -592,6 +1141,22 @@ mod tests {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
             Err(self.0.into())
         }
+    }
+
+    #[test]
+    fn filename_list_read_error_keeps_only_completed_entries() {
+        let input = &b"first\nsecond\npartial"[..];
+        let reader = BufReader::new(input.chain(FailingInput(io::ErrorKind::ConnectionReset)));
+        let expected = b"first\0second\0";
+        let mut dst = [0; 32];
+        assert_eq!(read_filename_list(&mut dst, reader), 2);
+        assert_eq!(&dst[..expected.len()], expected);
+    }
+
+    #[test]
+    fn filename_list_open_error_is_reported() {
+        let error = read_lines_from_file(&mut [0; 1], Path::new("")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
