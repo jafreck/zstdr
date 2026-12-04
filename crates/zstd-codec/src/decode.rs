@@ -74,22 +74,27 @@ impl Default for EntropyTables {
 /// Reads a formatted dictionary's initial tables and locates its history bytes.
 pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(EntropyTables, usize)> {
     let corrupt = |_| CodecError::CorruptedDictionary;
-    if !dict.starts_with(&DICTIONARY_MAGIC.to_le_bytes()) {
-        return Err(CodecError::CorruptedDictionary);
-    }
-    let mut remaining = dict.get(8..).ok_or(CodecError::CorruptedDictionary)?;
+    let mut remaining = dict
+        .strip_prefix(&DICTIONARY_MAGIC.to_le_bytes())
+        .and_then(|bytes| bytes.get(size_of::<u32>()..))
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or(CodecError::CorruptedDictionary)?;
     let (weights, consumed) = huffman::read_weights(remaining).map_err(corrupt)?;
     if weights.table_log > HUFFMAN_TABLE_CAPACITY_LOG {
         return Err(CodecError::CorruptedDictionary);
     }
     let huffman = huffman::DecodeTable::from_weights(&weights).map_err(corrupt)?;
-    remaining = &remaining[consumed..];
+    remaining = remaining
+        .get(consumed..)
+        .ok_or(CodecError::CorruptedDictionary)?;
 
     let mut read_table = |alphabet: SequenceAlphabet| {
         let (counts, consumed) =
             fse::read_ncount(remaining, alphabet.max_symbol(), alphabet.max_table_log())
                 .map_err(corrupt)?;
-        remaining = &remaining[consumed..];
+        remaining = remaining
+            .get(consumed..)
+            .ok_or(CodecError::CorruptedDictionary)?;
         fse::DecodeTable::from_counts(&counts).map_err(corrupt)
     };
     let offset = read_table(SequenceAlphabet::Offset)?;
@@ -120,6 +125,13 @@ pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(EntropyTables, 
         },
         dict.len() - history.len(),
     ))
+}
+
+/// Reads the advertised ID without validating the dictionary's entropy tables.
+pub(crate) fn dictionary_id(dict: &[u8]) -> u32 {
+    dict.strip_prefix(&DICTIONARY_MAGIC.to_le_bytes())
+        .and_then(|bytes| bytes.first_chunk().copied())
+        .map_or(0, u32::from_le_bytes)
 }
 
 #[derive(Debug, Default)]
@@ -397,6 +409,22 @@ impl Decoder {
         Ok(())
     }
 
+    /// Sets the maximum streaming window in bytes, without rounding to a power of two.
+    pub fn set_max_window_size(&mut self, max_window_size: usize) -> Result<()> {
+        self.set_options(DecoderOptions {
+            max_window_size: Some(max_window_size),
+            ..self.options
+        })
+    }
+
+    pub fn set_format(&mut self, format: FrameFormat) -> Result<()> {
+        let value = match format {
+            FrameFormat::Standard => 0,
+            FrameFormat::Magicless => 1,
+        };
+        self.set_parameter(DecoderParameter::Format, value)
+    }
+
     pub fn get_parameter(&self, parameter: DecoderParameter) -> i32 {
         match parameter {
             DecoderParameter::WindowLogMax => self
@@ -567,6 +595,22 @@ fn is_oversized_too_long(duration: usize) -> bool {
 #[cfg(test)]
 mod decompress_internal_tests {
     use super::*;
+    use crate::dictionary;
+
+    #[test]
+    fn dictionary_id_needs_only_a_complete_magic_and_id() {
+        let id = 0x7856_3412u32;
+        let mut header = [0; 8];
+        header[..4].copy_from_slice(&DICTIONARY_MAGIC.to_le_bytes());
+        header[4..].copy_from_slice(&id.to_le_bytes());
+
+        assert_eq!(dictionary::id(&header), id);
+        for size in 0..header.len() {
+            assert_eq!(dictionary::id(&header[..size]), 0);
+        }
+        header[0] ^= 1;
+        assert_eq!(dictionary::id(&header), 0);
+    }
 
     #[test]
     fn sequence_values_preserve_repeat_offset_and_length_boundaries() {
@@ -615,6 +659,15 @@ mod decompress_internal_tests {
             load_decompression_entropy(&dict[..dict.len() - 1]),
             Err(CodecError::CorruptedDictionary)
         ));
+        for end in 0..header_size {
+            assert!(
+                matches!(
+                    load_decompression_entropy(&dict[..end]),
+                    Err(CodecError::CorruptedDictionary)
+                ),
+                "dictionary prefix length {end}"
+            );
+        }
         dict[offsets_start] = 0;
         assert!(matches!(
             load_decompression_entropy(&dict),
@@ -724,6 +777,44 @@ mod parameter_and_buffer_tests {
             Err(CodecError::WrongStage)
         );
         assert_eq!(decoder.set_options(options), Err(CodecError::WrongStage));
+    }
+
+    #[test]
+    fn window_size_setter_uses_exact_bytes_and_inclusive_bounds() {
+        let mut decoder = decoder();
+        let bounds = parameter_bounds(DecoderParameter::WindowLogMax);
+        let min = 1usize << bounds.start();
+        let max = 1usize << bounds.end();
+        for size in [min, min + 1, max] {
+            decoder.set_max_window_size(size).unwrap();
+            assert_eq!(decoder.options().max_window_size, Some(size));
+        }
+        for size in [min - 1, max + 1] {
+            assert_eq!(
+                decoder.set_max_window_size(size),
+                Err(CodecError::ParameterOutOfBounds)
+            );
+            assert_eq!(decoder.options().max_window_size, Some(max));
+        }
+        decoder.stream_active = true;
+        assert_eq!(decoder.set_max_window_size(0), Err(CodecError::WrongStage));
+        assert_eq!(decoder.options().max_window_size, Some(max));
+    }
+
+    #[test]
+    fn format_setter_updates_only_an_idle_decoder() {
+        let mut decoder = decoder();
+        decoder.set_format(FrameFormat::Magicless).unwrap();
+        assert_eq!(decoder.options().format, FrameFormat::Magicless);
+        decoder.stream_active = true;
+        assert_eq!(
+            decoder.set_format(FrameFormat::Standard),
+            Err(CodecError::WrongStage)
+        );
+        assert_eq!(decoder.options().format, FrameFormat::Magicless);
+        decoder.stream_active = false;
+        decoder.set_format(FrameFormat::Standard).unwrap();
+        assert_eq!(decoder.options().format, FrameFormat::Standard);
     }
 
     #[test]

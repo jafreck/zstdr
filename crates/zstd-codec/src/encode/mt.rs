@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
+use zstd_core::common::debug::{debuglog, rawlog, DEBUG_LEVEL};
 use zstd_core::pool::{Admission, PreparedJob};
 use zstd_core::xxhash::Xxh64;
 
@@ -20,6 +22,192 @@ pub(super) const MAX_WORKERS: usize = if usize::BITS == 32 { 64 } else { 256 };
 pub(super) const MIN_JOB_SIZE: usize = 512 * 1024;
 const MAX_JOB_LOG: u32 = if usize::BITS == 32 { 29 } else { 30 };
 pub(super) const MAX_JOB_SIZE: usize = 1 << MAX_JOB_LOG;
+
+fn lock_mt<'a, T>(mutex: &'a Mutex<T>, name: &str) -> LockResult<MutexGuard<'a, T>> {
+    const WAIT_DEBUG_LEVEL: i32 = 6;
+    if DEBUG_LEVEL < WAIT_DEBUG_LEVEL {
+        return mutex.lock();
+    }
+
+    let start = Instant::now();
+    let guard = mutex.lock();
+    let elapsed = start.elapsed().as_micros();
+    if elapsed > 1_000 {
+        debuglog!(
+            WAIT_DEBUG_LEVEL,
+            "Thread took {} microseconds to acquire mutex {}",
+            elapsed,
+            name
+        );
+    }
+    guard
+}
+
+fn debug_print_hex(level: i32, bytes: &[u8]) {
+    if DEBUG_LEVEL >= 2 {
+        for byte in bytes {
+            rawlog!(level, "{:02X} ", byte);
+        }
+        rawlog!(level, " \n");
+    }
+}
+
+const RESIZE_SEQPOOL: bool = false;
+const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
+const DEFAULT_LDM_MIN_MATCH: u32 = 64;
+
+fn output_pool_limit(workers: NonZeroUsize) -> usize {
+    // Two outputs per worker plus input loading, submission and queue slack.
+    2 * workers.get() + 3
+}
+
+fn sequence_pool_limit(workers: NonZeroUsize) -> usize {
+    workers.get()
+}
+
+struct BufferPool<T> {
+    state: Mutex<BufferPoolState<T>>,
+}
+
+struct BufferPoolState<T> {
+    limit: Option<usize>,
+    buffer_size: usize,
+    buffers: Vec<Vec<T>>,
+}
+
+impl<T> BufferPool<T> {
+    fn new(limit: usize, buffer_size: usize) -> Result<Self> {
+        let mut buffers = Vec::new();
+        buffers.try_reserve_exact(limit)?;
+        Ok(Self {
+            state: Mutex::new(BufferPoolState {
+                limit: Some(limit),
+                buffer_size,
+                buffers,
+            }),
+        })
+    }
+
+    fn memory_usage(&self) -> Result<usize> {
+        let state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        Ok(size_of::<Self>()
+            + state.buffers.capacity() * size_of::<Vec<T>>()
+            + state
+                .buffers
+                .iter()
+                .map(|buffer| buffer.capacity() * size_of::<T>())
+                .sum::<usize>())
+    }
+
+    fn set_buffer_size(&self, size: usize) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        state.buffer_size = size;
+        Ok(())
+    }
+
+    fn expand(&self, limit: usize) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        if !state.limit.is_some_and(|current| current >= limit) {
+            state.limit = None;
+            state.buffers = Vec::new();
+            state.buffers.try_reserve_exact(limit)?;
+            state.limit = Some(limit);
+        }
+        Ok(())
+    }
+
+    fn get(self: &Arc<Self>) -> Result<PooledBuffer<T>> {
+        let (size, cached) = {
+            let mut state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+            if state.limit.is_none() {
+                return Err(CodecError::AllocationFailed);
+            }
+            if state.buffer_size == 0 {
+                return Ok(PooledBuffer::default());
+            }
+            (state.buffer_size, state.buffers.pop())
+        };
+        let mut buffer = cached
+            .filter(|buffer| {
+                buffer.capacity() >= size
+                    && ((buffer.capacity() * size_of::<T>()) >> 3) <= size * size_of::<T>()
+            })
+            .unwrap_or_default();
+        buffer.try_reserve_exact(size)?;
+        Ok(PooledBuffer {
+            buffer,
+            pool: Some(Arc::clone(self)),
+        })
+    }
+
+    fn release(&self, mut buffer: Vec<T>) {
+        if buffer.capacity() == 0 {
+            return;
+        }
+        buffer.clear();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.limit.is_some_and(|limit| state.buffers.len() < limit) {
+            state.buffers.push(buffer);
+        }
+    }
+}
+
+/// Keeps the storage checked out until its worker or flush slot drops it.
+pub(super) struct PooledBuffer<T> {
+    buffer: Vec<T>,
+    pool: Option<Arc<BufferPool<T>>>,
+}
+
+impl<T> Default for PooledBuffer<T> {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            pool: None,
+        }
+    }
+}
+
+impl<T> Deref for PooledBuffer<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
+impl<T> DerefMut for PooledBuffer<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buffer
+    }
+}
+
+impl<T> Drop for PooledBuffer<T> {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.release(std::mem::take(&mut self.buffer));
+        }
+    }
+}
+
+// Typed vectors carry capacity in sequences and start with no readable entries;
+// no reinterpretation of a byte allocation or separate initial cursor is needed.
+type SequencePool = BufferPool<Sequence>;
+
+pub(super) struct CompressionContextPool {
+    limit: NonZeroUsize,
+    available: Mutex<Vec<super::Encoder>>,
+}
+
+impl CompressionContextPool {
+    fn new(limit: NonZeroUsize) -> Result<Self> {
+        let mut available = Vec::new();
+        available.try_reserve_exact(limit.get())?;
+        Ok(Self {
+            limit,
+            available: Mutex::new(available),
+        })
+    }
+}
 
 fn default_overlap_log(strategy: Strategy) -> u32 {
     match strategy {
@@ -49,16 +237,18 @@ pub(super) enum FrameDictionary {
 }
 
 /// Input owned by a worker, independent of subsequent input and parameter changes.
-pub(super) struct Job {
+pub(super) struct Job<'a> {
     pub id: u32,
     pub options: EncoderOptions,
     pub parameters: CompressionParameters,
     pub pledged_size: Option<u64>,
     pub dictionary: Option<Arc<CompressionDictionary>>,
+    /// Shared cache for worker-owned encoder contexts.
+    pub contexts: Arc<CompressionContextPool>,
     pub prefix: Arc<[u8]>,
     pub source: Vec<u8>,
     /// Ordered frame matches, whose offsets can refer beyond this job's prefix.
-    pub ldm_sequences: Vec<Sequence>,
+    pub ldm_sequences: &'a [Sequence],
     pub last: bool,
 }
 
@@ -67,18 +257,115 @@ pub(super) struct Job {
 /// last job writes a last block; the coordinator owns the checksum trailer.
 /// Publish takes cumulative source consumption and the next output fragment.
 type Publish<'a> = dyn FnMut(usize, &[u8]) -> Result<()> + 'a;
-pub(super) type JobEncoder = dyn Fn(Job, &mut Publish<'_>) -> Result<()> + Send + Sync;
+pub(super) type JobEncoder = dyn Fn(Job<'_>, &mut Publish<'_>) -> Result<()> + Send + Sync;
 
 /// Creates fresh frame-wide matching state, seeded only with a raw dictionary.
 pub(super) type LdmInitializer =
     fn(LongDistanceOptions, CompressionParameters, &[u8]) -> Result<Box<LdmSequenceGenerator>>;
 pub(super) type LdmSequenceGenerator = dyn FnMut(&[u8]) -> Result<Vec<Sequence>> + Send;
 
+struct SerialState {
+    ldm: Option<Arc<OrderedLdm>>,
+    checksum: Xxh64,
+    sequences: Arc<SequencePool>,
+}
+
+impl SerialState {
+    fn new(workers: NonZeroUsize) -> Result<Self> {
+        Ok(Self {
+            ldm: None,
+            checksum: Xxh64::new(0),
+            sequences: Arc::new(SequencePool::new(sequence_pool_limit(workers), 0)?),
+        })
+    }
+
+    fn set_sequence_capacity(
+        &self,
+        workers: NonZeroUsize,
+        section_size: usize,
+        options: LongDistanceOptions,
+        strategy: Strategy,
+    ) -> Result<()> {
+        let capacity = if options.mode == ParameterSwitch::Enable {
+            let default = if strategy >= Strategy::BtUltra {
+                DEFAULT_LDM_MIN_MATCH / 2
+            } else {
+                DEFAULT_LDM_MIN_MATCH
+            };
+            let min_match = options
+                .min_match
+                .filter(|&value| value != 0)
+                .unwrap_or(default);
+            section_size / min_match as usize
+        } else {
+            0
+        };
+        self.sequences.expand(sequence_pool_limit(workers))?;
+        self.sequences.set_buffer_size(capacity)
+    }
+}
+
+struct OrderedLdm {
+    state: Mutex<OrderedLdmState>,
+    ready: Condvar,
+}
+
+struct OrderedLdmState {
+    next_job_id: u32,
+    generate: Box<LdmSequenceGenerator>,
+    failure: Option<CodecError>,
+}
+
+impl OrderedLdm {
+    fn new(generate: Box<LdmSequenceGenerator>) -> Self {
+        Self {
+            state: Mutex::new(OrderedLdmState {
+                next_job_id: 0,
+                generate,
+                failure: None,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn generate(
+        &self,
+        id: u32,
+        input: &[u8],
+        pool: &Arc<SequencePool>,
+    ) -> Result<PooledBuffer<Sequence>> {
+        let state = self.state.lock().map_err(|_| CodecError::WorkerFailed)?;
+        let mut state = self
+            .ready
+            .wait_while(state, |s| s.next_job_id != id && s.failure.is_none())
+            .map_err(|_| CodecError::WorkerFailed)?;
+        if let Some(error) = state.failure {
+            return Err(error);
+        }
+
+        // Waiters reacquire this lock after the turn ends, even if the matcher panics.
+        self.ready.notify_all();
+        let result = (|| {
+            let mut buffer = pool.get()?;
+            let mut sequences = (state.generate)(input)?;
+            if !RESIZE_SEQPOOL && sequences.len() > buffer.capacity() {
+                return Err(CodecError::DestinationTooSmall);
+            }
+            buffer.try_reserve(sequences.len())?;
+            buffer.append(&mut sequences);
+            Ok(buffer)
+        })();
+        state.next_job_id = id.wrapping_add(1);
+        state.failure = result.as_ref().err().copied();
+        result
+    }
+}
+
 #[derive(Default)]
 struct JobProgress {
     consumed: usize,
     source_capacity: usize,
-    output: Vec<u8>,
+    output: PooledBuffer<u8>,
     result: Option<Result<()>>,
 }
 
@@ -98,7 +385,9 @@ pub(super) struct MtContext {
     job_ready: Option<PreparedJob>,
     params: Option<(EncoderOptions, CompressionParameters)>,
     encoder: Option<Arc<JobEncoder>>,
-    ldm: Option<Box<LdmSequenceGenerator>>,
+    serial: SerialState,
+    contexts: Arc<CompressionContextPool>,
+    outputs: Arc<BufferPool<u8>>,
     target_section_size: usize,
     target_prefix_size: usize,
     round_capacity: usize,
@@ -113,7 +402,6 @@ pub(super) struct MtContext {
     frame_content_size: Option<u64>,
     consumed: u64,
     produced: u64,
-    checksum: Xxh64,
     dictionary: Option<Arc<CompressionDictionary>>,
     local_dictionary_bytes: Option<usize>,
 }
@@ -138,7 +426,12 @@ impl MtContext {
             job_ready: None,
             params: None,
             encoder: None,
-            ldm: None,
+            serial: SerialState::new(workers)?,
+            contexts: Arc::new(CompressionContextPool::new(workers)?),
+            outputs: Arc::new(BufferPool::new(
+                output_pool_limit(workers),
+                DEFAULT_BUFFER_SIZE,
+            )?),
             target_section_size: 0,
             target_prefix_size: 0,
             round_capacity: 0,
@@ -153,7 +446,6 @@ impl MtContext {
             frame_content_size: None,
             consumed: 0,
             produced: 0,
-            checksum: Xxh64::new(0),
             dictionary: None,
             local_dictionary_bytes: None,
         })
@@ -162,6 +454,8 @@ impl MtContext {
     pub(super) fn memory_usage(&self) -> Result<usize> {
         let mut size = size_of::<Self>()
             + self.factory.memory_usage()?
+            + self.outputs.memory_usage()?
+            + self.serial.sequences.memory_usage()?
             + self.jobs.capacity() * size_of::<Slot>()
             + self.input.capacity()
             + self.prefix.len();
@@ -256,7 +550,11 @@ impl MtContext {
         };
         let ldm = if long_distance {
             let initialize = init_ldm.ok_or(CodecError::MissingInitialization)?;
-            Some(initialize(options.long_distance, parameters, &prefix)?)
+            Some(Arc::new(OrderedLdm::new(initialize(
+                options.long_distance,
+                parameters,
+                &prefix,
+            )?)))
         } else {
             None
         };
@@ -276,9 +574,21 @@ impl MtContext {
             self.workers = workers;
         }
 
+        self.outputs.expand(output_pool_limit(workers))?;
+        self.outputs
+            .set_buffer_size(CompressionParameters::compress_bound(section_size)?)?;
+        if workers > self.contexts.limit {
+            self.contexts = Arc::new(CompressionContextPool::new(workers)?);
+        }
+        self.serial.set_sequence_capacity(
+            workers,
+            section_size,
+            options.long_distance,
+            parameters.strategy,
+        )?;
         self.params = Some((options, parameters));
         self.encoder = Some(encoder);
-        self.ldm = ldm;
+        self.serial.ldm = ldm;
         self.target_prefix_size = prefix_size;
         self.target_section_size = section_size;
         self.round_capacity = self.round_capacity.max(round_capacity);
@@ -295,7 +605,7 @@ impl MtContext {
         self.all_jobs_completed = false;
         self.consumed = 0;
         self.produced = 0;
-        self.checksum.reset(0);
+        self.serial.checksum.reset(0);
         Ok(())
     }
 
@@ -344,6 +654,7 @@ impl MtContext {
             active_workers: 0,
             ready_to_flush: 0,
         };
+        let has_submitted = self.jobs.len() > usize::from(self.job_ready.is_some());
         for (index, slot) in self.jobs.iter().enumerate() {
             let p = slot
                 .progress
@@ -356,7 +667,7 @@ impl MtContext {
             if !matches!(p.result, Some(Err(_))) {
                 frame.produced += p.output.len() as u64;
                 frame.flushed += slot.flushed as u64;
-                if index == 0 {
+                if index == 0 && has_submitted {
                     frame.ready_to_flush = p.output.len() - slot.flushed;
                 }
             }
@@ -525,10 +836,10 @@ impl MtContext {
             Arc::from(&self.input[source_size.saturating_sub(self.target_prefix_size)..])
         };
         if options.frame.write_checksum {
-            self.checksum.update(&self.input);
+            self.serial.checksum.update(&self.input);
         }
         let trailer = (last && options.frame.write_checksum)
-            .then(|| (self.checksum.digest() as u32).to_le_bytes());
+            .then(|| (self.serial.checksum.digest() as u32).to_le_bytes());
         let (worker_trailer, trailer) = if id == 0 {
             (trailer, None)
         } else {
@@ -538,8 +849,9 @@ impl MtContext {
         let prepared = if empty_last {
             // After a flush, ending the frame only needs an empty last raw block.
             {
-                let mut p = progress.0.lock().map_err(|_| CodecError::WorkerFailed)?;
-                p.output.try_reserve_exact(3)?;
+                let mut p =
+                    lock_mt(&progress.0, "job_mutex").map_err(|_| CodecError::WorkerFailed)?;
+                p.output = self.outputs.get()?;
                 p.output.extend_from_slice(&[1, 0, 0]);
                 p.result = Some(Ok(()));
             }
@@ -552,48 +864,74 @@ impl MtContext {
                     .ok_or(CodecError::MissingInitialization)?,
             );
             let state = Arc::clone(&progress);
-            // Preparing a job advances the same matcher in input order, even
-            // when the pool must retry admission or workers finish out of order.
-            let ldm_sequences = match &mut self.ldm {
-                Some(generate) => generate(&self.input)?,
-                None => Vec::new(),
-            };
+            let ldm = self.serial.ldm.clone();
+            let sequences = Arc::clone(&self.serial.sequences);
+            let contexts = Arc::clone(&self.contexts);
+            let outputs = Arc::clone(&self.outputs);
             options.long_distance.mode = ParameterSwitch::Disable;
             options.workers.workers = 0;
-            let job = Job {
-                id,
-                options,
-                parameters,
-                pledged_size: self.frame_content_size,
-                dictionary: if id == 0 {
-                    self.dictionary.clone()
-                } else {
-                    None
-                },
-                prefix: Arc::clone(&self.prefix),
-                source: std::mem::take(&mut self.input),
-                ldm_sequences,
-                last,
+            let pledged_size = self.frame_content_size;
+            let dictionary = if id == 0 {
+                self.dictionary.clone()
+            } else {
+                None
             };
+            let prefix = Arc::clone(&self.prefix);
+            let source = std::mem::take(&mut self.input);
             Some(PreparedJob::new(move || {
                 let (lock, wake) = &*state;
+                let mut consumed_so_far = 0;
+                let mut final_fragment = Vec::new();
                 let mut publish = |consumed, output: &[u8]| {
-                    let mut p = lock.lock().map_err(|_| CodecError::WorkerFailed)?;
-                    if consumed < p.consumed || consumed > source_size {
+                    if consumed < consumed_so_far || consumed > source_size {
                         return Err(CodecError::WorkerFailed);
                     }
-                    p.output.try_reserve(output.len())?;
-                    p.output.extend_from_slice(output);
-                    p.consumed = consumed;
-                    wake.notify_all();
+                    if consumed == source_size {
+                        final_fragment.try_reserve(output.len())?;
+                        final_fragment.extend_from_slice(output);
+                    } else {
+                        let mut p =
+                            lock_mt(lock, "job_mutex").map_err(|_| CodecError::WorkerFailed)?;
+                        p.output.try_reserve(output.len())?;
+                        p.output.extend_from_slice(output);
+                        p.consumed = consumed;
+                        wake.notify_all();
+                    }
+                    consumed_so_far = consumed;
                     Ok(())
                 };
-                let result = catch_unwind(AssertUnwindSafe(|| encode(job, &mut publish)))
-                    .unwrap_or(Err(CodecError::WorkerFailed));
-                let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let ldm_sequences = match ldm {
+                        Some(ldm) => ldm.generate(id, &source, &sequences)?,
+                        None => PooledBuffer::default(),
+                    };
+                    let output = outputs.get()?;
+                    lock_mt(lock, "job_mutex")
+                        .map_err(|_| CodecError::WorkerFailed)?
+                        .output = output;
+                    encode(
+                        Job {
+                            id,
+                            options,
+                            parameters,
+                            pledged_size,
+                            dictionary,
+                            contexts,
+                            prefix,
+                            source,
+                            ldm_sequences: &ldm_sequences,
+                            last,
+                        },
+                        &mut publish,
+                    )
+                }))
+                .unwrap_or(Err(CodecError::WorkerFailed));
+                let mut p = lock_mt(lock, "job_mutex").unwrap_or_else(PoisonError::into_inner);
                 let result = result.and_then(|()| {
+                    let checksum_size = worker_trailer.as_ref().map_or(0, |bytes| bytes.len());
+                    p.output.try_reserve(final_fragment.len() + checksum_size)?;
+                    p.output.extend_from_slice(&final_fragment);
                     if let Some(checksum) = worker_trailer {
-                        p.output.try_reserve(checksum.len())?;
                         p.output.extend_from_slice(&checksum);
                     }
                     Ok(())
@@ -686,7 +1024,7 @@ impl MtContext {
             );
         }
         self.input.clear();
-        self.ldm = None;
+        self.serial.ldm = None;
         self.all_jobs_completed = true;
     }
 }
@@ -716,6 +1054,177 @@ mod tests {
         options.workers.overlap_log = Some(1);
         let parameters = CompressionParameters::for_level(3, None, 0);
         (options, parameters)
+    }
+
+    #[test]
+    fn buffer_pool_reuses_only_suitable_allocations_and_discards_excess() {
+        let pool = Arc::new(BufferPool::<u8>::new(1, 72).unwrap());
+        let empty_memory = pool.memory_usage().unwrap();
+        let mut first = pool.get().unwrap();
+        let second = pool.get().unwrap();
+        let capacity = first.capacity();
+        first.extend_from_slice(b"previous output");
+        drop(first);
+        drop(second);
+        assert_eq!(pool.memory_usage().unwrap() - empty_memory, capacity);
+
+        let reuse_minimum = capacity >> 3;
+        pool.set_buffer_size(reuse_minimum).unwrap();
+        let reused = pool.get().unwrap();
+        assert_eq!(reused.capacity(), capacity);
+        assert!(reused.is_empty());
+        drop(reused);
+
+        pool.set_buffer_size(reuse_minimum - 1).unwrap();
+        let resized = pool.get().unwrap();
+        assert!(resized.capacity() < capacity);
+        drop(resized);
+        pool.expand(2).unwrap();
+        let state = pool.state.lock().unwrap();
+        assert!(state.buffers.is_empty());
+        assert_eq!(state.buffer_size, reuse_minimum - 1);
+    }
+
+    #[test]
+    fn sequence_pool_checks_oversize_in_bytes() {
+        let pool = Arc::new(SequencePool::new(1, 1026).unwrap());
+        drop(pool.get().unwrap());
+        pool.set_buffer_size(128).unwrap();
+        assert_eq!(pool.get().unwrap().capacity(), 128);
+    }
+
+    #[test]
+    fn zero_sized_checkout_does_not_consume_cached_storage() {
+        let pool = Arc::new(BufferPool::<u8>::new(1, 64).unwrap());
+        let mut buffer = pool.get().unwrap();
+        buffer.extend_from_slice(b"previous job");
+        drop(buffer);
+        let cached_memory = pool.memory_usage().unwrap();
+
+        pool.set_buffer_size(0).unwrap();
+        let empty = pool.get().unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(pool.memory_usage().unwrap(), cached_memory);
+
+        pool.set_buffer_size(64).unwrap();
+        let reused = pool.get().unwrap();
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 64);
+        assert!(pool.memory_usage().unwrap() < cached_memory);
+    }
+
+    #[test]
+    fn failed_pool_growth_releases_cached_buffers() {
+        let pool = Arc::new(BufferPool::<u8>::new(1, 72).unwrap());
+        let empty_memory = pool.memory_usage().unwrap();
+        drop(pool.get().unwrap());
+        assert!(pool.memory_usage().unwrap() > empty_memory);
+
+        assert_eq!(pool.expand(usize::MAX), Err(CodecError::AllocationFailed));
+        assert!(pool.memory_usage().unwrap() < empty_memory);
+        assert!(matches!(pool.get(), Err(CodecError::AllocationFailed)));
+        pool.expand(2).unwrap();
+        assert!(pool.get().unwrap().capacity() >= 72);
+    }
+
+    #[test]
+    fn frame_progress_and_output_recycling_follow_flush_order() {
+        let (pool, mut context) = pool_and_context();
+        let (options, parameters) = settings();
+        let contexts = Arc::clone(&context.contexts);
+        let encoder = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
+            assert!(Arc::ptr_eq(&job.contexts, &contexts));
+            publish(job.source.len(), &[10, 20, 30])
+        });
+        context
+            .init_stream(options, parameters, None, None, encoder, None)
+            .unwrap();
+        let empty_memory = context.outputs.memory_usage().unwrap();
+
+        let filled = context.compress_stream(b"abc", &mut [], EndDirective::Continue);
+        assert!(filled.status.is_ok());
+        assert_eq!(context.next_input_size_hint(), MIN_JOB_SIZE - 3);
+        let submitted = context.compress_stream(&[], &mut [], EndDirective::Flush);
+        assert!(submitted.status.is_ok());
+        pool.join().unwrap();
+
+        let mut dst = [0; 1];
+        let partial = context.compress_stream(&[], &mut dst, EndDirective::Flush);
+        assert_eq!(partial.produced, 1);
+        assert_eq!(dst, [10]);
+        assert_eq!(context.to_flush_now(), 2);
+        assert_eq!(context.outputs.memory_usage().unwrap(), empty_memory);
+        assert_eq!(
+            context.frame_progression(),
+            FrameProgression {
+                ingested: 3,
+                consumed: 3,
+                produced: 3,
+                flushed: 1,
+                current_job_id: 1,
+                active_workers: 0,
+                ready_to_flush: 2,
+            }
+        );
+
+        let mut dst = [0; 2];
+        let drained = context.compress_stream(&[], &mut dst, EndDirective::Flush);
+        assert_eq!(drained.status, Ok(EncodeStatus::Flushed));
+        assert_eq!(dst, [20, 30]);
+        assert!(context.outputs.memory_usage().unwrap() > empty_memory);
+        assert_eq!(context.to_flush_now(), 0);
+    }
+
+    #[test]
+    fn final_fragment_is_visible_only_after_successful_completion() {
+        for result in [Ok(()), Err(CodecError::WrongSourceSize)] {
+            let (pool, mut context) = pool_and_context();
+            let (options, parameters) = settings();
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            let (ready, staged) = mpsc::channel();
+            let encoder = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
+                publish(2, &[10])?;
+                publish(job.source.len(), &[20, 30])?;
+                ready.send(()).map_err(|_| CodecError::WorkerFailed)?;
+                gate.lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|_| CodecError::WorkerFailed)?;
+                result
+            });
+            context
+                .init_stream(options, parameters, None, None, encoder, None)
+                .unwrap();
+            let submitted = context.compress_stream(b"abc", &mut [], EndDirective::Flush);
+            assert!(submitted.status.is_ok());
+            staged.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let progress = context.frame_progression();
+            assert_eq!(progress.active_workers, 1);
+            assert_eq!(progress.consumed, 2);
+            assert_eq!(progress.produced, 1);
+            assert_eq!(context.to_flush_now(), 1);
+            let mut dst = [0; 3];
+            let partial = context.compress_stream(&[], &mut dst, EndDirective::Flush);
+            assert_eq!(partial.produced, 1);
+            assert_eq!(dst, [10, 0, 0]);
+
+            release.send(()).unwrap();
+            pool.join().unwrap();
+            let available = if result.is_ok() { 2 } else { 0 };
+            assert_eq!(context.to_flush_now(), available);
+            let progress = context.frame_progression();
+            assert_eq!(progress.active_workers, 0);
+            assert_eq!(progress.consumed, 3);
+            let flushed = context.compress_stream(&[], &mut dst, EndDirective::Flush);
+            assert_eq!(flushed.status, result.map(|()| EncodeStatus::Flushed));
+            assert_eq!(flushed.produced, available);
+            if result.is_ok() {
+                assert_eq!(&dst[..2], &[20, 30]);
+            }
+        }
     }
 
     #[test]
@@ -827,6 +1336,7 @@ mod tests {
     fn frame_matcher_supplies_a_worker_with_offsets_beyond_its_prefix() {
         let (pool, mut context) = pool_and_context();
         let (mut options, parameters) = settings();
+        options.workers.workers = 2;
         options.long_distance.mode = ParameterSwitch::Enable;
         let initialize: LdmInitializer = |_, _, raw| {
             assert_eq!(raw, b"raw dictionary");
@@ -851,9 +1361,10 @@ mod tests {
         let encoder = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
             publish(job.source.len(), &[1])?;
             send.send((
+                job.id,
                 job.prefix,
                 job.options.long_distance.mode,
-                job.ldm_sequences,
+                job.ldm_sequences.to_vec(),
             ))
             .map_err(|_| CodecError::WorkerFailed)
         });
@@ -878,11 +1389,12 @@ mod tests {
         }
         pool.join().unwrap();
 
-        let received: Vec<_> = jobs.try_iter().collect();
+        let mut received: Vec<_> = jobs.try_iter().collect();
+        received.sort_unstable_by_key(|(id, ..)| *id);
         assert_eq!(received.len(), 3);
-        assert!(received[0].2.is_empty());
-        assert!(received[1].2.is_empty());
-        let (prefix, mode, sequences) = &received[2];
+        assert!(received[0].3.is_empty());
+        assert!(received[1].3.is_empty());
+        let (_, prefix, mode, sequences) = &received[2];
         assert_eq!(&**prefix, b"1234");
         assert_eq!(*mode, ParameterSwitch::Disable);
         assert_eq!(
@@ -894,6 +1406,39 @@ mod tests {
                 repeat: None
             }]
         );
+    }
+
+    #[test]
+    fn queued_job_checks_out_sequences_only_on_the_worker() {
+        let (pool, mut context) = pool_and_context();
+        let (mut options, parameters) = settings();
+        options.long_distance.mode = ParameterSwitch::Enable;
+        let (release, gate) = mpsc::channel();
+        pool.submit(move || {
+            let _ = gate.recv();
+        })
+        .unwrap();
+        let initialize: LdmInitializer = |_, _, _| Ok(Box::new(|_| Ok(Vec::new())));
+        let encoder =
+            Arc::new(|job: Job, publish: &mut Publish<'_>| publish(job.source.len(), &[1]));
+        context
+            .init_stream(options, parameters, None, None, encoder, Some(initialize))
+            .unwrap();
+        // An impossible capacity must fail on the worker, not during submission.
+        context
+            .serial
+            .sequences
+            .set_buffer_size(usize::MAX)
+            .unwrap();
+        let step = context.compress_stream(b"queued", &mut [], EndDirective::Flush);
+        assert!(step.status.is_ok());
+        assert_eq!(step.consumed, 6);
+        assert_eq!(context.frame_progression().active_workers, 1);
+
+        release.send(()).unwrap();
+        pool.join().unwrap();
+        let failed = context.compress_stream(&[], &mut [], EndDirective::Flush);
+        assert_eq!(failed.status, Err(CodecError::AllocationFailed));
     }
 
     #[test]

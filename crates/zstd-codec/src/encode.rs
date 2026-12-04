@@ -13,7 +13,7 @@ pub use options::{
 };
 pub use zstd_core::pool::JobPool;
 
-use zstd_core::{fse, huffman, xxhash::Xxh64, DictionaryAttachPolicy, RepeatTable};
+use zstd_core::{fse, huffman, xxhash::Xxh64, CodecError, DictionaryAttachPolicy, RepeatTable};
 
 use crate::wire::{
     BufferMode, SequenceAlphabet, SymbolEncoding, BLOCK_HEADER_SIZE, FRAME_CHECKSUM_SIZE,
@@ -164,6 +164,68 @@ impl SequenceStore {
         }
         Some(length)
     }
+}
+
+fn reset_seq_store(store: &mut SequenceStore) {
+    store.literals.clear();
+    store.sequences.clear();
+    store.long_length = LongLength::None;
+}
+
+fn post_process_sequence_producer_result(
+    output: &mut [Sequence],
+    produced: Result<usize>,
+    source_size: usize,
+) -> Result<usize> {
+    let count = produced.map_err(|_| CodecError::SequenceProducerFailed)?;
+    if count > output.len() || (count == 0 && source_size != 0) {
+        return Err(CodecError::SequenceProducerFailed);
+    }
+
+    let delimiter_index = if source_size == 0 {
+        0
+    } else {
+        let last = &output[count - 1];
+        if last.offset == 0 && last.match_length == 0 {
+            return Ok(count);
+        }
+        count
+    };
+
+    let delimiter = output
+        .get_mut(delimiter_index)
+        .ok_or(CodecError::SequenceProducerFailed)?;
+    *delimiter = Sequence::default();
+    Ok(delimiter_index + 1)
+}
+
+fn fast_sequence_length_sum(sequences: &[Sequence]) -> usize {
+    sequences.iter().fold(0usize, |total, sequence| {
+        total
+            .wrapping_add(sequence.literal_length as usize)
+            .wrapping_add(sequence.match_length as usize)
+    })
+}
+
+fn validate_seq_store(store: &SequenceStore, parameters: &CompressionParameters) {
+    if cfg!(debug_assertions) {
+        let minimum = if parameters.min_match == MIN_MATCH {
+            MIN_MATCH
+        } else {
+            MIN_MATCH + 1
+        };
+        for index in 0..store.sequences.len() {
+            debug_assert!(store
+                .sequence_length(index)
+                .is_some_and(|length| length.match_length >= minimum));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildSeqStore {
+    Compress,
+    NoCompress,
 }
 
 struct HuffmanMetadata {
@@ -487,6 +549,19 @@ const fn match_length_code(length_base: u32) -> u8 {
 
 pub const MIN_COMPRESSION_LEVEL: i32 = -(MAX_BLOCK_SIZE as i32);
 pub const MAX_COMPRESSION_LEVEL: i32 = 22;
+
+pub const fn min_compression_level() -> i32 {
+    MIN_COMPRESSION_LEVEL
+}
+
+pub const fn max_compression_level() -> i32 {
+    MAX_COMPRESSION_LEVEL
+}
+
+pub const fn default_compression_level() -> i32 {
+    crate::DEFAULT_COMPRESSION_LEVEL
+}
+
 pub const RECOMMENDED_INPUT_SIZE: usize = MAX_BLOCK_SIZE;
 /// One full block at its single-pass bound, plus a block header and checksum.
 pub const RECOMMENDED_OUTPUT_SIZE: usize =
@@ -716,3 +791,107 @@ impl Encoder {
 pub mod ldm_geartab;
 pub mod mt;
 pub mod presplit;
+pub mod lazy;
+pub mod sequences;
+
+#[cfg(test)]
+mod sequence_store_tests {
+    use super::*;
+
+    #[test]
+    fn sequence_producer_preserves_or_appends_a_block_delimiter() {
+        let sequence = Sequence {
+            offset: 1,
+            literal_length: 2,
+            match_length: 4,
+            ..Sequence::default()
+        };
+        let trailing_literals = Sequence {
+            literal_length: 3,
+            ..Sequence::default()
+        };
+        let mut output = [sequence, trailing_literals, sequence];
+        assert_eq!(
+            post_process_sequence_producer_result(&mut output, Ok(2), 9),
+            Ok(2)
+        );
+        assert_eq!(output, [sequence, trailing_literals, sequence]);
+        assert_eq!(fast_sequence_length_sum(&output), 15);
+
+        assert_eq!(
+            post_process_sequence_producer_result(&mut output, Ok(1), 6),
+            Ok(2)
+        );
+        assert_eq!(output, [sequence, Sequence::default(), sequence]);
+        assert_eq!(
+            post_process_sequence_producer_result(&mut output, Ok(1), 0),
+            Ok(1)
+        );
+        assert_eq!(output[0], Sequence::default());
+        assert_eq!(fast_sequence_length_sum(&[]), 0);
+    }
+
+    #[test]
+    fn invalid_producer_counts_do_not_change_output() {
+        let sequence = Sequence {
+            offset: 1,
+            match_length: 4,
+            ..Sequence::default()
+        };
+        for produced in [Ok(0), Ok(1), Ok(2), Err(CodecError::Generic)] {
+            let mut output = [sequence];
+            assert_eq!(
+                post_process_sequence_producer_result(&mut output, produced, 4),
+                Err(CodecError::SequenceProducerFailed)
+            );
+            assert_eq!(output, [sequence]);
+        }
+        assert_eq!(
+            post_process_sequence_producer_result(&mut [], Ok(0), 0),
+            Err(CodecError::SequenceProducerFailed)
+        );
+    }
+
+    #[test]
+    fn resetting_a_block_discards_widened_lengths_before_reuse() {
+        let sequence = SequenceDef {
+            offset_base: 1,
+            literal_length: 2,
+            match_length_base: 0,
+        };
+        let mut store = SequenceStore {
+            sequences: vec![sequence],
+            literals: b"ab".to_vec(),
+            long_length: LongLength::Match(0),
+            ..SequenceStore::default()
+        };
+        let mut params = CompressionParameters::for_level(3, None, 0);
+        params.min_match = 4;
+        validate_seq_store(&store, &params);
+        reset_seq_store(&mut store);
+        assert!(store.literals.is_empty());
+        assert_eq!(store.sequence_length(0), None);
+
+        store.sequences.push(sequence);
+        assert_eq!(store.sequence_length(0).unwrap().match_length, MIN_MATCH);
+        params.min_match = MIN_MATCH;
+        validate_seq_store(&store, &params);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn sequence_store_validation_rejects_three_byte_matches_in_four_byte_mode() {
+        let store = SequenceStore {
+            sequences: vec![SequenceDef {
+                offset_base: 1,
+                literal_length: 0,
+                match_length_base: 0,
+            }],
+            ..SequenceStore::default()
+        };
+        let mut params = CompressionParameters::for_level(3, None, 0);
+        params.min_match = 4;
+        validate_seq_store(&store, &params);
+    }
+}

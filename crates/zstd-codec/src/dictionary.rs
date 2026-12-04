@@ -8,8 +8,8 @@ use crate::{CompressionParameters, DictionaryContentType, Result};
 
 /// Peeks at the formatted dictionary's magic and ID. Zero is also used for raw
 /// content; this query does not validate the tables.
-pub fn id(_bytes: &[u8]) -> u32 {
-    todo!()
+pub fn id(bytes: &[u8]) -> u32 {
+    crate::decode::dictionary_id(bytes)
 }
 
 /// Validates a full dictionary's entropy tables and repeat offsets and returns

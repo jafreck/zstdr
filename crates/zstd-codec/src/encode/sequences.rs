@@ -1,0 +1,386 @@
+//! FSE table selection, descriptions, and the reverse sequence bitstream.
+
+use zstd_core::bitstream::BitWriter;
+use zstd_core::fse::{self, Distribution, EncodeTable, NormalizedCounts};
+use zstd_core::wire::{SequenceAlphabet, SymbolEncoding, MAX_SEQUENCE_SYMBOL};
+use zstd_core::{CodecError, Result, Strategy};
+
+use super::{FseEncodingTable, SequenceDef};
+
+// floor(256 * log2(256 / p)) for p in 1..256, with zero used for absent symbols.
+const INVERSE_PROBABILITY_LOG_256: [u16; 256] = [
+    0, 2048, 1792, 1642, 1536, 1453, 1386, 1329, 1280, 1236, 1197, 1162, 1130, 1100, 1073, 1047,
+    1024, 1001, 980, 960, 941, 923, 906, 889, 874, 859, 844, 830, 817, 804, 791, 779, 768, 756,
+    745, 734, 724, 714, 704, 694, 685, 676, 667, 658, 650, 642, 633, 626, 618, 610, 603, 595, 588,
+    581, 574, 567, 561, 554, 548, 542, 535, 529, 523, 517, 512, 506, 500, 495, 489, 484, 478, 473,
+    468, 463, 458, 453, 448, 443, 438, 434, 429, 424, 420, 415, 411, 407, 402, 398, 394, 390, 386,
+    382, 377, 373, 370, 366, 362, 358, 354, 350, 347, 343, 339, 336, 332, 329, 325, 322, 318, 315,
+    311, 308, 305, 302, 298, 295, 292, 289, 286, 282, 279, 276, 273, 270, 267, 264, 261, 258, 256,
+    253, 250, 247, 244, 241, 239, 236, 233, 230, 228, 225, 222, 220, 217, 215, 212, 209, 207, 204,
+    202, 199, 197, 194, 192, 190, 187, 185, 182, 180, 178, 175, 173, 171, 168, 166, 164, 162, 159,
+    157, 155, 153, 151, 149, 146, 144, 142, 140, 138, 136, 134, 132, 130, 128, 126, 123, 121, 119,
+    117, 115, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96, 94, 93, 91, 89, 87, 85, 83, 82, 80,
+    78, 76, 74, 73, 71, 69, 67, 66, 64, 62, 61, 59, 57, 55, 54, 52, 50, 49, 47, 46, 44, 42, 41, 39,
+    37, 36, 34, 33, 31, 30, 28, 26, 25, 23, 22, 20, 19, 17, 16, 14, 13, 11, 10, 8, 7, 5, 4, 2, 1,
+];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum DefaultPolicy {
+    Disallowed,
+    Allowed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_costs_account_for_skew_and_low_probability_symbols() {
+        assert_eq!(entropy_cost(&[16, 8, 0, 8], 32), 48);
+        assert!(!use_low_prob_count(2047));
+        assert!(use_low_prob_count(2048));
+
+        let norm = NormalizedCounts {
+            table_log: 5,
+            counts: vec![-1, 0, 15, 16],
+        };
+        assert_eq!(cross_entropy_cost(&norm, &[2, 0, 0, 8]), Ok(18));
+        assert_eq!(
+            cross_entropy_cost(&norm, &[2, 1, 0, 8]),
+            Err(CodecError::Generic)
+        );
+        let table = EncodeTable::from_counts(&norm).unwrap();
+        assert_eq!(fse_bit_cost(&table, &[2, 0, 0, 8]), Ok(18));
+        for counts in [&[2, 1, 0, 8][..], &[0, 0, 0, 0, 1][..]] {
+            assert_eq!(fse_bit_cost(&table, counts), Err(CodecError::Generic));
+        }
+    }
+
+    #[test]
+    fn encoding_selection_compares_prior_and_fresh_tables() {
+        let alphabet = SequenceAlphabet::LiteralLength;
+        let empty = FseEncodingTable::Empty;
+        let previous = FseEncodingTable::Check(
+            EncodeTable::from_counts(&NormalizedCounts {
+                table_log: 5,
+                counts: vec![16, 16],
+            })
+            .unwrap(),
+        );
+        for (counts, prior, policy, strategy, expected) in [
+            (
+                &[0, 2][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Fast,
+                SymbolEncoding::Basic,
+            ),
+            (
+                &[0, 2][..],
+                &empty,
+                DefaultPolicy::Disallowed,
+                Strategy::Fast,
+                SymbolEncoding::Rle,
+            ),
+            (
+                &[256, 256][..],
+                &empty,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Compressed,
+            ),
+            (
+                &[256, 256][..],
+                &previous,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Repeat,
+            ),
+            (
+                &[256, 0, 256][..],
+                &previous,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Compressed,
+            ),
+        ] {
+            assert_eq!(
+                select_encoding_type(counts, alphabet, prior, policy, strategy),
+                Ok(expected)
+            );
+        }
+        assert_eq!(
+            select_encoding_type(
+                &[0],
+                alphabet,
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Lazy
+            ),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
+}
+
+fn get_fse_max_symbol_value(table: &EncodeTable) -> Option<u8> {
+    // Sequence distributions end at their highest occupied symbol.
+    (0..=MAX_SEQUENCE_SYMBOL)
+        .rev()
+        .find(|&symbol| table.max_bits(symbol).is_some())
+}
+
+fn use_low_prob_count(sequence_count: usize) -> bool {
+    sequence_count >= 2048
+}
+
+fn ncount_cost(counts: &[u32], max_symbol: u8, total: usize, max_log: u8) -> Result<usize> {
+    let table_log = fse::optimal_table_log(max_log, total, max_symbol)?;
+    let Distribution::Normalized(norm) =
+        fse::normalize_counts(counts, table_log, use_low_prob_count(total))?
+    else {
+        return Err(CodecError::Generic);
+    };
+    fse::write_ncount(&norm, &mut [0; fse::NCOUNT_BOUND])
+}
+
+fn entropy_cost(counts: &[u32], total: usize) -> usize {
+    let mut cost = 0;
+    for &count in counts.iter().filter(|&&count| count != 0) {
+        debug_assert!((count as usize) < total);
+        let probability = (256 * u64::from(count) / total as u64).max(1) as usize;
+        cost += count as usize * usize::from(INVERSE_PROBABILITY_LOG_256[probability]);
+    }
+    cost >> 8
+}
+
+/// `counts` ends at the highest symbol in the histogram.
+pub(super) fn fse_bit_cost(table: &EncodeTable, counts: &[u32]) -> Result<usize> {
+    const ACCURACY_LOG: u8 = 8;
+    let max = counts
+        .len()
+        .checked_sub(1)
+        .ok_or(CodecError::WrongSourceSize)?;
+    let max = u8::try_from(max).map_err(|_| CodecError::MaxSymbolValueTooLarge)?;
+    if table.max_bits(max).is_none()
+        && get_fse_max_symbol_value(table).is_none_or(|table_max| table_max < max)
+    {
+        return Err(CodecError::Generic);
+    }
+
+    let mut cost = 0;
+    for (symbol, &count) in counts.iter().enumerate().filter(|(_, count)| **count != 0) {
+        let bits = table
+            .bit_cost(symbol as u8, ACCURACY_LOG)?
+            .ok_or(CodecError::Generic)?;
+        cost += count as usize * bits as usize;
+    }
+    Ok(cost >> ACCURACY_LOG)
+}
+
+pub(super) fn cross_entropy_cost(norm: &NormalizedCounts, counts: &[u32]) -> Result<usize> {
+    let shift = 8u8
+        .checked_sub(norm.table_log)
+        .ok_or(CodecError::ParameterOutOfBounds)?;
+    let weights = norm
+        .counts
+        .get(..counts.len())
+        .ok_or(CodecError::MaxSymbolValueTooSmall)?;
+    let mut cost = 0;
+    for (&count, &weight) in counts.iter().zip(weights) {
+        if count == 0 {
+            continue;
+        }
+        let probability = (if weight == -1 { 1 } else { weight } as i32) << shift;
+        if !(1..256).contains(&probability) {
+            return Err(CodecError::Generic);
+        }
+        cost += count as usize * usize::from(INVERSE_PROBABILITY_LOG_256[probability as usize]);
+    }
+    Ok(cost >> 8)
+}
+
+/// Chooses a mode without changing the prior table; `build_ctable` returns the candidate.
+pub(super) fn select_encoding_type(
+    counts: &[u32],
+    alphabet: SequenceAlphabet,
+    previous: &FseEncodingTable,
+    default_policy: DefaultPolicy,
+    strategy: Strategy,
+) -> Result<SymbolEncoding> {
+    let max = counts
+        .iter()
+        .rposition(|&count| count != 0)
+        .ok_or(CodecError::WrongSourceSize)?;
+    if max > usize::from(alphabet.max_symbol()) {
+        return Err(CodecError::MaxSymbolValueTooLarge);
+    }
+    let counts = &counts[..=max];
+    let total = counts.iter().map(|&count| u64::from(count)).sum::<u64>();
+    let total = usize::try_from(total).map_err(|_| CodecError::WrongSourceSize)?;
+    let most_frequent = counts.iter().copied().max().unwrap_or(0) as usize;
+    let default_allowed = default_policy == DefaultPolicy::Allowed;
+
+    if most_frequent == total {
+        return Ok(if default_allowed && total <= 2 {
+            SymbolEncoding::Basic
+        } else {
+            SymbolEncoding::Rle
+        });
+    }
+
+    if strategy < Strategy::Lazy {
+        if default_allowed {
+            if matches!(previous, FseEncodingTable::Valid(_)) && total < 1000 {
+                return Ok(SymbolEncoding::Repeat);
+            }
+            let log = alphabet.predefined().table_log;
+            let dynamic_min = ((1usize << log) * (10 - strategy as usize)) >> 3;
+            if total < dynamic_min || most_frequent < (total >> (log - 1)) {
+                return Ok(SymbolEncoding::Basic);
+            }
+        }
+    } else {
+        let basic = if default_allowed {
+            Some(cross_entropy_cost(&alphabet.predefined(), counts)?)
+        } else {
+            None
+        };
+        let repeat = match previous {
+            FseEncodingTable::Empty | FseEncodingTable::CurrentOnly(_) => None,
+            FseEncodingTable::Check(table) | FseEncodingTable::Valid(table) => {
+                match fse_bit_cost(table, counts) {
+                    Ok(cost) => Some(cost),
+                    Err(CodecError::Generic) => None, // This table cannot encode the histogram.
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let compressed = 8 * ncount_cost(counts, max as u8, total, alphabet.max_table_log())?
+            + entropy_cost(counts, total);
+        // On a tie favor the predefined table, then the previous table.
+        if basic.is_some_and(|cost| cost <= compressed && repeat.is_none_or(|r| cost <= r)) {
+            return Ok(SymbolEncoding::Basic);
+        }
+        if repeat.is_some_and(|cost| cost <= compressed) {
+            return Ok(SymbolEncoding::Repeat);
+        }
+    }
+    Ok(SymbolEncoding::Compressed)
+}
+
+/// Returns the next table and the number of description bytes, not payload bytes.
+pub(super) fn build_ctable(
+    dst: &mut [u8],
+    alphabet: SequenceAlphabet,
+    encoding: SymbolEncoding,
+    counts: &mut [u32],
+    codes: &[u8],
+    previous: &FseEncodingTable,
+) -> Result<(FseEncodingTable, usize)> {
+    match encoding {
+        SymbolEncoding::Rle => {
+            let &symbol = codes.first().ok_or(CodecError::WrongSourceSize)?;
+            let byte = dst.first_mut().ok_or(CodecError::DestinationTooSmall)?;
+            *byte = symbol;
+            Ok((FseEncodingTable::CurrentOnly(EncodeTable::rle(symbol)), 1))
+        }
+        SymbolEncoding::Repeat => match previous {
+            FseEncodingTable::Check(_) | FseEncodingTable::Valid(_) => Ok((previous.clone(), 0)),
+            _ => Err(CodecError::Generic),
+        },
+        SymbolEncoding::Basic => {
+            let table = EncodeTable::from_counts(&alphabet.predefined())?;
+            Ok((FseEncodingTable::CurrentOnly(table), 0))
+        }
+        SymbolEncoding::Compressed => {
+            let max = counts
+                .iter()
+                .rposition(|&count| count != 0)
+                .ok_or(CodecError::WrongSourceSize)?;
+            if max > usize::from(alphabet.max_symbol()) {
+                return Err(CodecError::MaxSymbolValueTooLarge);
+            }
+            let counts = &mut counts[..=max];
+            let total = codes.len();
+            let table_log = fse::optimal_table_log(alphabet.max_table_log(), total, max as u8)?;
+            let &last = codes.last().ok_or(CodecError::WrongSourceSize)?;
+            let last_count = counts
+                .get_mut(usize::from(last))
+                .filter(|count| **count != 0)
+                .ok_or(CodecError::Generic)?;
+
+            // The final code seeds the state, but it must still be representable.
+            let mut coded = total;
+            if *last_count > 1 {
+                *last_count -= 1;
+                coded -= 1;
+            }
+            if coded <= 1 {
+                return Err(CodecError::WrongSourceSize);
+            }
+            let Distribution::Normalized(norm) =
+                fse::normalize_counts(counts, table_log, use_low_prob_count(coded))?
+            else {
+                return Err(CodecError::Generic);
+            };
+            let written = fse::write_ncount(&norm, dst)?;
+            let table = EncodeTable::from_counts(&norm)?;
+            Ok((FseEncodingTable::Check(table), written))
+        }
+    }
+}
+
+pub(super) fn encode_sequences(
+    dst: &mut [u8],
+    sequences: &[SequenceDef],
+    literal_lengths: (&EncodeTable, &[u8]),
+    offsets: (&EncodeTable, &[u8]),
+    match_lengths: (&EncodeTable, &[u8]),
+) -> Result<usize> {
+    let (ll_table, ll_codes) = literal_lengths;
+    let (of_table, of_codes) = offsets;
+    let (ml_table, ml_codes) = match_lengths;
+    if [ll_codes.len(), of_codes.len(), ml_codes.len()] != [sequences.len(); 3] {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let mut symbols = sequences
+        .iter()
+        .zip(ll_codes)
+        .zip(of_codes)
+        .zip(ml_codes)
+        .rev();
+    let Some((((last, &ll), &of), &ml)) = symbols.next() else {
+        return Err(CodecError::WrongSourceSize);
+    };
+    let mut bits = BitWriter::new(dst);
+    let mut ml_state = ml_table.start(ml)?;
+    let mut of_state = of_table.start(of)?;
+    let mut ll_state = ll_table.start(ll)?;
+
+    let write_extras = |bits: &mut BitWriter<'_>, seq: &SequenceDef, ll, of, ml| -> Result<()> {
+        bits.write_bits(
+            u64::from(seq.literal_length),
+            SequenceAlphabet::LiteralLength.extra_bits(ll)?,
+        )?;
+        bits.write_bits(
+            u64::from(seq.match_length_base),
+            SequenceAlphabet::MatchLength.extra_bits(ml)?,
+        )?;
+        // The scalar writer drains whole bytes, so wide offsets need no split.
+        bits.write_bits(
+            u64::from(seq.offset_base),
+            SequenceAlphabet::Offset.extra_bits(of)?,
+        )
+    };
+    write_extras(&mut bits, last, ll, of, ml)?;
+    for (((seq, &ll), &of), &ml) in symbols {
+        of_state.encode_symbol(of, &mut bits)?;
+        ml_state.encode_symbol(ml, &mut bits)?;
+        ll_state.encode_symbol(ll, &mut bits)?;
+        write_extras(&mut bits, seq, ll, of, ml)?;
+    }
+    ml_state.flush(&mut bits)?;
+    of_state.flush(&mut bits)?;
+    ll_state.flush(&mut bits)?;
+    bits.finish()
+}
