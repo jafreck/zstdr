@@ -11,6 +11,7 @@ pub use options::{
     adjust_parameters, BlockDelimiters, EncoderOptions, LongDistanceOptions, SearchOverrides,
     WorkerOptions,
 };
+pub use zstd_core::common::allocations::Allocation as EncoderAllocation;
 pub use zstd_core::pool::JobPool;
 
 use zstd_core::{fse, huffman, xxhash::Xxh64, CodecError, DictionaryAttachPolicy, RepeatTable};
@@ -28,6 +29,7 @@ use crate::{
 
 const SEARCH_STRENGTH: u32 = 8;
 const HASH_READ_SIZE: usize = 8;
+const MAX_HASH_LOG3: u32 = 17;
 // Index 1 is reserved for an unsorted btlazy2 successor, even after table reuse.
 const DUBT_UNSORTED_MARK: u32 = 1;
 const OPT_SIZE: usize = (1 << 12) + 3;
@@ -74,6 +76,23 @@ struct LocalDictionary {
     bytes: Arc<[u8]>,
     content_type: DictionaryContentType,
     prepared: Option<Arc<CompressionDictionary>>,
+}
+
+/// Encoder-side state for the public dictionary handle. The shared byte slice
+/// carries the original content length, including any formatted header.
+#[derive(Debug)]
+pub(crate) struct PreparedCompressionDictionary {
+    bytes: Arc<[u8]>,
+    content_type: DictionaryContentType,
+    entropy_workspace: workspace::Reservation,
+    workspace: workspace::Workspace,
+    match_state: MatchState,
+    block_state: CompressedBlockState,
+    allocation_policy: workspace::AllocationPolicy,
+    id: u32,
+    // Absent when the caller supplied concrete parameters rather than a level.
+    compression_level: Option<std::num::NonZeroI32>,
+    row_match_finder: ParameterSwitch,
 }
 
 #[derive(Clone, Debug)]
@@ -1174,6 +1193,63 @@ fn get_c_params_from_cdict(match_state: &MatchState) -> CompressionParameters {
     match_state.parameters
 }
 
+fn sizeof_match_state(
+    params: &CompressionParameters,
+    row_match_finder: ParameterSwitch,
+    dedicated_dictionary_search: bool,
+    target: ResetTarget,
+) -> Result<usize> {
+    debug_assert_ne!(row_match_finder, ParameterSwitch::Auto);
+
+    let for_context = target == ResetTarget::Context;
+    let hash_entries = 1usize << params.hash_log;
+    let chain_entries = if allocate_chain_table(
+        params.strategy,
+        row_match_finder,
+        dedicated_dictionary_search && !for_context,
+    ) {
+        1usize << params.chain_log
+    } else {
+        0
+    };
+    let hash_log3 = if for_context && params.min_match == 3 {
+        params.window_log.min(MAX_HASH_LOG3)
+    } else {
+        0
+    };
+    let hash3_entries = if hash_log3 == 0 { 0 } else { 1usize << hash_log3 };
+
+    // The match tables are already multiples of the workspace alignment.
+    let overflow = CodecError::AllocationFailed;
+    let mut bytes = (hash_entries + chain_entries + hash3_entries)
+        .checked_mul(size_of::<u32>())
+        .and_then(|bytes| bytes.checked_add(workspace::slack_space_required()))
+        .ok_or(overflow)?;
+    if row_match_finder_used(params.strategy, row_match_finder) {
+        bytes = bytes
+            .checked_add(workspace::aligned64_alloc_size(hash_entries)?)
+            .ok_or(overflow)?;
+    }
+
+    if for_context && params.strategy >= Strategy::BtOpt {
+        let word_bytes = size_of::<u32>();
+        let optimal_buffers = [
+            (usize::from(SequenceAlphabet::MatchLength.max_symbol()) + 1) * word_bytes,
+            (usize::from(SequenceAlphabet::LiteralLength.max_symbol()) + 1) * word_bytes,
+            (usize::from(SequenceAlphabet::Offset.max_symbol()) + 1) * word_bytes,
+            256 * word_bytes,
+            OPT_SIZE * size_of::<MatchCandidate>(),
+            OPT_SIZE * size_of::<OptimalPosition>(),
+        ];
+        for size in optimal_buffers {
+            bytes = bytes
+                .checked_add(workspace::aligned64_alloc_size(size)?)
+                .ok_or(overflow)?;
+        }
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn get_dict_id_from_cdict(dictionary: Option<&CompressionDictionary>) -> u32 {
     dictionary.map_or(0, CompressionDictionary::id)
 }
@@ -1350,6 +1426,30 @@ fn get_c_params_internal(
     )
 }
 
+fn get_c_params_from_context_options(
+    options: &EncoderOptions,
+    source_size: Option<u64>,
+    dictionary_size: usize,
+    mode: CompressionParameterMode,
+) -> CompressionParameters {
+    let source_size = source_size
+        .filter(|&size| size != u64::MAX)
+        .or_else(|| options.source_size_hint.filter(|&size| size > 0));
+    let mut params = get_c_params_internal(options.level, source_size, dictionary_size, mode);
+    if options.long_distance.mode == ParameterSwitch::Enable {
+        params.window_log = ldm::LDM_DEFAULT_WINDOW_LOG;
+    }
+
+    override_compression_parameters(&mut params, options.search);
+    adjust_compression_parameters(
+        params,
+        source_size,
+        dictionary_size,
+        mode,
+        options.row_match_finder,
+    )
+}
+
 /// Selects concrete search settings. A zero size hint, like `None`, is unknown.
 pub fn compression_parameters_for_level(
     level: i32,
@@ -1397,9 +1497,14 @@ pub const RECOMMENDED_INPUT_SIZE: usize = MAX_BLOCK_SIZE;
 pub const RECOMMENDED_OUTPUT_SIZE: usize =
     MAX_BLOCK_SIZE + (MAX_BLOCK_SIZE >> 8) + BLOCK_HEADER_SIZE + FRAME_CHECKSUM_SIZE;
 
+/// A compression stream retains the same storage as its encoder.
+pub fn compression_stream_memory_usage(stream: Option<&Encoder>) -> Result<usize> {
+    stream.map_or(Ok(0), Encoder::memory_usage)
+}
+
 /// Worst-case destination size for one-pass compression, not for repeated flushes.
-pub fn compress_bound(_source_size: usize) -> Result<usize> {
-    todo!()
+pub fn compress_bound(source_size: usize) -> Result<usize> {
+    CompressionParameters::compress_bound(source_size)
 }
 
 /// Encodes one frame with the given level and library frame defaults.
@@ -1457,6 +1562,26 @@ fn register_sequence_producer(
     *requested_producer = producer;
 }
 
+/// Paired allocation and release operations for an encoder's context budget and workspace.
+pub trait EncoderAllocator: Send + Sync {
+    /// Returns at least `size` initialized bytes and their logical byte origin.
+    /// Use zero for independently allocated storage; the origin must be word-aligned.
+    fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)>;
+
+    /// Receives each successful allocation back, including storage rejected during setup.
+    fn release(&self, allocation: EncoderAllocation<'static>);
+}
+
+impl<A: EncoderAllocator> workspace::WorkspaceAllocator for A {
+    fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)> {
+        EncoderAllocator::allocate(self, size)
+    }
+
+    fn release(&self, allocation: EncoderAllocation<'static>) {
+        EncoderAllocator::release(self, allocation);
+    }
+}
+
 struct StableInputCursor {
     source: Arc<[u8]>,
     positions: Range<usize>,
@@ -1488,6 +1613,7 @@ pub struct Encoder {
     external_sequences: RawSequenceStore,
     block_state: Option<BlockState>,
     entropy_scratch: Vec<u32>,
+    fixed_scratch: Option<workspace::Reservation>,
     presplit_scratch: Option<Box<presplit::PresplitWorkspace>>,
     buffering_policy: BufferingPolicy,
     input_buffer: Vec<u8>,
@@ -1506,6 +1632,7 @@ pub struct Encoder {
     mt_context: Option<Box<mt::MtContext>>,
     block_split_context: Option<Box<BlockSplitContext>>,
     producer_output: Vec<Sequence>,
+    context_storage: workspace::Workspace,
 }
 
 impl Encoder {
@@ -1524,6 +1651,7 @@ impl Encoder {
         // The Rust context lives outside its workspace, even with fixed backing.
         let sequence_store = &self.sequence_store;
         let mut bytes = size_of::<Self>()
+            + self.context_storage.capacity()
             + self.workspace.capacity()
             + vector_bytes(&self.input_buffer)
             + vector_bytes(&self.output_buffer)
@@ -1604,8 +1732,148 @@ impl Encoder {
         self.workspace.free();
     }
 
-    pub fn new(_options: EncoderOptions) -> Result<Self> {
-        todo!()
+    pub fn new(options: EncoderOptions) -> Result<Self> {
+        Self::new_dynamic(options, workspace::AllocationPolicy::Standard)
+    }
+
+    /// Reserves context storage through `allocator` before returning an encoder.
+    /// The reservation is held until drop, separately from any resizable workspace.
+    /// Rust context values are initialized separately, not overlaid on those bytes.
+    pub fn new_with_allocation_policy(
+        options: EncoderOptions,
+        allocator: Arc<impl EncoderAllocator + 'static>,
+    ) -> Result<Self> {
+        Self::new_dynamic(options, workspace::AllocationPolicy::Custom(allocator))
+    }
+
+    fn new_dynamic(
+        options: EncoderOptions,
+        allocation_policy: workspace::AllocationPolicy,
+    ) -> Result<Self> {
+        let context_storage = match &allocation_policy {
+            workspace::AllocationPolicy::Standard => workspace::Workspace::default(),
+            workspace::AllocationPolicy::Custom(_) => {
+                workspace::Workspace::dynamic(size_of::<Self>(), allocation_policy.clone())?
+            }
+        };
+        let mut encoder = Self::init_context(allocation_policy, workspace::Workspace::default());
+        encoder.context_storage = context_storage;
+        encoder.set_options(options)?;
+        Ok(encoder)
+    }
+
+    fn init_context(
+        allocation_policy: workspace::AllocationPolicy,
+        workspace: workspace::Workspace,
+    ) -> Self {
+        let (options, tuning) = init_requested_parameters(default_compression_level());
+        Self {
+            options,
+            _producer: None,
+            stage: CompressionStage::Created,
+            parameters_changed: false,
+            tuning,
+            applied_parameters: None,
+            dictionary_id: 0,
+            dictionary_content_size: 0,
+            workspace,
+            allocation_policy,
+            block_size_max: MAX_BLOCK_SIZE,
+            pledged_size: None,
+            consumed_size: 0,
+            produced_size: 0,
+            checksum: Xxh64::new(0),
+            worker_pool: None,
+            sequence_collector: None,
+            first_block: true,
+            initialized: false,
+            sequence_store: SequenceStore::default(),
+            ldm_state: None,
+            ldm_sequences: EMPTY_RAW_SEQUENCE_STORE,
+            external_sequences: EMPTY_RAW_SEQUENCE_STORE,
+            block_state: None,
+            entropy_scratch: Vec::new(),
+            fixed_scratch: None,
+            presplit_scratch: None,
+            buffering_policy: BufferingPolicy::Direct,
+            input_buffer: Vec::new(),
+            input_to_compress: 0,
+            input_target: 0,
+            output_buffer: Vec::new(),
+            output_flushed: 0,
+            stream_stage: StreamStage::Init,
+            frame_ended: false,
+            expected_input: None,
+            stable_input_not_consumed: 0,
+            expected_output_remaining: None,
+            local_dictionary: None,
+            prepared_dictionary: None,
+            prefix_dictionary: None,
+            mt_context: None,
+            block_split_context: None,
+            producer_output: Vec::new(),
+            context_storage: workspace::Workspace::default(),
+        }
+    }
+
+    /// Takes ownership of fixed workspace storage without copying it.
+    ///
+    /// `origin` is the word-aligned logical start, normally zero. The words
+    /// precede the bytes in the workspace layout. The backing must fit the
+    /// context, two block states and scratch space; it cannot grow later.
+    pub fn new_with_fixed_workspace(
+        tables: Box<[u32]>,
+        bytes: Box<[u8]>,
+        origin: usize,
+    ) -> Result<Self> {
+        let mut workspace = workspace::Workspace::fixed(tables, bytes, origin)?;
+        if workspace.capacity() <= size_of::<Self>() {
+            return Err(CodecError::AllocationFailed);
+        }
+        // Budget for the same fixed objects as C without overlaying Rust values
+        // onto the arena. Only scratch is addressed through the backing storage.
+        workspace.reserve_object(size_of::<Self>())?;
+        workspace.reserve_object(size_of::<CompressedBlockState>())?;
+        workspace.reserve_object(size_of::<CompressedBlockState>())?;
+        let scratch = workspace.reserve_object(TMP_WORKSPACE_SIZE)?;
+
+        let mut encoder = Self::init_context(workspace::AllocationPolicy::Standard, workspace);
+        encoder.options.level = NO_COMPRESSION_LEVEL;
+        encoder.options.frame.write_content_size = false;
+        let parameters = get_c_params_from_context_options(
+            &encoder.options,
+            None,
+            0,
+            CompressionParameterMode::Unknown,
+        );
+        encoder.block_state = Some(BlockState {
+            previous: CompressedBlockState::default(),
+            candidate: CompressedBlockState::default(),
+            match_state: MatchState {
+                window: Window::default(),
+                loaded_dictionary_end: None,
+                next_to_update: WINDOW_START_INDEX,
+                hash_log3: 0,
+                row_hash_log: 0,
+                tags: Vec::new(),
+                hash_cache: [0; ROW_HASH_CACHE_SIZE],
+                hash_salt: 0,
+                hash_salt_entropy: 0,
+                hash_table: Vec::new(),
+                hash_table3: Vec::new(),
+                chain_table: Vec::new(),
+                force_non_contiguous: false,
+                dedicated_dictionary_search: false,
+                optimal: None,
+                dictionary_match_state: None,
+                parameters,
+                ldm_sequences: None,
+                prefetch_dictionary_tables: false,
+                lazy_skipping: false,
+            },
+        });
+        encoder.fixed_scratch = Some(scratch);
+        Ok(encoder)
     }
 
     /// Requested settings, not the derived parameters of a running job.
@@ -2786,6 +3054,63 @@ mod context_parameter_tests {
     use super::*;
 
     #[test]
+    fn one_pass_bound_preserves_small_input_margin_and_size_cutoff() {
+        assert_eq!(compress_bound(0), Ok(64));
+        assert_eq!(compress_bound(2048), Ok(2119));
+        assert_eq!(compress_bound(131_071), Ok(131_582));
+        assert_eq!(compress_bound(131_072), Ok(131_584));
+        let limit = CompressionParameters::MAX_INPUT_SIZE;
+        assert_eq!(compress_bound(limit - 1), Ok(usize::MAX - 2));
+        assert_eq!(compress_bound(limit), Err(CodecError::WrongSourceSize));
+    }
+
+    #[test]
+    fn match_state_budget_distinguishes_dictionary_and_context_tables() {
+        use ParameterSwitch::{Disable, Enable};
+        use ResetTarget::{Context, PreparedDictionary};
+
+        let mut params = CompressionParameters {
+            window_log: 10,
+            chain_log: 10,
+            hash_log: 10,
+            search_log: 1,
+            min_match: 3,
+            target_length: 0,
+            strategy: Strategy::Fast,
+        };
+        assert_eq!(
+            sizeof_match_state(&params, Disable, false, PreparedDictionary),
+            Ok(4_224)
+        );
+        assert_eq!(
+            sizeof_match_state(&params, Disable, false, Context),
+            Ok(8_320)
+        );
+
+        params.strategy = Strategy::Lazy;
+        assert_eq!(
+            sizeof_match_state(&params, Enable, false, PreparedDictionary),
+            Ok(5_248)
+        );
+        assert_eq!(
+            sizeof_match_state(&params, Enable, true, PreparedDictionary),
+            Ok(9_344)
+        );
+        assert_eq!(sizeof_match_state(&params, Enable, true, Context), Ok(9_344));
+
+        params.strategy = Strategy::BtOpt;
+        params.window_log = 18;
+        assert_eq!(
+            sizeof_match_state(&params, Disable, false, PreparedDictionary),
+            Ok(8_320)
+        );
+        assert_eq!(
+            sizeof_match_state(&params, Disable, false, Context),
+            Ok(681_856)
+        );
+    }
+
+    #[test]
     fn level_presets_preserve_size_boundaries_and_public_unknown_hints() {
         for (size, window_log) in [
             (16_384, 14),
@@ -2914,6 +3239,7 @@ mod context_parameter_tests {
             external_sequences: EMPTY_RAW_SEQUENCE_STORE,
             block_state: None,
             entropy_scratch: Vec::new(),
+            fixed_scratch: None,
             presplit_scratch: None,
             buffering_policy: BufferingPolicy::Direct,
             input_buffer: Vec::new(),
@@ -2932,7 +3258,204 @@ mod context_parameter_tests {
             mt_context: None,
             block_split_context: None,
             producer_output: Vec::new(),
+            context_storage: workspace::Workspace::default(),
         }
+    }
+
+    #[test]
+    fn encoder_constructors_validate_options_and_fixed_storage() {
+        let invalid = EncoderOptions {
+            search: SearchOverrides {
+                window_log: Some(1),
+                ..SearchOverrides::default()
+            },
+            ..EncoderOptions::default()
+        };
+        assert!(matches!(
+            Encoder::new(invalid),
+            Err(CodecError::ParameterOutOfBounds)
+        ));
+        let dynamic = Encoder::new(EncoderOptions::default()).unwrap();
+        assert_eq!(dynamic.stream_stage, StreamStage::Init);
+        assert_eq!(dynamic.workspace.capacity(), 0);
+
+        let alignment = size_of::<usize>();
+        let capacity = size_of::<Encoder>().next_multiple_of(alignment)
+            + 2 * size_of::<CompressedBlockState>().next_multiple_of(alignment)
+            + TMP_WORKSPACE_SIZE.next_multiple_of(alignment);
+        let make_fixed = |size, origin| {
+            Encoder::new_with_fixed_workspace(
+                Box::new([]),
+                vec![0; size].into_boxed_slice(),
+                origin,
+            )
+        };
+        assert!(matches!(
+            make_fixed(capacity - 1, 0),
+            Err(CodecError::AllocationFailed)
+        ));
+        assert!(matches!(
+            make_fixed(capacity, 1),
+            Err(CodecError::ParameterOutOfBounds)
+        ));
+        let mut fixed = make_fixed(capacity, 0).unwrap();
+        let scratch = fixed.fixed_scratch.as_ref().unwrap();
+        assert_eq!(scratch.range().len(), TMP_WORKSPACE_SIZE);
+        assert!(fixed.block_state.is_some());
+        assert!(matches!(
+            fixed.set_parameter(EncoderParameter::Workers, 1),
+            Err(CodecError::UnsupportedParameter)
+        ));
+        assert_eq!(compression_stream_memory_usage(None).unwrap(), 0);
+        assert_eq!(
+            compression_stream_memory_usage(Some(&fixed)).unwrap(),
+            dynamic.memory_usage().unwrap() + capacity
+        );
+    }
+
+    #[test]
+    fn encoder_custom_policy_reserves_and_releases_context_storage() {
+        use std::sync::Mutex;
+
+        struct Pool(Mutex<Option<EncoderAllocation<'static>>>);
+
+        impl EncoderAllocator for Pool {
+            fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)> {
+                assert_eq!(size, size_of::<Encoder>());
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|buffer| (buffer, 0))
+                    .ok_or(CodecError::AllocationFailed)
+            }
+
+            fn release(&self, allocation: EncoderAllocation<'static>) {
+                assert!(self.0.lock().unwrap().replace(allocation).is_none());
+            }
+        }
+
+        let size = size_of::<Encoder>();
+        let allocation = EncoderAllocation::Owned(vec![0; size]);
+        let pool = Arc::new(Pool(Mutex::new(Some(allocation))));
+        let options = EncoderOptions::default();
+        let encoder = Encoder::new_with_allocation_policy(options, Arc::clone(&pool)).unwrap();
+        assert_eq!(
+            encoder.memory_usage().unwrap(),
+            Encoder::new(options).unwrap().memory_usage().unwrap() + size
+        );
+        assert!(matches!(
+            Encoder::new_with_allocation_policy(options, Arc::clone(&pool)),
+            Err(CodecError::AllocationFailed)
+        ));
+        drop(encoder);
+        assert!(pool.0.lock().unwrap().is_some());
+
+        let invalid = EncoderOptions {
+            search: SearchOverrides {
+                window_log: Some(1),
+                ..SearchOverrides::default()
+            },
+            ..options
+        };
+        assert!(matches!(
+            Encoder::new_with_allocation_policy(invalid, Arc::clone(&pool)),
+            Err(CodecError::ParameterOutOfBounds)
+        ));
+        assert!(pool.0.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn encoder_returns_rejected_storage_to_custom_allocator() {
+        use std::sync::Mutex;
+
+        struct Allocator {
+            short: bool,
+            released: Mutex<Vec<EncoderAllocation<'static>>>,
+        }
+
+        impl EncoderAllocator for Allocator {
+            fn allocate(&self, size: usize) -> Result<(EncoderAllocation<'static>, usize)> {
+                let (length, origin) = if self.short { (size - 1, 0) } else { (size, 1) };
+                Ok((EncoderAllocation::Owned(vec![0xa5; length]), origin))
+            }
+
+            fn release(&self, allocation: EncoderAllocation<'static>) {
+                self.released.lock().unwrap().push(allocation);
+            }
+        }
+
+        for (short, expected) in [
+            (true, CodecError::AllocationFailed),
+            (false, CodecError::ParameterOutOfBounds),
+        ] {
+            let allocator = Arc::new(Allocator {
+                short,
+                released: Mutex::new(Vec::new()),
+            });
+            let result =
+                Encoder::new_with_allocation_policy(EncoderOptions::default(), allocator.clone());
+            assert!(matches!(result, Err(error) if error == expected));
+            let released = allocator.released.lock().unwrap();
+            assert_eq!(released.len(), 1);
+            assert!(released[0].iter().all(|&byte| byte == 0xa5));
+        }
+    }
+
+    #[test]
+    fn context_search_parameters_keep_empty_pledges_and_override_ldm_defaults() {
+        let mode = CompressionParameterMode::Unknown;
+        let mut options = EncoderOptions {
+            source_size_hint: Some(16_384),
+            ..EncoderOptions::default()
+        };
+        let hinted = get_c_params_from_context_options(&options, None, 0, mode);
+        assert_eq!(
+            hinted,
+            get_c_params_from_context_options(&options, Some(16_384), 0, mode)
+        );
+        assert_eq!(
+            hinted,
+            get_c_params_from_context_options(&options, Some(u64::MAX), 0, mode)
+        );
+        assert_eq!(
+            get_c_params_from_context_options(&options, Some(131_072), 0, mode).window_log,
+            17
+        );
+        assert_ne!(
+            hinted,
+            get_c_params_from_context_options(&options, Some(0), 0, mode)
+        );
+
+        options.source_size_hint = Some(0);
+        assert_eq!(
+            get_c_params_from_context_options(&options, None, 0, mode),
+            compression_parameters_for_level(options.level, None, 0)
+        );
+        options.source_size_hint = None;
+        options.long_distance.mode = ParameterSwitch::Enable;
+        assert_eq!(
+            get_c_params_from_context_options(&options, None, 0, mode).window_log,
+            ldm::LDM_DEFAULT_WINDOW_LOG
+        );
+        options.search.window_log = Some(18);
+        assert_eq!(
+            get_c_params_from_context_options(&options, None, 0, mode).window_log,
+            18
+        );
+
+        options.search.hash_log = Some(30);
+        options.search.search_log = Some(4);
+        options.search.strategy = Some(Strategy::Lazy2);
+        assert_eq!(
+            get_c_params_from_context_options(&options, None, 0, mode).hash_log,
+            28
+        );
+        options.row_match_finder = ParameterSwitch::Disable;
+        assert_eq!(
+            get_c_params_from_context_options(&options, None, 0, mode).hash_log,
+            30
+        );
     }
 
     #[test]
