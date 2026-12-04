@@ -58,3 +58,16 @@ pub fn decompress_continue(
 ) -> StreamProgress<Result<usize>> {
     todo!()
 }
+
+/// Reports whether a buffered operation failed. A positive stream hint is not an error.
+pub fn is_error<T>(result: &Result<T>) -> bool {
+    result.is_err()
+}
+
+/// Returns the shared codec diagnostic, or the compatibility message for success.
+pub fn get_error_name<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "No error detected",
+        Err(error) => error.message(),
+    }
+}
