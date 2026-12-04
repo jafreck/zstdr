@@ -7,6 +7,7 @@ use std::{mem::size_of, sync::Arc};
 use zstd_core::{fse, huffman};
 
 use crate::decode::{load_decompression_entropy, EntropyTables};
+use crate::encode::{create_cdict_advanced, create_cdict_at_level, PreparedCompressionDictionary};
 use crate::wire::{SequenceAlphabet, DICTIONARY_MAGIC};
 use crate::{CodecError, CompressionParameters, DictionaryContentType, Result};
 
@@ -18,32 +19,42 @@ pub fn id(bytes: &[u8]) -> u32 {
 
 /// Validates a full dictionary's entropy tables and repeat offsets and returns
 /// the byte offset where its history starts. Raw content has no such header.
-pub fn header_size(_bytes: &[u8]) -> Result<usize> {
-    todo!()
+pub fn header_size(bytes: &[u8]) -> Result<usize> {
+    if bytes.len() <= 2 * size_of::<u32>() || !bytes.starts_with(&DICTIONARY_MAGIC.to_le_bytes()) {
+        return Err(CodecError::CorruptedDictionary);
+    }
+    crate::encode::dictionary_header_size(bytes)
 }
 
 /// Immutable prepared match and entropy state, shareable across encoders.
 #[derive(Debug)]
 pub struct CompressionDictionary {
-    _private: (),
+    pub(crate) prepared: Arc<PreparedCompressionDictionary>,
 }
 
 impl CompressionDictionary {
-    pub fn new(_bytes: Arc<[u8]>, _kind: DictionaryContentType, _level: i32) -> Result<Self> {
-        todo!()
+    pub fn new(bytes: Arc<[u8]>, kind: DictionaryContentType, level: i32) -> Result<Self> {
+        let prepared = create_cdict_at_level(bytes, false, kind, level)?;
+        Ok(Self {
+            prepared: Arc::new(prepared),
+        })
     }
 
     /// Prepares with concrete search parameters instead of a stored level.
     pub fn with_parameters(
-        _bytes: Arc<[u8]>,
-        _kind: DictionaryContentType,
-        _parameters: CompressionParameters,
+        bytes: Arc<[u8]>,
+        kind: DictionaryContentType,
+        parameters: CompressionParameters,
     ) -> Result<Self> {
-        todo!()
+        parameters.validate()?;
+        let prepared = create_cdict_advanced(bytes, false, kind, parameters, None)?;
+        Ok(Self {
+            prepared: Arc::new(prepared),
+        })
     }
 
     pub fn id(&self) -> u32 {
-        todo!()
+        self.prepared.id
     }
 }
 
@@ -200,8 +211,13 @@ impl DecompressionDictionary {
 }
 
 #[cfg(test)]
-mod decompression_tests {
+mod tests {
     use super::*;
+    use crate::decode::Decoder;
+    use crate::encode::{
+        compress_bound, parameters_for_level, Encoder, EncoderOptions, WorkerOptions,
+    };
+    use crate::wire::{FrameFormat, FrameHeader, HeaderProbe};
     use zstd_core::fse::{write_ncount, NormalizedCounts};
 
     fn formatted_dictionary(huffman_header: &[u8], sequence_logs: [u8; 3]) -> Vec<u8> {
@@ -225,6 +241,158 @@ mod decompression_tests {
         }
         bytes.extend_from_slice(b"abc");
         bytes
+    }
+
+    #[test]
+    fn formatted_dictionary_header_size_locates_history() {
+        for (huffman_header, sequence_logs) in [
+            (&[128, 0x10][..], [5; 3]),
+            (&[139, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc][..], [8, 9, 9]),
+        ] {
+            let mut bytes = formatted_dictionary(huffman_header, sequence_logs);
+            let history_start = bytes.len() - b"abc".len();
+            assert_eq!(header_size(&bytes), Ok(history_start));
+
+            bytes.extend_from_slice(b" more history");
+            assert_eq!(header_size(&bytes), Ok(history_start));
+        }
+    }
+
+    #[test]
+    fn formatted_dictionary_header_size_rejects_corruption() {
+        let huffman_header = [128, 0x10];
+        let bytes = formatted_dictionary(&huffman_header, [5; 3]);
+        let corrupt = Err(CodecError::CorruptedDictionary);
+        assert_eq!(header_size(b"raw dictionary data"), corrupt);
+        for end in 0..bytes.len() {
+            assert_eq!(header_size(&bytes[..end]), corrupt, "prefix length {end}");
+        }
+
+        let huffman_start = 2 * size_of::<u32>();
+        let offset_table_start = huffman_start + huffman_header.len();
+        let repeat_offsets_start = bytes.len() - b"abc".len() - 3 * size_of::<u32>();
+        for (index, invalid) in [
+            (huffman_start, 0),
+            (offset_table_start, 0xff),
+            (repeat_offsets_start, 0),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[index] = invalid;
+            assert_eq!(header_size(&malformed), corrupt, "corrupt byte {index}");
+        }
+    }
+
+    fn history(size: usize) -> Vec<u8> {
+        let mut seed = 123u32;
+        (0..size)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 25) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prepared_compression_dictionary_is_used_by_serial_and_worker_frames() -> Result<()> {
+        let history = history(4096);
+        let mut bytes = formatted_dictionary(&[128, 0x10], [5; 3]);
+        bytes[4..8].copy_from_slice(&123u32.to_le_bytes());
+        bytes.extend_from_slice(&history);
+        let bytes: Arc<[u8]> = bytes.into();
+        let prepared = Arc::new(CompressionDictionary::new(
+            bytes.clone(),
+            DictionaryContentType::Auto,
+            1,
+        )?);
+        assert_eq!(prepared.id(), 123);
+
+        let mut decoder = Decoder::new(Default::default())?;
+        decoder.load_dictionary(bytes, DictionaryContentType::Full)?;
+        for (workers, repetitions) in [(0, 1), (2, 1025)] {
+            let sample = history[3072..].repeat(repetitions);
+            let mut encoder = Encoder::new(EncoderOptions {
+                workers: WorkerOptions {
+                    workers,
+                    job_size: Some(512 * 1024),
+                    ..WorkerOptions::default()
+                },
+                ..Default::default()
+            })?;
+            encoder.set_dictionary(Some(prepared.clone()))?;
+            let mut frame = vec![0; compress_bound(sample.len())?];
+            let size = encoder.compress(&sample, &mut frame)?;
+            assert!(size < sample.len() / 2);
+            assert!(matches!(
+                crate::decode::probe_header(&frame[..size], FrameFormat::Standard)?,
+                HeaderProbe::Complete(FrameHeader::Standard {
+                    dictionary_id: 123,
+                    ..
+                })
+            ));
+            let mut decoded = vec![0; sample.len()];
+            assert_eq!(
+                decoder.decompress(&frame[..size], &mut decoded)?,
+                sample.len()
+            );
+            assert_eq!(decoded, sample);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_compression_dictionary_does_not_retry_a_bad_header_as_raw() -> Result<()> {
+        let mut bytes = DICTIONARY_MAGIC.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&123u32.to_le_bytes());
+        let bytes: Arc<[u8]> = bytes.into();
+        assert_eq!(
+            CompressionDictionary::new(bytes.clone(), DictionaryContentType::Auto, 0).unwrap_err(),
+            CodecError::CorruptedDictionary
+        );
+        assert_eq!(
+            CompressionDictionary::new(bytes, DictionaryContentType::Raw, 0)?.id(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_compression_dictionary_statistics_measure_only_the_first_block() -> Result<()> {
+        let history = history(512);
+        let mut parameters = parameters_for_level(1, Some(1024), history.len()).compression;
+        parameters.window_log = 10;
+        let mut sample = vec![0xfe];
+        sample.extend_from_slice(&history[64..192]);
+        sample.push(0xff);
+        sample.extend_from_slice(&history[256..384]);
+        sample.resize(1024, 0xfd);
+        let dictionary = CompressionDictionary::with_parameters(
+            history.into(),
+            DictionaryContentType::Raw,
+            parameters,
+        )?;
+        let mut encoder = Encoder::new(Default::default())?;
+        let expected = encoder.sample_statistics(&sample, &dictionary)?.unwrap();
+        assert_eq!(expected.first_offsets, Some([449, 386]));
+        assert_eq!(expected.literal_counts[0xfe], 1);
+        assert_eq!(expected.literal_counts[0xff], 1);
+        for counts in [
+            &expected.offset_code_counts[..],
+            &expected.match_length_code_counts,
+            &expected.literal_length_code_counts,
+        ] {
+            assert!(counts.iter().sum::<u32>() >= 2);
+        }
+
+        sample.extend([0xab; 512]);
+        assert_eq!(
+            encoder.sample_statistics(&sample, &dictionary)?,
+            Some(expected)
+        );
+        assert_eq!(encoder.frame_progression().consumed, 1024);
+        assert_eq!(encoder.sample_statistics(b"x", &dictionary)?, None);
+        Ok(())
     }
 
     #[test]

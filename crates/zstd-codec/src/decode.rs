@@ -572,8 +572,8 @@ pub fn probe_header(src: &[u8], format: FrameFormat) -> Result<HeaderProbe> {
     }))
 }
 
-pub fn block_header(_src: &[u8]) -> Result<BlockHeader> {
-    todo!()
+pub fn block_header(src: &[u8]) -> Result<BlockHeader> {
+    block::block_header(src)
 }
 
 /// Inspects the first frame; a skippable frame produces `Some(0)`.
@@ -3471,6 +3471,26 @@ mod decompress_internal_tests {
         assert_eq!(
             probe_header(b"x", FrameFormat::Standard),
             Err(CodecError::UnknownPrefix)
+        );
+    }
+
+    #[test]
+    fn public_block_header_parses_rle_and_propagates_errors() {
+        assert_eq!(
+            crate::decode::block_header(&[0x13, 0x01, 0]),
+            Ok(BlockHeader {
+                last: true,
+                block_type: BlockType::Rle,
+                size: 34,
+            })
+        );
+        assert_eq!(
+            crate::decode::block_header(&[0x13, 0x01]),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(
+            crate::decode::block_header(&[6, 0, 0]),
+            Err(CodecError::CorruptionDetected)
         );
     }
 

@@ -100,7 +100,7 @@ pub(crate) struct PreparedCompressionDictionary {
     match_state: Arc<MatchState>,
     block_state: CompressedBlockState,
     allocation_policy: workspace::AllocationPolicy,
-    id: u32,
+    pub(crate) id: u32,
     // Absent when the caller supplied concrete parameters rather than a level.
     compression_level: Option<std::num::NonZeroI32>,
     row_match_finder: ParameterSwitch,
@@ -3607,12 +3607,18 @@ impl Encoder {
             self.pledged_size = Some(input_size as u64);
         }
         let pledge = self.pledged_size;
-        // The public dictionary facade is scaffolded separately and does not
-        // expose encoder-side prepared state yet. Do not ignore a registration.
-        if self.prepared_dictionary.is_some() {
-            return Err(CodecError::MissingInitialization);
+        let prepared = self
+            .prepared_dictionary
+            .as_ref()
+            .map(|dictionary| Arc::clone(&dictionary.prepared));
+        if let Some(dictionary) = &prepared {
+            options.level = dictionary
+                .compression_level
+                .map_or(NO_COMPRESSION_LEVEL, std::num::NonZeroI32::get);
         }
-        let dictionary = self.local_prepared_dictionary();
+        let dictionary = prepared
+            .as_deref()
+            .or_else(|| self.local_prepared_dictionary());
         let dictionary_id = dictionary.map_or(0, |dictionary| dictionary.id);
         let dictionary_size = prefix.as_ref().map_or_else(
             || dictionary.map_or(0, |dictionary| dictionary.content_size),
@@ -3681,6 +3687,11 @@ impl Encoder {
                     prefix.bytes,
                     prefix.content_type,
                 ))
+            } else if let Some(state) = prepared {
+                Some(mt::FrameDictionary::Prepared(mt::PreparedDictionary {
+                    state,
+                    backing: None,
+                }))
             } else if let Some(local) = self.local_dictionary.as_mut() {
                 // Workers own the prepared state until they finish. Retain the
                 // registration and its bytes so it can be prepared again.
@@ -3730,6 +3741,8 @@ impl Encoder {
             let mut copied = self.copied_local_dictionary.take();
             let dictionary = if let Some(prefix) = &prefix {
                 Some(FrameDictionary::Bytes(&prefix.bytes, prefix.content_type))
+            } else if let Some(state) = &prepared {
+                Some(FrameDictionary::Prepared(state, &[]))
             } else if let Some(local) = &local {
                 local
                     .prepared()
@@ -4078,10 +4091,60 @@ impl Encoder {
     /// `None`; setup or compression failure is an error, not an empty observation.
     pub fn sample_statistics(
         &mut self,
-        _sample: &[u8],
-        _dictionary: &CompressionDictionary,
+        sample: &[u8],
+        dictionary: &CompressionDictionary,
     ) -> Result<Option<BlockStatistics>> {
-        todo!()
+        self.reset(ResetDirective::Session)?;
+        self.stable_input_not_consumed = 0;
+        self.expected_input = None;
+        self.compress_begin_using_cdict(&dictionary.prepared)?;
+
+        let sample = &sample[..sample.len().min(self.get_block_size()?)];
+        let capacity = MAX_BLOCK_SIZE.min(compress_bound(sample.len())?);
+        self.output_buffer.try_reserve_exact(capacity)?;
+        let mut scratch = std::mem::take(&mut self.output_buffer);
+        scratch.resize(capacity, 0);
+        let compressed = self.compress_block(sample, &mut scratch);
+        scratch.clear();
+        self.output_buffer = scratch;
+        if compressed?.is_none() {
+            return Ok(None);
+        }
+
+        let store = &mut self.sequence_store;
+        seq_to_codes(store);
+        let first_offsets = match store.sequences.as_slice() {
+            [first, second, ..] => Some(
+                [first, second]
+                    .map(|seq| seq.offset_base.saturating_sub(REPEAT_OFFSET_COUNT as u32)),
+            ),
+            _ => None,
+        };
+        let mut stats = BlockStatistics {
+            literal_counts: [0; 256],
+            offset_code_counts: [0; SequenceAlphabet::Offset.max_symbol() as usize + 1],
+            match_length_code_counts: [0; SequenceAlphabet::MatchLength.max_symbol() as usize + 1],
+            literal_length_code_counts: [0; SequenceAlphabet::LiteralLength.max_symbol() as usize
+                + 1],
+            first_offsets,
+        };
+        for (counts, symbols) in [
+            (&mut stats.literal_counts[..], &store.literals),
+            (&mut stats.offset_code_counts[..], &store.offset_codes),
+            (
+                &mut stats.match_length_code_counts[..],
+                &store.match_length_codes,
+            ),
+            (
+                &mut stats.literal_length_code_counts[..],
+                &store.literal_length_codes,
+            ),
+        ] {
+            for &symbol in symbols {
+                counts[usize::from(symbol)] += 1;
+            }
+        }
+        Ok(Some(stats))
     }
 
     /// Registration takes effect on the next frame and persists across sessions.
@@ -9672,6 +9735,10 @@ fn dict_ncount_repeat(counts: &[i16], max_symbol: u8, table: fse::EncodeTable) -
     }
 }
 
+pub(crate) fn dictionary_header_size(dictionary: &[u8]) -> Result<usize> {
+    load_c_entropy(&mut CompressedBlockState::default(), dictionary)
+}
+
 fn load_c_entropy(state: &mut CompressedBlockState, dictionary: &[u8]) -> Result<usize> {
     use zstd_core::bytes::ByteReader;
 
@@ -10317,9 +10384,10 @@ pub(crate) fn create_cdict_advanced(
     )
 }
 
-fn create_cdict_at_level(
+pub(crate) fn create_cdict_at_level(
     bytes: Arc<[u8]>,
     copy_content: bool,
+    kind: DictionaryContentType,
     level: i32,
 ) -> Result<PreparedCompressionDictionary> {
     let params = get_c_params_internal(
@@ -10328,26 +10396,20 @@ fn create_cdict_at_level(
         bytes.len(),
         CompressionParameterMode::CreateDictionary,
     );
-    let mut dictionary = create_cdict_advanced(
-        bytes,
-        copy_content,
-        DictionaryContentType::Auto,
-        params,
-        None,
-    )?;
+    let mut dictionary = create_cdict_advanced(bytes, copy_content, kind, params, None)?;
     dictionary.compression_level = std::num::NonZeroI32::new(normalize_legacy_level(level));
     Ok(dictionary)
 }
 
 pub(crate) fn create_cdict(bytes: Arc<[u8]>, level: i32) -> Result<PreparedCompressionDictionary> {
-    create_cdict_at_level(bytes, true, level)
+    create_cdict_at_level(bytes, true, DictionaryContentType::Auto, level)
 }
 
 pub(crate) fn create_cdict_by_reference(
     bytes: Arc<[u8]>,
     level: i32,
 ) -> Result<PreparedCompressionDictionary> {
-    create_cdict_at_level(bytes, false, level)
+    create_cdict_at_level(bytes, false, DictionaryContentType::Auto, level)
 }
 
 pub(crate) fn init_static_cdict(
