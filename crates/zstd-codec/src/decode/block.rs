@@ -176,6 +176,7 @@ pub struct BlockDecoder {
     frame: FrameState,
     decoders: BlockDecoders,
     prefix: Vec<u8>,
+    prefix_start: usize,
     external: Vec<u8>,
     previous_destination_end: Option<usize>,
     dictionary_is_cold: bool,
@@ -187,6 +188,7 @@ impl BlockDecoder {
             frame: FrameState::default(),
             decoders,
             prefix: Vec::new(),
+            prefix_start: 0,
             external: Vec::new(),
             previous_destination_end: None,
             dictionary_is_cold: false,
@@ -198,9 +200,61 @@ impl BlockDecoder {
     /// `start` is the logical output position, independent of the destination slice's
     /// address. A nonempty destination starting away from the previous output end
     /// retains only the preceding prefix as external history. An empty destination
-    /// does not switch history segments, but still records `start` on success.
+    /// reconciles history to `start` on success, as with [`Self::insert_block`].
     pub fn decompress_block(&mut self, src: &[u8], dst: &mut [u8], start: usize) -> Result<usize> {
         self.decompress_block_deprecated(src, dst, start)
+    }
+
+    /// Registers caller-decoded raw bytes as history without changing entropy state.
+    ///
+    /// `start` uses the same logical positions as [`Self::decompress_block`].
+    /// An empty insertion moves the history end without changing cached bytes.
+    /// History is unavailable when that end falls outside the registered prefix.
+    pub fn insert_block(&mut self, bytes: &[u8], start: usize) -> Result<usize> {
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(CodecError::WrongDestinationBuffer)?;
+        self.check_continuity(start, bytes.len());
+        self.record_block(bytes, end)
+    }
+
+    fn check_continuity(&mut self, start: usize, capacity: usize) {
+        if capacity != 0 && self.previous_destination_end != Some(start) {
+            let active_len = self
+                .previous_destination_end
+                .and_then(|end| self.prefix_offset(end))
+                .unwrap_or(0);
+            self.prefix.truncate(active_len);
+            self.external.clear();
+            std::mem::swap(&mut self.external, &mut self.prefix);
+            self.prefix_start = start;
+            self.previous_destination_end = Some(start);
+        }
+    }
+
+    fn prefix_offset(&self, position: usize) -> Option<usize> {
+        position
+            .checked_sub(self.prefix_start)
+            .filter(|&offset| offset <= self.prefix.len())
+    }
+
+    fn record_block(&mut self, bytes: &[u8], end: usize) -> Result<usize> {
+        if !bytes.is_empty() {
+            let start = end - bytes.len();
+            let offset = self.prefix_offset(start).unwrap_or_else(|| {
+                self.prefix.clear();
+                self.external.clear();
+                self.prefix_start = start;
+                0
+            });
+            let (overwritten, appended) =
+                bytes.split_at(bytes.len().min(self.prefix.len() - offset));
+            self.prefix.try_reserve(appended.len())?;
+            self.prefix[offset..offset + overwritten.len()].copy_from_slice(overwritten);
+            self.prefix.extend_from_slice(appended);
+        }
+        self.previous_destination_end = Some(end);
+        Ok(bytes.len())
     }
 
     fn decompress_block_deprecated(
@@ -212,19 +266,20 @@ impl BlockDecoder {
         start
             .checked_add(dst.len())
             .ok_or(CodecError::WrongDestinationBuffer)?;
-        if !dst.is_empty() && self.previous_destination_end != Some(start) {
-            self.external.clear();
-            std::mem::swap(&mut self.external, &mut self.prefix);
-            self.previous_destination_end = Some(start);
-        }
+        self.check_continuity(start, dst.len());
 
+        let prefix_len = self.prefix_offset(start);
         let written = decompress_block_internal(
             &mut self.frame,
             &self.decoders,
             src,
             BlockOutput {
-                external: &self.external,
-                prefix: &self.prefix,
+                external: if prefix_len.is_some() {
+                    &self.external
+                } else {
+                    &[]
+                },
+                prefix: &self.prefix[..prefix_len.unwrap_or(0)],
                 destination: dst,
             },
             MAX_BLOCK_SIZE,
@@ -232,10 +287,7 @@ impl BlockDecoder {
             &mut self.dictionary_is_cold,
         )?;
         let decoded = dst.get(..written).ok_or(CodecError::DestinationTooSmall)?;
-        self.prefix.try_reserve(written)?;
-        self.prefix.extend_from_slice(decoded);
-        self.previous_destination_end = Some(start + written);
-        Ok(written)
+        self.record_block(decoded, start + written)
     }
 }
 
@@ -1073,6 +1125,80 @@ mod tests {
     }
 
     #[test]
+    fn inserted_raw_blocks_are_available_to_standalone_matches() {
+        let mut decoder = BlockDecoder::default();
+        assert_eq!(decoder.insert_block(b"old", 0), Ok(3));
+        assert_eq!(decoder.insert_block(b"ab", 10), Ok(2));
+        assert_eq!(decoder.insert_block(b"cd", 12), Ok(2));
+        assert_eq!(decoder.insert_block(b"", 14), Ok(0));
+        assert_eq!(
+            decoder.insert_block(b"!", usize::MAX),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+
+        // Distance five starts in the external segment and ends in the contiguous prefix.
+        let block = [0, 1, 0x54, 0, 3, 0, 0x08];
+        let mut dst = [0; 3];
+        assert_eq!(decoder.decompress_block(&block, &mut dst, 14), Ok(3));
+        assert_eq!(&dst, b"dab");
+
+        assert_eq!(decoder.insert_block(b"xy", 30), Ok(2));
+        let distance_ten = [0, 1, 0x54, 0, 3, 0, 0x0D];
+        assert_eq!(
+            decoder.decompress_block(&distance_ten, &mut dst, 32),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn empty_raw_insertion_limits_rewound_history_and_does_not_bridge_gaps() {
+        let mut decoder = BlockDecoder::default();
+        let distance_one = [0, 1, 0x54, 0, 2, 0, 4];
+        let mut dst = [0; 3];
+        assert_eq!(decoder.insert_block(b"old", 0), Ok(3));
+        assert_eq!(decoder.insert_block(b"abcd", 10), Ok(4));
+        assert_eq!(decoder.insert_block(b"", 12), Ok(0));
+        assert_eq!(decoder.decompress_block(&distance_one, &mut dst, 12), Ok(3));
+        assert_eq!(&dst, b"bbb");
+
+        assert_eq!(decoder.insert_block(b"", 20), Ok(0));
+        assert_eq!(
+            decoder.decompress_block(&distance_one, &mut dst, 20),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert_eq!(decoder.insert_block(b"x", 20), Ok(1));
+        assert_eq!(decoder.decompress_block(&distance_one, &mut dst, 21), Ok(3));
+        assert_eq!(&dst, b"xxx");
+    }
+
+    #[test]
+    fn empty_raw_insertions_restore_cached_history() {
+        let distance_one = [0, 1, 0x54, 0, 2, 0, 4];
+        for position in [2, 6] {
+            let mut decoder = BlockDecoder::default();
+            let mut dst = [0; 3];
+            assert_eq!(decoder.insert_block(b"abcd", 0), Ok(4));
+            assert_eq!(decoder.insert_block(b"", position), Ok(0));
+            assert_eq!(decoder.insert_block(b"", 4), Ok(0));
+            assert_eq!(decoder.decompress_block(&distance_one, &mut dst, 4), Ok(3));
+            assert_eq!(&dst, b"ddd");
+        }
+    }
+
+    #[test]
+    fn writing_into_rewound_history_preserves_the_unwritten_suffix() {
+        let mut decoder = BlockDecoder::default();
+        let distance_four = [0, 1, 0x54, 0, 2, 0, 7];
+        let mut dst = [0; 3];
+        assert_eq!(decoder.insert_block(b"abcd", 0), Ok(4));
+        assert_eq!(decoder.insert_block(b"", 1), Ok(0));
+        assert_eq!(decoder.insert_block(b"x", 1), Ok(1));
+        assert_eq!(decoder.insert_block(b"", 4), Ok(0));
+        assert_eq!(decoder.decompress_block(&distance_four, &mut dst, 4), Ok(3));
+        assert_eq!(&dst, b"axc");
+    }
+
+    #[test]
     fn standalone_dispatch_clears_cold_flag_and_commits_only_successful_output() {
         let decoders = BlockDecoders {
             decode_literals: |_, src, _, block_size_max, streaming| {
@@ -1109,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_success_moves_the_cursor_without_replacing_either_history_segment() {
+    fn empty_success_rewinds_the_prefix_without_replacing_external_history() {
         let mut decoder = BlockDecoder::with_decoders(BlockDecoders {
             decode_literals: |_, _, _, _, _| {
                 Ok(LiteralSection {
@@ -1132,14 +1258,17 @@ mod tests {
         });
 
         assert_eq!(decoder.decompress_block(&[0, 0, b'a'], &mut [0], 0), Ok(1));
-        assert_eq!(decoder.decompress_block(&[0, 0, b'b'], &mut [0], 10), Ok(1));
-        assert_eq!(decoder.decompress_block(&[0, 0], &mut [], 20), Ok(0));
+        assert_eq!(
+            decoder.decompress_block(&[0, 0, b'b', b'c'], &mut [0; 2], 10),
+            Ok(2)
+        );
+        assert_eq!(decoder.decompress_block(&[0, 0], &mut [], 11), Ok(0));
         assert_eq!(
             decoder.decompress_block(&[0, 1], &mut [], 30),
             Err(CodecError::DestinationTooSmall)
         );
         let mut dst = [0; 2];
-        assert_eq!(decoder.decompress_block(&[0, 1], &mut dst, 20), Ok(2));
+        assert_eq!(decoder.decompress_block(&[0, 1], &mut dst, 11), Ok(2));
         assert_eq!(&dst, b"ab");
     }
 }

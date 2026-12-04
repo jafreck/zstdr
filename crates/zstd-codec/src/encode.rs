@@ -836,6 +836,33 @@ enum DictionaryTableLoad {
     Full,
 }
 
+/// Counts the dictionary's owned workspace, without counting an in-arena header twice.
+pub(crate) fn sizeof_cdict(
+    workspace_capacity: Option<usize>,
+    dictionary_in_workspace: bool,
+) -> usize {
+    workspace_capacity.map_or(0, |capacity| {
+        capacity
+            + if dictionary_in_workspace {
+                0
+            } else {
+                size_of::<CompressionDictionary>()
+            }
+    })
+}
+
+fn free_cdict(dictionary: Option<Arc<CompressionDictionary>>) {
+    drop(dictionary);
+}
+
+fn get_c_params_from_cdict(match_state: &MatchState) -> CompressionParameters {
+    match_state.parameters
+}
+
+pub(crate) fn get_dict_id_from_cdict(dictionary: Option<&CompressionDictionary>) -> u32 {
+    dictionary.map_or(0, CompressionDictionary::id)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TableFillPurpose {
     Context,
@@ -917,6 +944,7 @@ pub const fn default_compression_level() -> i32 {
     crate::DEFAULT_COMPRESSION_LEVEL
 }
 
+/// Recommended streaming input size: one maximum-size block.
 pub const RECOMMENDED_INPUT_SIZE: usize = MAX_BLOCK_SIZE;
 /// One full block at its single-pass bound, plus a block header and checksum.
 pub const RECOMMENDED_OUTPUT_SIZE: usize =
@@ -1136,6 +1164,84 @@ impl Encoder {
         todo!()
     }
 
+    fn next_input_size_hint(&self) -> usize {
+        if self
+            .applied_parameters
+            .as_ref()
+            .is_some_and(|params| params.tuning.input_buffer_mode == BufferMode::Stable)
+        {
+            // Before reinitialization, deferred input can exceed the previous frame's block size.
+            return self
+                .block_size_max
+                .wrapping_sub(self.stable_input_not_consumed);
+        }
+
+        match self.input_target - self.input_buffer.len() {
+            0 => self.block_size_max,
+            remaining => remaining,
+        }
+    }
+
+    pub(crate) fn next_input_size_hint_mt_or_st(&self) -> usize {
+        if self
+            .applied_parameters
+            .as_ref()
+            .is_some_and(|params| params.options.workers.workers > 0)
+        {
+            return self
+                .mt_context
+                .as_ref()
+                .expect("applied worker settings require an initialized MT context")
+                .next_input_size_hint();
+        }
+        self.next_input_size_hint()
+    }
+
+    fn set_buffer_expectations(
+        &mut self,
+        input: Option<StableInputCursor>,
+        output_remaining: usize,
+    ) -> Result<()> {
+        if let Some(params) = &self.applied_parameters {
+            if params.tuning.input_buffer_mode == BufferMode::Stable {
+                self.expected_input = Some(input.ok_or(CodecError::StabilityConditionViolated)?);
+            }
+            if params.tuning.output_buffer_mode == BufferMode::Stable {
+                self.expected_output_remaining = Some(output_remaining);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_buffer_stability(
+        &self,
+        input: Option<&StableInputCursor>,
+        output_remaining: usize,
+    ) -> Result<()> {
+        if let Some(params) = &self.applied_parameters {
+            if params.tuning.input_buffer_mode == BufferMode::Stable {
+                // The caller can expose more of the same allocation, but cannot move the cursor.
+                let matches =
+                    self.expected_input
+                        .as_ref()
+                        .zip(input)
+                        .is_some_and(|(expected, input)| {
+                            Arc::ptr_eq(&expected.source, &input.source)
+                                && expected.positions.start == input.positions.start
+                        });
+                if !matches {
+                    return Err(CodecError::StabilityConditionViolated);
+                }
+            }
+            if params.tuning.output_buffer_mode == BufferMode::Stable
+                && self.expected_output_remaining != Some(output_remaining)
+            {
+                return Err(CodecError::StabilityConditionViolated);
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a fresh session with an unknown pledge and the supplied dictionary.
     /// Measures only the first window-limited block. An uncompressed block contributes
     /// `None`; setup or compression failure is an error, not an empty observation.
@@ -1341,6 +1447,51 @@ impl SequenceStore {
 }
 
 type Repcodes = [u32; REPEAT_OFFSET_COUNT];
+
+fn validate_sequence(
+    offset_base: u32,
+    match_length: u32,
+    min_match: u32,
+    position_in_source: usize,
+    window_log: u32,
+    dictionary_size: usize,
+    use_sequence_producer: bool,
+) -> Result<()> {
+    let window_size = 1u32
+        .checked_shl(window_log)
+        .ok_or(CodecError::InvalidExternalSequences)? as usize;
+    let offset_bound = if position_in_source > window_size {
+        window_size
+    } else {
+        position_in_source.saturating_add(dictionary_size)
+    };
+    let minimum_match_length = if min_match == 3 || use_sequence_producer {
+        3
+    } else {
+        4
+    };
+    if offset_base as usize > offset_bound.saturating_add(REPEAT_OFFSET_COUNT)
+        || match_length < minimum_match_length
+    {
+        return Err(CodecError::InvalidExternalSequences);
+    }
+    Ok(())
+}
+
+fn finalize_off_base(raw_offset: u32, repeats: &Repcodes, zero_literal_length: bool) -> u32 {
+    let explicit = offset_to_offbase(raw_offset);
+    if !zero_literal_length && raw_offset == repeats[0] {
+        REPCODE1_TO_OFFBASE
+    } else if raw_offset == repeats[1] {
+        REPCODE2_TO_OFFBASE - u32::from(zero_literal_length)
+    } else if raw_offset == repeats[2] {
+        REPCODE3_TO_OFFBASE - u32::from(zero_literal_length)
+    } else if zero_literal_length && raw_offset == repeats[0].wrapping_sub(1) {
+        REPCODE3_TO_OFFBASE
+    } else {
+        explicit
+    }
+}
 
 fn update_rep(reps: &mut Repcodes, offset_base: u32, zero_literal_length: bool) {
     let (index, offset) = if offbase_is_offset(offset_base) {
@@ -1735,6 +1886,17 @@ mod compression_internal_tests {
     use super::*;
 
     #[test]
+    fn compression_dictionary_size_counts_an_in_workspace_header_only_once() {
+        let workspace_bytes = 4096;
+        assert_eq!(sizeof_cdict(None, false), 0);
+        assert_eq!(sizeof_cdict(Some(workspace_bytes), true), workspace_bytes);
+        assert_eq!(
+            sizeof_cdict(Some(workspace_bytes), false),
+            workspace_bytes + size_of::<CompressionDictionary>()
+        );
+    }
+
+    #[test]
     fn raw_and_rle_blocks_encode_the_regenerated_size() {
         let mut raw = [0; 6];
         assert_eq!(no_compress_block(&mut raw, b"abc", false), Ok(6));
@@ -2061,6 +2223,97 @@ mod context_parameter_tests {
         }
     }
 
+    fn applied_for_stream_tests(encoder: &Encoder) -> ContextParameters {
+        let compression = CompressionParameters::for_level(3, None, 0);
+        ContextParameters {
+            options: *encoder.options(),
+            compression,
+            ldm: LdmParameters {
+                mode: ParameterSwitch::Disable,
+                hash_log: 0,
+                bucket_size_log: 0,
+                min_match_length: 0,
+                hash_rate_log: 0,
+                window_log: compression.window_log,
+            },
+            tuning: encoder.tuning,
+            allocation_policy: workspace::AllocationPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn input_hint_uses_the_applied_stream_mode() {
+        let mut encoder = encoder_for_option_tests();
+        encoder.applied_parameters = Some(applied_for_stream_tests(&encoder));
+        encoder.block_size_max = 64;
+        encoder.input_target = 65;
+        encoder.input_buffer.resize(60, 0);
+        assert_eq!(encoder.next_input_size_hint_mt_or_st(), 5);
+        encoder.input_buffer.resize(65, 0);
+        assert_eq!(encoder.next_input_size_hint_mt_or_st(), 64);
+
+        let applied = encoder.applied_parameters.as_mut().unwrap();
+        applied.tuning.input_buffer_mode = BufferMode::Stable;
+        encoder.stable_input_not_consumed = 60;
+        assert_eq!(encoder.next_input_size_hint_mt_or_st(), 4);
+
+        let applied = encoder.applied_parameters.as_mut().unwrap();
+        applied.options.workers.workers = 1;
+        applied.options.workers.job_size = Some(mt::MIN_JOB_SIZE);
+        let mut mt = mt::MtContext::new(1, None).unwrap();
+        mt.init_stream(
+            applied.options,
+            applied.compression,
+            None,
+            None,
+            Arc::new(|_, _| unreachable!("partial input does not submit a job")),
+            None,
+        )
+        .unwrap();
+        let mut output = [];
+        assert!(mt
+            .compress_stream(b"abc", &mut output, EndDirective::Continue)
+            .status
+            .is_ok());
+        encoder.mt_context = Some(Box::new(mt));
+        assert_eq!(
+            encoder.next_input_size_hint_mt_or_st(),
+            mt::MIN_JOB_SIZE - 3
+        );
+    }
+
+    #[test]
+    fn stable_buffers_allow_input_growth_but_reject_cursor_or_capacity_changes() {
+        let mut encoder = encoder_for_option_tests();
+        let mut applied = applied_for_stream_tests(&encoder);
+        applied.tuning.input_buffer_mode = BufferMode::Stable;
+        applied.tuning.output_buffer_mode = BufferMode::Stable;
+        encoder.applied_parameters = Some(applied);
+
+        let source: Arc<[u8]> = Arc::from(&b"input"[..]);
+        encoder
+            .set_buffer_expectations(
+                Some(StableInputCursor {
+                    source: Arc::clone(&source),
+                    positions: 1..3,
+                }),
+                40,
+            )
+            .unwrap();
+        let mut input = StableInputCursor {
+            source,
+            positions: 1..5,
+        };
+        let violation = Err(CodecError::StabilityConditionViolated);
+        assert_eq!(encoder.check_buffer_stability(Some(&input), 40), Ok(()));
+        assert_eq!(encoder.check_buffer_stability(Some(&input), 41), violation);
+        input.positions.start = 2;
+        assert_eq!(encoder.check_buffer_stability(Some(&input), 40), violation);
+        input.positions.start = 1;
+        input.source = Arc::from(input.source.as_ref());
+        assert_eq!(encoder.check_buffer_stability(Some(&input), 40), violation);
+    }
+
     #[test]
     fn bulk_options_preserve_auto_and_normalize_requested_values() {
         use EncoderParameter::*;
@@ -2325,6 +2578,44 @@ mod sequence_store_tests {
     use super::*;
 
     #[test]
+    fn external_sequence_validation_changes_bounds_when_the_window_fills() {
+        let window_log = 10;
+        let window_size = 1 << window_log;
+        let dictionary_size = 32;
+        let offset_base = offset_to_offbase((window_size + dictionary_size) as u32);
+        let invalid = Err(CodecError::InvalidExternalSequences);
+        let validate = |base, length, min_match, position, has_producer| {
+            validate_sequence(
+                base,
+                length,
+                min_match,
+                position,
+                window_log,
+                dictionary_size,
+                has_producer,
+            )
+        };
+        assert_eq!(validate(offset_base, 4, 4, window_size, false), Ok(()));
+        assert_eq!(validate(offset_base + 1, 4, 4, window_size, false), invalid);
+        assert_eq!(validate(offset_base, 4, 4, window_size + 1, false), invalid);
+        assert_eq!(validate(offset_base, 3, 4, window_size, false), invalid);
+        assert_eq!(validate(offset_base, 3, 4, window_size, true), Ok(()));
+        assert_eq!(validate(offset_base, 3, 3, window_size, false), Ok(()));
+    }
+
+    #[test]
+    fn external_repeat_codes_obey_literal_mode_and_first_match_precedence() {
+        let repeats = [8, 7, 5];
+        assert_eq!(finalize_off_base(8, &repeats, false), REPCODE1_TO_OFFBASE);
+        assert_eq!(finalize_off_base(7, &repeats, false), REPCODE2_TO_OFFBASE);
+        assert_eq!(finalize_off_base(5, &repeats, false), REPCODE3_TO_OFFBASE);
+        assert_eq!(finalize_off_base(7, &repeats, true), REPCODE1_TO_OFFBASE);
+        assert_eq!(finalize_off_base(5, &repeats, true), REPCODE2_TO_OFFBASE);
+        assert_eq!(finalize_off_base(7, &[8, 4, 5], true), REPCODE3_TO_OFFBASE);
+        assert_eq!(finalize_off_base(8, &repeats, true), offset_to_offbase(8));
+    }
+
+    #[test]
     fn sequence_producer_preserves_or_appends_a_block_delimiter() {
         let sequence = Sequence {
             offset: 1,
@@ -2421,3 +2712,8 @@ mod sequence_store_tests {
         validate_seq_store(&store, &params);
     }
 }
+pub mod double_fast;
+pub mod fast;
+pub mod literals;
+pub mod opt;
+pub mod ldm;

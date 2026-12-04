@@ -2,6 +2,7 @@
 
 use std::{mem::size_of, ops::Range, sync::Arc};
 
+pub use zstd_core::NextInputType;
 use zstd_core::{
     bytes::ByteReader,
     fse, huffman,
@@ -251,6 +252,12 @@ enum StreamStage {
     Read,
     Load,
     Flush,
+    Legacy,
+}
+
+enum ContinueInput<'a> {
+    Bytes(&'a [u8]),
+    Skipped(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -259,12 +266,19 @@ enum DictionaryUse {
     None,
     Persistent(Arc<DecompressionDictionary>),
     Once(Arc<DecompressionDictionary>),
+    Consumed(Arc<DecompressionDictionary>),
+}
+
+enum FrameDictionary {
+    Bytes(Arc<[u8]>),
+    Prepared(Arc<DecompressionDictionary>),
 }
 
 #[derive(Clone, Debug)]
 enum HistoryBuffer {
     Output(Arc<()>),
     Dictionary(Arc<[u8]>),
+    PreparedDictionary(Arc<DecompressionDictionary>),
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +291,7 @@ impl HistorySegment {
     fn dictionary_bytes(&self) -> Option<&[u8]> {
         match &self.buffer {
             HistoryBuffer::Dictionary(bytes) => Some(&bytes[self.bytes.clone()]),
+            HistoryBuffer::PreparedDictionary(dict) => Some(&dict.content()[self.bytes.clone()]),
             HistoryBuffer::Output(_) => None,
         }
     }
@@ -312,6 +327,16 @@ impl History {
             bytes,
         });
     }
+
+    fn insert_block(&mut self, buffer_id: &Arc<()>, start: usize, size: usize) -> usize {
+        self.check_continuity(buffer_id, start, size);
+        if size != 0 {
+            if let Some(prefix) = &mut self.prefix {
+                prefix.bytes.end = start + size;
+            }
+        }
+        size
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -319,6 +344,7 @@ struct FrameState {
     entropy: EntropyTables,
     history: History,
     dictionary_id: u32,
+    header_dictionary_id: u32,
     stage: DecodeStage,
     expected: usize,
     header: Option<FrameHeader>,
@@ -328,6 +354,7 @@ struct FrameState {
     block_type: Option<BlockType>,
     rle_size: usize,
     checksum: Option<Xxh64>,
+    dictionary_is_cold: bool,
     // Scalar decoding uses one owned literal buffer instead of an output-tail
     // or split allocation. The block decoder bounds it by the block limit.
     literals: Vec<u8>,
@@ -339,9 +366,27 @@ impl FrameState {
         literals.clear();
         *self = Self {
             expected: starting_input_length(format),
+            header_dictionary_id: self.header_dictionary_id,
             literals,
             ..Self::default()
         };
+    }
+
+    fn probe_header(&mut self, src: &[u8], format: FrameFormat) -> Result<HeaderProbe> {
+        let probe = probe_header(src, format);
+        // The reference leaves the prior header untouched until the prefix is complete.
+        if src.len() >= starting_input_length(format) {
+            self.header_dictionary_id = match probe {
+                Ok(HeaderProbe::Complete(FrameHeader::Standard { dictionary_id, .. })) => {
+                    dictionary_id
+                }
+                Ok(HeaderProbe::Complete(FrameHeader::Skippable { variant, .. })) => {
+                    u32::from(variant)
+                }
+                _ => 0,
+            };
+        }
+        probe
     }
 
     fn insert_dictionary(&mut self, dictionary: Arc<[u8]>) -> Result<()> {
@@ -363,7 +408,9 @@ impl FrameState {
 struct StreamState {
     stage: StreamStage,
     input: Vec<u8>,
+    skipped_input: usize,
     output: Vec<u8>,
+    output_id: Arc<()>,
     pending_output: Range<usize>,
     header: [u8; MAX_FRAME_HEADER_SIZE],
     header_loaded: usize,
@@ -427,6 +474,16 @@ fn frame_header_size_internal(src: &[u8], format: FrameFormat) -> Result<usize> 
 /// Computes the standard header width from its descriptor, without probing the magic.
 pub fn frame_header_size(src: &[u8]) -> Result<usize> {
     frame_header_size_internal(src, FrameFormat::Standard)
+}
+
+/// Reads the frame's advertised dictionary ID, or the variant of a skippable frame.
+/// An invalid or incomplete header returns zero.
+pub fn get_dict_id_from_frame(src: &[u8]) -> u32 {
+    match probe_header(src, FrameFormat::Standard) {
+        Ok(HeaderProbe::Complete(FrameHeader::Standard { dictionary_id, .. })) => dictionary_id,
+        Ok(HeaderProbe::Complete(FrameHeader::Skippable { variant, .. })) => u32::from(variant),
+        Ok(HeaderProbe::NeedMore { .. }) | Err(_) => 0,
+    }
 }
 
 /// Probes a modern or skippable header. NeedMore is a total input size, not a delta.
@@ -617,13 +674,244 @@ pub fn frame_compressed_size(src: &[u8]) -> Result<usize> {
 }
 
 /// Total declared size of a series of frames; `None` if a size is unknown.
-pub fn decompressed_size(_src: &[u8]) -> Result<Option<u64>> {
-    todo!()
+pub fn decompressed_size(mut src: &[u8]) -> Result<Option<u64>> {
+    let mut total = 0u64;
+    while src.len() >= starting_input_length(FrameFormat::Standard) {
+        if is_skippable_frame(src) {
+            src = &src[skippable_frame_size(src)?..];
+            continue;
+        }
+
+        // The size-only query stops at the first unknown header, even if its
+        // body or following frames are incomplete.
+        let Some(size) = frame_content_size(src)? else {
+            return Ok(None);
+        };
+        total = total.checked_add(size).ok_or(CodecError::WrongSourceSize)?;
+        src = &src[frame_compressed_size(src)?..];
+    }
+    if !src.is_empty() || total == u64::MAX - 1 {
+        return Err(CodecError::WrongSourceSize);
+    }
+    Ok((total != u64::MAX).then_some(total))
+}
+
+/// Compatibility query: unknown, invalid, and known-empty headers all return zero.
+pub fn get_decompressed_size(src: &[u8]) -> u64 {
+    match frame_content_size(src) {
+        Ok(Some(size)) => size,
+        Ok(None) | Err(_) => 0,
+    }
 }
 
 /// Bound across frames, even when their headers omit the exact output length.
-pub fn decompress_bound(_src: &[u8]) -> Result<u64> {
-    todo!()
+pub fn decompress_bound(mut src: &[u8]) -> Result<u64> {
+    let mut bound = 0u64;
+    while !src.is_empty() {
+        let info = frame_size_info(src, FrameFormat::Standard)?;
+        if info.decompressed_bound == u64::MAX - 1 {
+            return Err(CodecError::WrongSourceSize);
+        }
+        bound = bound.wrapping_add(info.decompressed_bound);
+        src = &src[info.compressed_size..];
+    }
+    if bound == u64::MAX - 1 {
+        return Err(CodecError::WrongSourceSize);
+    }
+    Ok(bound)
+}
+
+/// Extra space beyond the decoded size for [`Decoder::decompress_in_place`]
+/// with modern frames. Place the input at the end of that allocation.
+pub fn decompression_margin(mut src: &[u8]) -> Result<usize> {
+    let mut margin = 0;
+    let mut max_block_size = 0;
+    while !src.is_empty() {
+        let info = frame_size_info(src, FrameFormat::Standard);
+        let header = probe_header(src, FrameFormat::Standard)?;
+        let info = info.map_err(|_| CodecError::CorruptionDetected)?;
+        if info.decompressed_bound == u64::MAX - 1 {
+            return Err(CodecError::CorruptionDetected);
+        }
+        match header {
+            HeaderProbe::Complete(FrameHeader::Standard {
+                header_size,
+                block_size_max,
+                checksum,
+                ..
+            }) => {
+                margin += header_size
+                    + usize::from(checksum) * FRAME_CHECKSUM_SIZE
+                    + info.block_count * BLOCK_HEADER_SIZE;
+                max_block_size = max_block_size.max(block_size_max);
+            }
+            HeaderProbe::Complete(FrameHeader::Skippable { .. }) => {
+                margin += info.compressed_size;
+            }
+            HeaderProbe::NeedMore { .. } => return Err(CodecError::CorruptionDetected),
+        }
+        src = &src[info.compressed_size..];
+    }
+    Ok(margin + max_block_size)
+}
+
+fn copy_raw_block(dst: &mut [u8], src: &[u8]) -> Result<usize> {
+    dst.get_mut(..src.len())
+        .ok_or(CodecError::DestinationTooSmall)?
+        .copy_from_slice(src);
+    Ok(src.len())
+}
+
+fn set_rle_block(dst: &mut [u8], byte: u8, size: usize) -> Result<usize> {
+    dst.get_mut(..size)
+        .ok_or(CodecError::DestinationTooSmall)?
+        .fill(byte);
+    Ok(size)
+}
+
+enum FrameInput<'a> {
+    Separate(&'a [u8]),
+    InPlace(Range<usize>),
+}
+
+struct FrameBuffers<'a> {
+    input: FrameInput<'a>,
+    storage: &'a mut [u8],
+    output: Range<usize>,
+}
+
+impl FrameBuffers<'_> {
+    fn input(&self) -> &[u8] {
+        match &self.input {
+            FrameInput::Separate(src) => src,
+            FrameInput::InPlace(range) => &self.storage[range.clone()],
+        }
+    }
+
+    fn advance(&mut self, consumed: usize, produced: usize) {
+        match &mut self.input {
+            FrameInput::Separate(src) => *src = &src[consumed..],
+            FrameInput::InPlace(range) => range.start += consumed,
+        }
+        self.output.start += produced;
+    }
+
+    fn output_end_before_unread_input(&self, start: usize, unread: usize) -> usize {
+        match &self.input {
+            FrameInput::InPlace(input) if unread < input.len() && start < input.end => {
+                self.output.end.min(start.max(input.start + unread))
+            }
+            _ => self.output.end,
+        }
+    }
+
+    fn copy_raw(&mut self, payload: Range<usize>, produced: usize, unread: usize) -> Result<usize> {
+        let start = self.output.start + produced;
+        let end = self.output_end_before_unread_input(start, unread);
+        match &self.input {
+            FrameInput::Separate(src) => {
+                copy_raw_block(&mut self.storage[start..end], &src[payload])
+            }
+            FrameInput::InPlace(input) => {
+                let size = payload.len();
+                if size > end - start {
+                    return Err(CodecError::DestinationTooSmall);
+                }
+                let payload = input.start + payload.start..input.start + payload.end;
+                self.storage.copy_within(payload, start);
+                Ok(size)
+            }
+        }
+    }
+
+    fn set_rle(
+        &mut self,
+        payload: usize,
+        produced: usize,
+        size: usize,
+        unread: usize,
+    ) -> Result<usize> {
+        let start = self.output.start + produced;
+        let byte = self.input()[payload];
+        let mut end = self.output_end_before_unread_input(start, unread);
+        if let FrameInput::InPlace(input) = &self.input {
+            let payload = input.start + payload;
+            if start <= payload {
+                end = end.min(payload);
+            }
+        }
+        set_rle_block(&mut self.storage[start..end], byte, size)
+    }
+
+    fn decompress_legacy_frame(
+        &mut self,
+        extent: usize,
+        dictionary: Option<&[u8]>,
+    ) -> Result<usize> {
+        if let FrameInput::InPlace(input) = &self.input {
+            let frame = input.start..input.start + extent;
+            let start = self.output.start;
+            let output = start..self.output_end_before_unread_input(start, extent);
+            if !output.is_empty() && output.start < frame.end && frame.start < output.end {
+                let mut staged = Vec::new();
+                staged.try_reserve_exact(extent)?;
+                staged.extend_from_slice(&self.storage[frame]);
+                return zstd_legacy::decompress_frame(
+                    &staged,
+                    &mut self.storage[output],
+                    dictionary,
+                );
+            }
+        }
+        let (frame, output) = self.block_slices(0..extent, 0, &[]);
+        zstd_legacy::decompress_frame(frame, output.destination, dictionary)
+    }
+
+    fn block_slices<'b>(
+        &'b mut self,
+        payload: Range<usize>,
+        produced: usize,
+        external: &'b [u8],
+    ) -> (&'b [u8], block::BlockOutput<'b>) {
+        let start = self.output.start + produced;
+        let (payload, prefix, destination): (&[u8], &[u8], &mut [u8]) = match &self.input {
+            FrameInput::Separate(src) => {
+                let (prefix, dst) = self.storage[self.output.clone()].split_at_mut(produced);
+                (&src[payload], &*prefix, dst)
+            }
+            FrameInput::InPlace(input) => {
+                let payload = input.start + payload.start..input.start + payload.end;
+                if start >= input.end {
+                    let (before, dst) = self.storage.split_at_mut(start);
+                    (
+                        &before[payload],
+                        &before[self.output.start..],
+                        &mut dst[..self.output.end - start],
+                    )
+                } else if start <= payload.start {
+                    let (before, after) = self.storage.split_at_mut(payload.start);
+                    let end = self.output.end.min(payload.start);
+                    let (prefix, dst) = before[self.output.start..end].split_at_mut(produced);
+                    (&after[..payload.len()], &*prefix, dst)
+                } else {
+                    // Output starts inside unread input: only a zero-byte write is safe.
+                    (
+                        &self.storage[payload],
+                        &self.storage[self.output.start..start],
+                        &mut [],
+                    )
+                }
+            }
+        };
+        (
+            payload,
+            block::BlockOutput {
+                external,
+                prefix,
+                destination,
+            },
+        )
+    }
 }
 
 /// Returns the variant and a borrowed payload of the first complete skippable frame.
@@ -655,8 +943,8 @@ fn skippable_frame_size(src: &[u8]) -> Result<usize> {
 }
 
 /// Decodes the entire span of complete frames, returning the total bytes written.
-pub fn decompress(_src: &[u8], _dst: &mut [u8]) -> Result<usize> {
-    todo!()
+pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    Decoder::new(DecoderOptions::default())?.decompress(src, dst)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -737,6 +1025,28 @@ struct StableOutputCursor {
     buffer_id: Arc<()>,
     position: usize,
     size: usize,
+}
+
+/// One contiguous output allocation, borrowed exclusively across decode calls.
+#[derive(Debug)]
+pub struct StableOutput<'a> {
+    buffer: &'a mut [u8],
+    id: Arc<()>,
+    position: usize,
+}
+
+impl<'a> StableOutput<'a> {
+    pub fn new(buffer: &'a mut [u8]) -> Self {
+        Self {
+            buffer,
+            id: Arc::new(()),
+            position: 0,
+        }
+    }
+
+    pub fn written(&self) -> &[u8] {
+        &self.buffer[..self.position]
+    }
 }
 
 #[derive(Debug)]
@@ -999,43 +1309,1213 @@ impl Decoder {
     }
 
     /// Reset the session before reusing a decoder after a streaming error.
-    pub fn reset(&mut self, _directive: ResetDirective) -> Result<()> {
-        todo!()
+    pub fn reset(&mut self, directive: ResetDirective) -> Result<()> {
+        if matches!(
+            directive,
+            ResetDirective::Session | ResetDirective::SessionAndParameters
+        ) {
+            self.stream.stage = StreamStage::Init;
+            self.stream_active = false;
+            self.stream.no_forward_progress = 0;
+        }
+        if matches!(
+            directive,
+            ResetDirective::Parameters | ResetDirective::SessionAndParameters
+        ) {
+            if self.stream_active {
+                return Err(CodecError::WrongStage);
+            }
+            self.clear_dictionary();
+            self.reset_parameters();
+        }
+        Ok(())
     }
 
-    pub fn load_dictionary(
+    pub fn load_dictionary(&mut self, bytes: Arc<[u8]>, kind: DictionaryContentType) -> Result<()> {
+        self.load_local_dictionary(!bytes.is_empty(), || {
+            DecompressionDictionary::new(bytes, kind)
+        })
+    }
+
+    /// Loads an owned copy instead of sharing immutable dictionary bytes.
+    pub fn load_dictionary_copy(
         &mut self,
-        _bytes: Arc<[u8]>,
-        _kind: DictionaryContentType,
+        bytes: &[u8],
+        kind: DictionaryContentType,
     ) -> Result<()> {
-        todo!()
+        self.load_local_dictionary(!bytes.is_empty(), || {
+            DecompressionDictionary::from_slice(bytes, kind)
+        })
+    }
+
+    fn load_local_dictionary(
+        &mut self,
+        nonempty: bool,
+        prepare: impl FnOnce() -> Result<DecompressionDictionary>,
+    ) -> Result<()> {
+        if self.stream_active {
+            return Err(CodecError::WrongStage);
+        }
+        self.clear_dictionary();
+        if nonempty {
+            // The context-loading API maps failed DDict creation to an allocation error.
+            let dictionary = Arc::new(prepare().map_err(|error| match error {
+                CodecError::CorruptedDictionary => CodecError::AllocationFailed,
+                error => error,
+            })?);
+            self.local_dictionary = Some(Arc::clone(&dictionary));
+            self.dictionary = DictionaryUse::Persistent(dictionary);
+        }
+        Ok(())
     }
 
     /// `None` detaches. In multiple-dictionary mode, register or replace by ID.
     pub fn set_dictionary(
         &mut self,
-        _dictionary: Option<Arc<DecompressionDictionary>>,
+        dictionary: Option<Arc<DecompressionDictionary>>,
     ) -> Result<()> {
-        todo!()
+        if self.stream_active {
+            return Err(CodecError::WrongStage);
+        }
+        self.clear_dictionary();
+        if let Some(dictionary) = dictionary {
+            self.dictionary = DictionaryUse::Persistent(Arc::clone(&dictionary));
+            if self.options.multiple_dictionaries {
+                if self.dictionaries.is_none() {
+                    self.dictionaries = Some(DDictHashSet::new()?);
+                }
+                if let Some(dictionaries) = &mut self.dictionaries {
+                    dictionaries.add(dictionary)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Installs a one-frame prefix in place of a persistent dictionary.
-    pub fn set_prefix(&mut self, _bytes: Arc<[u8]>, _kind: DictionaryContentType) -> Result<()> {
-        todo!()
+    pub fn set_prefix(&mut self, bytes: Arc<[u8]>, kind: DictionaryContentType) -> Result<()> {
+        self.load_dictionary(bytes, kind)?;
+        if let Some(dictionary) = &self.local_dictionary {
+            self.dictionary = DictionaryUse::Once(Arc::clone(dictionary));
+        }
+        Ok(())
     }
 
-    pub fn decompress(&mut self, _src: &[u8], _dst: &mut [u8]) -> Result<usize> {
-        todo!()
+    /// Restarts a buffered session and detaches the active dictionary.
+    pub fn init_stream(&mut self) -> Result<usize> {
+        self.init_stream_using_ddict(None)
+    }
+
+    pub fn init_stream_using_dict(&mut self, dictionary: &[u8]) -> Result<usize> {
+        let hint = self.reset_stream()?;
+        self.load_dictionary_copy(dictionary, DictionaryContentType::Auto)?;
+        Ok(hint)
+    }
+
+    pub fn init_stream_using_ddict(
+        &mut self,
+        dictionary: Option<Arc<DecompressionDictionary>>,
+    ) -> Result<usize> {
+        let hint = self.reset_stream()?;
+        self.set_dictionary(dictionary)?;
+        Ok(hint)
+    }
+
+    /// Restarts a buffered session without detaching its dictionary.
+    pub fn reset_stream(&mut self) -> Result<usize> {
+        self.reset(ResetDirective::Session)?;
+        Ok(starting_input_length(self.options.format))
+    }
+
+    fn get_ddict(&mut self) -> Option<Arc<DecompressionDictionary>> {
+        match &self.dictionary {
+            DictionaryUse::None | DictionaryUse::Consumed(_) => {
+                self.clear_dictionary();
+                None
+            }
+            DictionaryUse::Persistent(dictionary) => Some(Arc::clone(dictionary)),
+            DictionaryUse::Once(dictionary) => {
+                let dictionary = Arc::clone(dictionary);
+                // Leave the active reference in place until the next lookup.
+                self.dictionary = DictionaryUse::Consumed(Arc::clone(&dictionary));
+                Some(dictionary)
+            }
+        }
+    }
+
+    fn decompress_begin_using_dict(&mut self, dictionary: Option<&Arc<[u8]>>) -> Result<()> {
+        let cold = self.frame.dictionary_is_cold;
+        self.frame.begin(self.options.format);
+        self.frame.dictionary_is_cold = cold;
+        if let Some(dictionary) = dictionary.filter(|bytes| !bytes.is_empty()) {
+            self.frame
+                .insert_dictionary(Arc::clone(dictionary))
+                .map_err(|_| CodecError::CorruptedDictionary)?;
+        }
+        Ok(())
+    }
+
+    fn decompress_begin_using_ddict(&mut self, dictionary: Option<&Arc<DecompressionDictionary>>) {
+        let cold = if let Some(dictionary) = dictionary {
+            let previous = self.frame.history.external.as_ref().or(self
+                .frame
+                .history
+                .prefix
+                .as_ref());
+            !matches!(
+                previous.map(|segment| &segment.buffer),
+                Some(HistoryBuffer::PreparedDictionary(previous)) if Arc::ptr_eq(previous, dictionary)
+            )
+        } else {
+            self.frame.dictionary_is_cold
+        };
+        self.frame.begin(self.options.format);
+        self.frame.dictionary_is_cold = cold;
+        if let Some(dictionary) = dictionary {
+            let (id, history) = dictionary.copy_parameters(&mut self.frame.entropy);
+            self.frame.dictionary_id = id;
+            self.frame.history.prefix = Some(HistorySegment {
+                buffer: HistoryBuffer::PreparedDictionary(Arc::clone(dictionary)),
+                bytes: 0..history.len(),
+            });
+        }
+    }
+
+    fn decode_frame_header(&mut self, src: &[u8]) -> Result<FrameHeader> {
+        let HeaderProbe::Complete(header) = self.frame.probe_header(src, self.options.format)?
+        else {
+            return Err(CodecError::WrongSourceSize);
+        };
+        self.frame.header = Some(header);
+        let (dictionary_id, checksum) = match header {
+            FrameHeader::Standard {
+                dictionary_id,
+                checksum,
+                ..
+            } => (dictionary_id, checksum),
+            FrameHeader::Skippable { .. } => (0, false),
+        };
+        self.select_frame_ddict(dictionary_id);
+        if dictionary_id != 0 && dictionary_id != self.frame.dictionary_id {
+            return Err(CodecError::WrongDictionary);
+        }
+        self.frame.checksum = (checksum && self.options.verify_checksum).then(|| Xxh64::new(0));
+        self.frame.header_size = src.len();
+        self.frame.compressed_size = self.frame.compressed_size.wrapping_add(src.len() as u64);
+        Ok(header)
+    }
+
+    fn trace_end(&self, _uncompressed_size: u64, _compressed_size: u64, _streaming: bool) {
+        // The configured profile has no weakly linked trace hooks.
+        const { assert!(!zstd_core::common::trace::ZSTD_TRACE) }
+    }
+
+    fn decompress_frame(&mut self, buffers: &mut FrameBuffers<'_>) -> Result<(usize, usize)> {
+        let buffer_id = Arc::new(());
+        self.frame
+            .history
+            .check_continuity(&buffer_id, 0, buffers.output.len());
+        let format = self.options.format;
+        let src = buffers.input();
+        if src.len() < starting_input_length(format) + 1 + BLOCK_HEADER_SIZE {
+            return Err(CodecError::WrongSourceSize);
+        }
+        let header_size = frame_header_size_internal(src, format)?;
+        if src.len() < header_size + BLOCK_HEADER_SIZE {
+            return Err(CodecError::WrongSourceSize);
+        }
+
+        self.decode_frame_header(&src[..header_size])?;
+        let Some(FrameHeader::Standard {
+            content_size,
+            block_size_max,
+            checksum,
+            ..
+        }) = &mut self.frame.header
+        else {
+            return Err(CodecError::UnknownPrefix);
+        };
+        if let Some(limit) = self.additional_parameters.max_block_size {
+            *block_size_max = (*block_size_max).min(limit);
+        }
+        let (content_size, block_size_max, checksum) = (*content_size, *block_size_max, *checksum);
+
+        let external = self.frame.history.external.clone();
+        let history = external
+            .as_ref()
+            .and_then(HistorySegment::dictionary_bytes)
+            .unwrap_or_default();
+        let decoders = block::BlockDecoders::default();
+        let mut consumed = header_size;
+        let mut produced = 0;
+        loop {
+            let remaining = &buffers.input()[consumed..];
+            let (header, payload_size) = block::compressed_block_size(remaining)?;
+            if payload_size > remaining.len() - BLOCK_HEADER_SIZE {
+                return Err(CodecError::WrongSourceSize);
+            }
+            let payload_start = consumed + BLOCK_HEADER_SIZE;
+            consumed = payload_start + payload_size;
+            let payload = payload_start..consumed;
+            let unread = if header.last && checksum && self.frame.checksum.is_none() {
+                consumed + (buffers.input().len() - consumed).min(FRAME_CHECKSUM_SIZE)
+            } else {
+                consumed
+            };
+            let decoded = match header.block_type {
+                BlockType::Raw => buffers.copy_raw(payload, produced, unread),
+                BlockType::Rle => {
+                    buffers.set_rle(payload_start, produced, header.size as usize, unread)
+                }
+                BlockType::Compressed => {
+                    let (payload, output) = buffers.block_slices(payload, produced, history);
+                    let mut cold = self.frame.dictionary_is_cold;
+                    let decoded = block::decompress_block_internal(
+                        &mut self.frame,
+                        &decoders,
+                        payload,
+                        output,
+                        block_size_max,
+                        block::StreamingOperation::NotStreaming,
+                        &mut cold,
+                    );
+                    self.frame.dictionary_is_cold = cold;
+                    decoded
+                }
+            }?;
+            if let Some(hash) = &mut self.frame.checksum {
+                let start = buffers.output.start + produced;
+                hash.update(&buffers.storage[start..start + decoded]);
+            }
+            produced += self
+                .frame
+                .history
+                .insert_block(&buffer_id, produced, decoded);
+            if header.last {
+                break;
+            }
+        }
+
+        if content_size.is_some_and(|size| size != produced as u64) {
+            return Err(CodecError::CorruptionDetected);
+        }
+        if checksum {
+            let trailer = buffers.input()[consumed..]
+                .first_chunk()
+                .ok_or(CodecError::ChecksumMismatch)?;
+            if self
+                .frame
+                .checksum
+                .as_ref()
+                .is_some_and(|hash| hash.digest() as u32 != u32::from_le_bytes(*trailer))
+            {
+                return Err(CodecError::ChecksumMismatch);
+            }
+            consumed += FRAME_CHECKSUM_SIZE;
+        }
+        self.trace_end(produced as u64, consumed as u64, false);
+        Ok((consumed, produced))
+    }
+
+    fn decompress_multi_frame(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: Option<FrameDictionary>,
+    ) -> Result<usize> {
+        self.decompress_frames(
+            FrameBuffers {
+                input: FrameInput::Separate(src),
+                output: 0..dst.len(),
+                storage: dst,
+            },
+            dictionary,
+        )
+    }
+
+    fn decompress_frames(
+        &mut self,
+        mut buffers: FrameBuffers<'_>,
+        dictionary: Option<FrameDictionary>,
+    ) -> Result<usize> {
+        let format = self.options.format;
+        let output_start = buffers.output.start;
+        let mut decoded_modern = false;
+        while buffers.input().len() >= starting_input_length(format) {
+            let src = buffers.input();
+            if format == FrameFormat::Standard {
+                match identify_frame(src) {
+                    Some(FrameKind::Legacy(_)) => {
+                        let extent = zstd_legacy::frame_size_info(src)?.compressed_size;
+                        if self.fixed_workspace.is_some() {
+                            return Err(CodecError::AllocationFailed);
+                        }
+                        let bytes = match &dictionary {
+                            Some(FrameDictionary::Bytes(bytes)) => Some(bytes.as_ref()),
+                            Some(FrameDictionary::Prepared(dictionary)) => {
+                                Some(dictionary.content())
+                            }
+                            None => None,
+                        };
+                        let decoded = buffers.decompress_legacy_frame(extent, bytes)?;
+                        let expected = frame_content_size(buffers.input())
+                            .map_err(|_| CodecError::CorruptionDetected)?;
+                        if expected.is_some_and(|size| size != decoded as u64) {
+                            return Err(CodecError::CorruptionDetected);
+                        }
+                        buffers.advance(extent, decoded);
+                        continue;
+                    }
+                    Some(FrameKind::Skippable { .. }) => {
+                        buffers.advance(skippable_frame_size(src)?, 0);
+                        continue;
+                    }
+                    Some(FrameKind::Standard) | None => {}
+                }
+            }
+
+            match &dictionary {
+                Some(FrameDictionary::Prepared(dictionary)) => {
+                    self.decompress_begin_using_ddict(Some(dictionary));
+                }
+                Some(FrameDictionary::Bytes(bytes)) => {
+                    self.decompress_begin_using_dict(Some(bytes))?
+                }
+                None => self.decompress_begin_using_dict(None)?,
+            }
+            let (consumed, decoded) = match self.decompress_frame(&mut buffers) {
+                Err(CodecError::UnknownPrefix) if decoded_modern => {
+                    return Err(CodecError::WrongSourceSize);
+                }
+                result => result?,
+            };
+            buffers.advance(consumed, decoded);
+            decoded_modern = true;
+        }
+        if !buffers.input().is_empty() {
+            return Err(CodecError::WrongSourceSize);
+        }
+        Ok(buffers.output.start - output_start)
+    }
+
+    /// Decodes complete frames within a single buffer using the attached dictionary.
+    ///
+    /// For overlapping modern frames, allocate the decoded size plus
+    /// [`decompression_margin`] bytes and place the input at the end. Output
+    /// begins at `output.start`; its range is the total writable capacity.
+    /// Insufficient output space before unread input returns
+    /// [`CodecError::DestinationTooSmall`]. Output may be partial on error.
+    pub fn decompress_in_place(
+        &mut self,
+        buffer: &mut [u8],
+        input: Range<usize>,
+        output: Range<usize>,
+    ) -> Result<usize> {
+        buffer
+            .get(input.clone())
+            .ok_or(CodecError::WrongSourceBuffer)?;
+        buffer
+            .get(output.clone())
+            .ok_or(CodecError::WrongDestinationBuffer)?;
+        let dictionary = self.get_ddict().map(FrameDictionary::Prepared);
+        self.decompress_frames(
+            FrameBuffers {
+                input: FrameInput::InPlace(input),
+                storage: buffer,
+                output,
+            },
+            dictionary,
+        )
+    }
+
+    /// Decodes complete frames using optional dictionary bytes, autodetecting formatted dictionaries.
+    pub fn decompress_using_dict(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: Option<Arc<[u8]>>,
+    ) -> Result<usize> {
+        self.decompress_multi_frame(src, dst, dictionary.map(FrameDictionary::Bytes))
+    }
+
+    pub fn decompress(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        let dictionary = self.get_ddict();
+        self.decompress_using_ddict(src, dst, dictionary)
+    }
+
+    /// Decodes complete frames with a supplied prepared dictionary, if any.
+    pub fn decompress_using_ddict(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: Option<Arc<DecompressionDictionary>>,
+    ) -> Result<usize> {
+        self.decompress_multi_frame(src, dst, dictionary.map(FrameDictionary::Prepared))
+    }
+
+    pub fn estimate_stream_size(window_size: usize) -> Result<usize> {
+        let output = decoding_buffer_size_min(window_size as u64, None)?;
+        Self::estimate_size()
+            .checked_add(window_size.min(MAX_BLOCK_SIZE))
+            .and_then(|size| size.checked_add(output))
+            .ok_or(CodecError::WindowTooLarge)
+    }
+
+    pub fn estimate_stream_size_from_frame(src: &[u8]) -> Result<usize> {
+        let window_size = match probe_header(src, FrameFormat::Standard)? {
+            HeaderProbe::Complete(FrameHeader::Standard { window_size, .. }) => window_size,
+            HeaderProbe::Complete(FrameHeader::Skippable { .. }) => 0,
+            HeaderProbe::NeedMore { .. } => return Err(CodecError::WrongSourceSize),
+        };
+        if window_size > 1u64 << MAX_WINDOW_LOG {
+            return Err(CodecError::WindowTooLarge);
+        }
+        Self::estimate_stream_size(window_size as usize)
+    }
+
+    /// Starts synchronous decoding with the current format and attached dictionary.
+    pub fn begin_bufferless(&mut self) -> Result<()> {
+        if self.stream_active {
+            return Err(CodecError::WrongStage);
+        }
+        let dictionary = self.get_ddict();
+        self.decompress_begin_using_ddict(dictionary.as_ref());
+        Ok(())
+    }
+
+    pub fn next_src_size_to_decompress(&self) -> usize {
+        self.frame.expected
+    }
+
+    fn next_src_size_with_input(&self, available: usize) -> usize {
+        let expected = self.next_src_size_to_decompress();
+        if expected != 0
+            && matches!(
+                self.frame.stage,
+                DecodeStage::DecompressBlock | DecodeStage::DecompressLastBlock
+            )
+            && self.frame.block_type == Some(BlockType::Raw)
+        {
+            available.clamp(1, expected)
+        } else {
+            expected
+        }
+    }
+
+    pub fn next_input_type(&self) -> NextInputType {
+        match self.frame.stage {
+            DecodeStage::GetFrameHeaderSize | DecodeStage::DecodeFrameHeader => {
+                NextInputType::FrameHeader
+            }
+            DecodeStage::DecodeBlockHeader => NextInputType::BlockHeader,
+            DecodeStage::DecompressBlock => NextInputType::Block,
+            DecodeStage::DecompressLastBlock => NextInputType::LastBlock,
+            DecodeStage::CheckChecksum => NextInputType::Checksum,
+            DecodeStage::DecodeSkippableHeader | DecodeStage::SkipFrame => {
+                NextInputType::SkippableFrame
+            }
+        }
+    }
+
+    fn is_skip_frame(&self) -> bool {
+        matches!(self.frame.stage, DecodeStage::SkipFrame)
+    }
+
+    /// Synchronously decodes the next requested input segment. Raw block
+    /// payloads also accept nonempty fragments. For separate output segments,
+    /// use [`Self::decompress_continue_segmented`].
+    pub fn decompress_continue(
+        &mut self,
+        src: &[u8],
+        output: &mut StableOutput<'_>,
+    ) -> Result<usize> {
+        self.decompress_continue_segmented(src, output, None)
+    }
+
+    /// Continues into a separate output segment without copying match history.
+    /// Pass the preceding segment as `previous` when switching outputs, and
+    /// keep passing it while appending to the new segment. Older segments are
+    /// not used as history.
+    pub fn decompress_continue_segmented(
+        &mut self,
+        src: &[u8],
+        output: &mut StableOutput<'_>,
+        previous: Option<&StableOutput<'_>>,
+    ) -> Result<usize> {
+        if self.stream_active {
+            return Err(CodecError::WrongStage);
+        }
+        let written = self.decompress_continue_inner(
+            ContinueInput::Bytes(src),
+            &output.id,
+            output.buffer,
+            output.position,
+            previous,
+        )?;
+        output.position += written;
+        Ok(written)
+    }
+
+    fn decompress_continue_inner(
+        &mut self,
+        input: ContinueInput<'_>,
+        output_id: &Arc<()>,
+        output: &mut [u8],
+        position: usize,
+        previous: Option<&StableOutput<'_>>,
+    ) -> Result<usize> {
+        let size = match input {
+            ContinueInput::Bytes(bytes) => bytes.len(),
+            ContinueInput::Skipped(size) => size,
+        };
+        if size != self.next_src_size_with_input(size) {
+            return Err(CodecError::WrongSourceSize);
+        }
+        self.frame.compressed_size = self.frame.compressed_size.wrapping_add(size as u64);
+
+        if self.is_skip_frame() {
+            self.frame.expected = 0;
+            self.frame.stage = DecodeStage::GetFrameHeaderSize;
+            return Ok(0);
+        }
+        let ContinueInput::Bytes(src) = input else {
+            return Err(CodecError::WrongStage);
+        };
+        self.frame
+            .history
+            .check_continuity(output_id, position, output.len() - position);
+
+        match self.frame.stage {
+            DecodeStage::GetFrameHeaderSize => {
+                if self.options.format == FrameFormat::Standard && is_skippable_frame(src) {
+                    self.stream.header[..size].copy_from_slice(src);
+                    self.frame.expected = SKIPPABLE_HEADER_SIZE - size;
+                    self.frame.stage = DecodeStage::DecodeSkippableHeader;
+                } else {
+                    let header_size = frame_header_size_internal(src, self.options.format)?;
+                    self.stream.header[..size].copy_from_slice(src);
+                    self.frame.header_size = header_size;
+                    self.frame.expected = header_size - size;
+                    self.frame.stage = DecodeStage::DecodeFrameHeader;
+                }
+            }
+            DecodeStage::DecodeFrameHeader => {
+                let end = self.frame.header_size;
+                self.stream.header[end - size..end].copy_from_slice(src);
+                let header = self.stream.header;
+                self.decode_frame_header(&header[..end])?;
+                self.frame.expected = BLOCK_HEADER_SIZE;
+                self.frame.stage = DecodeStage::DecodeBlockHeader;
+            }
+            DecodeStage::DecodeSkippableHeader => {
+                self.stream.header[SKIPPABLE_HEADER_SIZE - size..SKIPPABLE_HEADER_SIZE]
+                    .copy_from_slice(src);
+                let mut reader = ByteReader::new(&self.stream.header[FRAME_MAGIC_SIZE..]);
+                self.frame.expected = u32::from_le_bytes(reader.read_array()?) as usize;
+                self.frame.stage = DecodeStage::SkipFrame;
+            }
+            DecodeStage::DecodeBlockHeader => {
+                let Some(FrameHeader::Standard {
+                    block_size_max,
+                    checksum,
+                    ..
+                }) = self.frame.header
+                else {
+                    return Err(CodecError::WrongStage);
+                };
+                let (block, payload_size) = block::compressed_block_size(src)?;
+                if payload_size > block_size_max {
+                    return Err(CodecError::CorruptionDetected);
+                }
+                self.frame.block_type = Some(block.block_type);
+                self.frame.rle_size = block.size as usize;
+                if payload_size != 0 {
+                    self.frame.expected = payload_size;
+                    self.frame.stage = if block.last {
+                        DecodeStage::DecompressLastBlock
+                    } else {
+                        DecodeStage::DecompressBlock
+                    };
+                } else {
+                    self.advance_after_block(block.last, checksum);
+                }
+            }
+            DecodeStage::DecompressBlock | DecodeStage::DecompressLastBlock => {
+                let Some(FrameHeader::Standard {
+                    block_size_max,
+                    content_size,
+                    checksum,
+                    ..
+                }) = self.frame.header
+                else {
+                    return Err(CodecError::WrongStage);
+                };
+                let (past, dst) = output.split_at_mut(position);
+                let decoded = match self.frame.block_type {
+                    Some(BlockType::Raw) => {
+                        let decoded = copy_raw_block(dst, src)?;
+                        self.frame.expected -= decoded;
+                        Ok(decoded)
+                    }
+                    Some(BlockType::Rle) => {
+                        self.frame.expected = 0;
+                        let byte = *src.first().ok_or(CodecError::WrongSourceSize)?;
+                        set_rle_block(dst, byte, self.frame.rle_size)
+                    }
+                    Some(BlockType::Compressed) => {
+                        let history = self.frame.history.clone();
+                        let output_bytes = |segment: &HistorySegment| {
+                            let HistoryBuffer::Output(id) = &segment.buffer else {
+                                return None;
+                            };
+                            if segment.bytes.is_empty() {
+                                return Some(&[][..]);
+                            }
+                            let bytes = if Arc::ptr_eq(id, output_id) {
+                                &*past
+                            } else {
+                                previous.filter(|out| Arc::ptr_eq(id, &out.id))?.written()
+                            };
+                            bytes.get(segment.bytes.clone())
+                        };
+                        let mut prefix = &[][..];
+                        let mut external = &[][..];
+                        if let Some(segment) = &history.prefix {
+                            if let Some(dictionary) = segment.dictionary_bytes() {
+                                external = dictionary;
+                            } else {
+                                prefix = output_bytes(segment)
+                                    .ok_or(CodecError::WrongDestinationBuffer)?;
+                            }
+                        }
+                        if let Some(segment) = &history.external {
+                            external = segment
+                                .dictionary_bytes()
+                                .or_else(|| output_bytes(segment))
+                                .ok_or(CodecError::WrongDestinationBuffer)?;
+                        }
+                        self.frame.expected = 0;
+                        let mut cold = self.frame.dictionary_is_cold;
+                        let decoded = block::decompress_block_internal(
+                            &mut self.frame,
+                            &block::BlockDecoders::default(),
+                            src,
+                            block::BlockOutput {
+                                external,
+                                prefix,
+                                destination: dst,
+                            },
+                            block_size_max,
+                            block::StreamingOperation::Streaming,
+                            &mut cold,
+                        );
+                        self.frame.dictionary_is_cold = cold;
+                        decoded
+                    }
+                    None => return Err(CodecError::CorruptionDetected),
+                }?;
+                if decoded > block_size_max {
+                    return Err(CodecError::CorruptionDetected);
+                }
+                self.frame.decoded_size += decoded as u64;
+                if let Some(hash) = &mut self.frame.checksum {
+                    hash.update(&dst[..decoded]);
+                }
+                self.frame
+                    .history
+                    .insert_block(output_id, position, decoded);
+                if self.frame.expected == 0 {
+                    let last = matches!(self.frame.stage, DecodeStage::DecompressLastBlock);
+                    if last && content_size.is_some_and(|size| size != self.frame.decoded_size) {
+                        return Err(CodecError::CorruptionDetected);
+                    }
+                    if last && !checksum {
+                        self.trace_end(self.frame.decoded_size, self.frame.compressed_size, true);
+                    }
+                    self.advance_after_block(last, checksum);
+                }
+                return Ok(decoded);
+            }
+            DecodeStage::CheckChecksum => {
+                let expected = u32::from_le_bytes(ByteReader::new(src).read_array()?);
+                if self
+                    .frame
+                    .checksum
+                    .as_ref()
+                    .is_some_and(|hash| hash.digest() as u32 != expected)
+                {
+                    return Err(CodecError::ChecksumMismatch);
+                }
+                self.trace_end(self.frame.decoded_size, self.frame.compressed_size, true);
+                self.frame.expected = 0;
+                self.frame.stage = DecodeStage::GetFrameHeaderSize;
+            }
+            DecodeStage::SkipFrame => return Err(CodecError::WrongStage),
+        }
+        Ok(0)
+    }
+
+    fn advance_after_block(&mut self, last: bool, checksum: bool) {
+        (self.frame.stage, self.frame.expected) = match (last, checksum) {
+            (false, _) => (DecodeStage::DecodeBlockHeader, BLOCK_HEADER_SIZE),
+            (true, true) => (DecodeStage::CheckChecksum, FRAME_CHECKSUM_SIZE),
+            (true, false) => (DecodeStage::GetFrameHeaderSize, 0),
+        };
     }
 
     /// Stops at one fully drained frame. Pass unread bytes to the next call;
     /// FrameFinished is not end-of-input. Skippable frames produce no output.
+    /// With stable output enabled, use [`Self::decode_step_stable`] across calls.
     pub fn decode_step(
         &mut self,
-        _src: &[u8],
-        _dst: &mut [u8],
+        src: &[u8],
+        dst: &mut [u8],
     ) -> Result<StreamProgress<DecodeStatus>> {
-        todo!()
+        let (mut consumed, mut produced) = (0, 0);
+        let status = self.decode_step_simple_args(src, &mut consumed, dst, &mut produced)?;
+        Ok(StreamProgress {
+            consumed,
+            produced,
+            status,
+        })
+    }
+
+    /// Performs one buffered streaming step using cursors into the original buffers.
+    /// With stable output enabled, use [`Self::decode_step_stable_simple_args`].
+    pub fn decode_step_simple_args(
+        &mut self,
+        src: &[u8],
+        src_pos: &mut usize,
+        dst: &mut [u8],
+        dst_pos: &mut usize,
+    ) -> Result<DecodeStatus> {
+        self.decompress_stream(src, src_pos, dst, dst_pos, None)
+    }
+
+    /// Reuses the same destination and cursor in stable-output mode.
+    pub fn decode_step_stable(
+        &mut self,
+        src: &[u8],
+        output: &mut StableOutput<'_>,
+    ) -> Result<StreamProgress<DecodeStatus>> {
+        let start = output.position;
+        let (mut consumed, mut position) = (0, start);
+        let status =
+            self.decode_step_stable_simple_args(src, &mut consumed, output, &mut position)?;
+        Ok(StreamProgress {
+            consumed,
+            produced: position - start,
+            status,
+        })
+    }
+
+    /// Performs one streaming step with explicit cursors and a retained
+    /// destination owner. The supplied output cursor must match the preceding
+    /// call's cursor while a stable-output frame is in progress.
+    pub fn decode_step_stable_simple_args(
+        &mut self,
+        src: &[u8],
+        src_pos: &mut usize,
+        output: &mut StableOutput<'_>,
+        dst_pos: &mut usize,
+    ) -> Result<DecodeStatus> {
+        let start = *dst_pos;
+        let status = self.decompress_stream(src, src_pos, output.buffer, dst_pos, Some(&output.id));
+        if status.is_ok() || *dst_pos != start {
+            output.position = *dst_pos;
+        }
+        status
+    }
+
+    fn decompress_stream(
+        &mut self,
+        src: &[u8],
+        src_pos: &mut usize,
+        dst: &mut [u8],
+        dst_pos: &mut usize,
+        output_id: Option<&Arc<()>>,
+    ) -> Result<DecodeStatus> {
+        let (input_start, output_start) = (*src_pos, *dst_pos);
+        if input_start > src.len() {
+            return Err(CodecError::WrongSourceSize);
+        }
+        if output_start > dst.len() {
+            return Err(CodecError::DestinationTooSmall);
+        }
+        let stable = self.additional_parameters.stable_output;
+        if stable {
+            let id = output_id.ok_or(CodecError::WrongDestinationBuffer)?;
+            let cursor = StableOutputCursor {
+                buffer_id: Arc::clone(id),
+                position: output_start,
+                size: dst.len(),
+            };
+            if self.stream_active {
+                let expected = self
+                    .stream
+                    .expected_output
+                    .as_ref()
+                    .ok_or(CodecError::WrongDestinationBuffer)?;
+                self.check_out_buffer(expected, &cursor)?;
+            } else {
+                self.stream.expected_output = Some(cursor);
+            }
+        }
+
+        let format = self.options.format;
+        if matches!(self.stream.stage, StreamStage::Init) {
+            self.stream_active = true;
+            self.stream.stage = StreamStage::LoadHeader;
+            self.stream.header_loaded = 0;
+            self.stream.input.clear();
+            self.stream.skipped_input = 0;
+            self.stream.pending_output = 0..0;
+            self.stream.hostage_byte = false;
+        }
+        let mut ip = input_start;
+        let mut op = output_start;
+        let header_started_here = self.stream.header_loaded == 0;
+
+        loop {
+            match self.stream.stage {
+                StreamStage::Init => return Err(CodecError::WrongStage),
+                StreamStage::LoadHeader => {
+                    let loaded = self.stream.header_loaded;
+                    let probe = self
+                        .frame
+                        .probe_header(&self.stream.header[..loaded], format);
+                    self.select_frame_ddict(self.frame.header_dictionary_id);
+                    let header = match probe {
+                        Ok(HeaderProbe::Complete(header)) => header,
+                        Ok(HeaderProbe::NeedMore { required }) => {
+                            let copied = (required - loaded).min(src.len() - ip);
+                            self.stream.header[loaded..loaded + copied]
+                                .copy_from_slice(&src[ip..ip + copied]);
+                            self.stream.header_loaded += copied;
+                            ip += copied;
+                            if self.stream.header_loaded < required {
+                                *src_pos = ip;
+                                self.frame.probe_header(
+                                    &self.stream.header[..self.stream.header_loaded],
+                                    format,
+                                )?;
+                                return Ok(DecodeStatus::InProgress {
+                                    next_input_hint: required
+                                        .max(starting_input_length(format) + 1)
+                                        - self.stream.header_loaded
+                                        + BLOCK_HEADER_SIZE,
+                                });
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            let version = (format == FrameFormat::Standard)
+                                .then(|| zstd_legacy::detect_version(&src[input_start..]))
+                                .flatten()
+                                .ok_or(error)?;
+                            let dictionary = self.get_ddict();
+                            if self.fixed_workspace.is_some() {
+                                return Err(CodecError::AllocationFailed);
+                            }
+                            let bytes = dictionary.as_deref().map(DecompressionDictionary::content);
+                            // The legacy stream dispatcher deliberately ignores dictionary-init
+                            // errors; the decoder continues with the state left by that version.
+                            if let Some(legacy) = &mut self._legacy {
+                                legacy.reset_compat(version, bytes)?;
+                            } else {
+                                let (legacy, _) =
+                                    zstd_legacy::LegacyDecoder::new_compat(version, bytes)?;
+                                self._legacy = Some(legacy);
+                            }
+                            ip = input_start;
+                            self.stream.stage = StreamStage::Legacy;
+                            continue;
+                        }
+                    };
+                    if let FrameHeader::Standard {
+                        content_size: Some(size),
+                        ..
+                    } = header
+                    {
+                        if size <= (dst.len() - op) as u64 {
+                            if header_started_here {
+                                if let Ok(extent) =
+                                    frame_compressed_size_advanced(&src[input_start..], format)
+                                {
+                                    let dictionary = self.get_ddict();
+                                    let frame_end = input_start + extent;
+                                    op += self.decompress_using_ddict(
+                                        &src[input_start..frame_end],
+                                        &mut dst[op..],
+                                        dictionary,
+                                    )?;
+                                    ip = frame_end;
+                                    self.frame.expected = 0;
+                                    break;
+                                }
+                            }
+                        } else if stable {
+                            return Err(CodecError::DestinationTooSmall);
+                        }
+                    }
+
+                    let dictionary = self.get_ddict();
+                    self.decompress_begin_using_ddict(dictionary.as_ref());
+                    self.prepare_stream_frame(header, loaded)?;
+                    self.stream.stage = StreamStage::Read;
+                }
+                StreamStage::Read => {
+                    let available = src.len() - ip;
+                    let needed = self.next_src_size_with_input(available);
+                    if needed == 0 {
+                        break;
+                    }
+                    if needed <= available {
+                        self.decompress_continue_stream(
+                            ContinueInput::Bytes(&src[ip..ip + needed]),
+                            dst,
+                            &mut op,
+                            output_id,
+                        )?;
+                        ip += needed;
+                    } else if available == 0 {
+                        break;
+                    } else {
+                        self.stream.stage = StreamStage::Load;
+                    }
+                }
+                StreamStage::Load => {
+                    let needed = self.next_src_size_to_decompress();
+                    if self.is_skip_frame() {
+                        let copied = (needed - self.stream.skipped_input).min(src.len() - ip);
+                        self.stream.skipped_input += copied;
+                        ip += copied;
+                        if self.stream.skipped_input != needed {
+                            break;
+                        }
+                        self.stream.skipped_input = 0;
+                        self.decompress_continue_stream(
+                            ContinueInput::Skipped(needed),
+                            dst,
+                            &mut op,
+                            output_id,
+                        )?;
+                    } else {
+                        let remaining = needed - self.stream.input.len();
+                        if needed > self.stream.input.capacity() {
+                            return Err(CodecError::CorruptionDetected);
+                        }
+                        let copied = remaining.min(src.len() - ip);
+                        self.stream.input.extend_from_slice(&src[ip..ip + copied]);
+                        ip += copied;
+                        if remaining != copied {
+                            break;
+                        }
+                        let mut input = std::mem::take(&mut self.stream.input);
+                        let result = self.decompress_continue_stream(
+                            ContinueInput::Bytes(&input),
+                            dst,
+                            &mut op,
+                            output_id,
+                        );
+                        input.clear();
+                        self.stream.input = input;
+                        result?;
+                    }
+                }
+                StreamStage::Flush => {
+                    let pending = &mut self.stream.pending_output;
+                    let flushed = pending.len().min(dst.len() - op);
+                    dst[op..op + flushed].copy_from_slice(
+                        &self.stream.output[pending.start..pending.start + flushed],
+                    );
+                    pending.start += flushed;
+                    op += flushed;
+                    if pending.start != pending.end {
+                        break;
+                    }
+                    self.retain_stream_history();
+                    self.stream.stage = StreamStage::Read;
+                }
+                StreamStage::Legacy => {
+                    let legacy = self
+                        ._legacy
+                        .as_mut()
+                        .ok_or(CodecError::MissingInitialization)?;
+                    let progress = legacy.decode_step(&src[ip..], &mut dst[op..])?;
+                    *src_pos = ip + progress.consumed;
+                    *dst_pos = op + progress.produced;
+                    // Legacy returns before the modern stream saves its output cursor.
+                    if progress.status == DecodeStatus::FrameFinished {
+                        self.stream.stage = StreamStage::Init;
+                        self.stream_active = false;
+                        self.frame.expected = 0;
+                    }
+                    return Ok(progress.status);
+                }
+            }
+        }
+
+        *src_pos = ip;
+        *dst_pos = op;
+        if let Some(expected) = &mut self.stream.expected_output {
+            expected.position = op;
+        }
+        if ip == input_start && op == output_start {
+            self.stream.no_forward_progress += 1;
+            if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX {
+                if op == dst.len() {
+                    return Err(CodecError::NoProgressDestinationFull);
+                }
+                if ip == src.len() {
+                    return Err(CodecError::NoProgressInputEmpty);
+                }
+            }
+        } else {
+            self.stream.no_forward_progress = 0;
+        }
+
+        let mut hint = self.next_src_size_to_decompress();
+        if hint == 0 {
+            if self.stream.pending_output.is_empty() {
+                if !self.stream.hostage_byte || ip < src.len() {
+                    *src_pos += usize::from(self.stream.hostage_byte);
+                    self.stream.stage = StreamStage::Init;
+                    self.stream_active = false;
+                    return Ok(DecodeStatus::FrameFinished);
+                }
+            } else if !self.stream.hostage_byte {
+                // Leave the last input byte with the caller until all output has drained.
+                *src_pos -= 1;
+                self.stream.hostage_byte = true;
+            }
+            hint = 1;
+        } else {
+            hint += BLOCK_HEADER_SIZE * usize::from(self.next_input_type() == NextInputType::Block);
+            hint -= self.stream.input.len() + self.stream.skipped_input;
+        }
+        Ok(DecodeStatus::InProgress {
+            next_input_hint: hint,
+        })
+    }
+
+    fn prepare_stream_frame(&mut self, header: FrameHeader, header_size: usize) -> Result<()> {
+        let (window_size, content_size, block_size_max) = match header {
+            FrameHeader::Standard { .. } => {
+                let bytes = self.stream.header;
+                self.decode_frame_header(&bytes[..header_size])?;
+                let Some(FrameHeader::Standard {
+                    window_size,
+                    content_size,
+                    block_size_max,
+                    ..
+                }) = &mut self.frame.header
+                else {
+                    return Err(CodecError::WrongStage);
+                };
+                *window_size = (*window_size).max(1 << MIN_WINDOW_LOG);
+                if let Some(limit) = self.additional_parameters.max_block_size {
+                    *block_size_max = (*block_size_max).min(limit);
+                }
+                self.frame.stage = DecodeStage::DecodeBlockHeader;
+                self.frame.expected = BLOCK_HEADER_SIZE;
+                (*window_size, *content_size, *block_size_max)
+            }
+            FrameHeader::Skippable { payload_size, .. } => {
+                self.frame.header = Some(header);
+                self.frame.stage = DecodeStage::SkipFrame;
+                self.frame.expected = payload_size as usize;
+                (1 << MIN_WINDOW_LOG, Some(u64::from(payload_size)), 0)
+            }
+        };
+        if window_size
+            > self
+                .options
+                .max_window_size
+                .unwrap_or(DEFAULT_WINDOW_SIZE_LIMIT) as u64
+        {
+            return Err(CodecError::WindowTooLarge);
+        }
+        let input_size = block_size_max.max(FRAME_CHECKSUM_SIZE);
+        let output_size = if self.additional_parameters.stable_output {
+            0
+        } else {
+            decoding_buffer_size_internal(window_size, content_size, block_size_max)?
+        };
+        let current = (self.stream.input.capacity(), self.stream.output.len());
+        update_oversized_duration(
+            &mut self.stream.oversized_duration,
+            current,
+            (input_size, output_size),
+        );
+        if current.0 < input_size
+            || current.1 < output_size
+            || is_oversized_too_long(self.stream.oversized_duration)
+        {
+            self.check_stream_workspace(input_size, output_size)?;
+            let mut input = Vec::new();
+            input.try_reserve_exact(input_size)?;
+            let mut output = Vec::new();
+            output.try_reserve_exact(output_size)?;
+            output.resize(output_size, 0);
+            self.stream.input = input;
+            self.stream.output = output;
+        }
+        Ok(())
+    }
+
+    fn decompress_continue_stream(
+        &mut self,
+        input: ContinueInput<'_>,
+        dst: &mut [u8],
+        position: &mut usize,
+        output_id: Option<&Arc<()>>,
+    ) -> Result<()> {
+        if self.additional_parameters.stable_output {
+            let id = output_id.ok_or(CodecError::WrongDestinationBuffer)?;
+            *position += self.decompress_continue_inner(input, id, dst, *position, None)?;
+            self.stream.stage = StreamStage::Read;
+        } else {
+            let start = self.stream.pending_output.start;
+            let id = Arc::clone(&self.stream.output_id);
+            let mut output = std::mem::take(&mut self.stream.output);
+            let result = self.decompress_continue_inner(input, &id, &mut output, start, None);
+            self.stream.output = output;
+            let written = result?;
+            self.stream.pending_output.end = start + written;
+            self.stream.stage = if written == 0 {
+                StreamStage::Read
+            } else {
+                StreamStage::Flush
+            };
+        }
+        Ok(())
+    }
+
+    fn retain_stream_history(&mut self) {
+        let Some(FrameHeader::Standard {
+            content_size,
+            window_size,
+            block_size_max,
+            ..
+        }) = self.frame.header
+        else {
+            return;
+        };
+        let end = self.stream.pending_output.end;
+        let capacity = self.stream.output.len();
+        if content_size.is_none_or(|size| (capacity as u64) < size)
+            && capacity - end < block_size_max
+        {
+            // Compact the live window so input history and the next output remain disjoint.
+            let retained = end.min(window_size as usize);
+            self.stream.output.copy_within(end - retained..end, 0);
+            self.frame.history.external = None;
+            if let Some(prefix) = &mut self.frame.history.prefix {
+                prefix.bytes = 0..retained;
+            }
+            self.stream.pending_output = retained..retained;
+        }
     }
 }
 
@@ -1091,6 +2571,669 @@ fn is_oversized_too_long(duration: usize) -> bool {
 mod decompress_internal_tests {
     use super::*;
     use crate::dictionary;
+
+    #[test]
+    fn frame_size_queries_distinguish_known_unknown_and_skipped_data() {
+        let known = b"\x28\xb5\x2f\xfd\x20\x03\x19\0\0abc";
+        let skip = b"\x5d\x2a\x4d\x18\x02\0\0\0xx";
+        let unknown = b"\x28\xb5\x2f\xfd\0\0\x13\0\0!";
+        let mut frames = [known.as_slice(), skip, known].concat();
+        assert_eq!(decompressed_size(&frames), Ok(Some(6)));
+        assert_eq!(get_decompressed_size(&frames), 3);
+
+        frames.extend_from_slice(unknown);
+        assert_eq!(decompressed_size(&frames), Ok(None));
+        assert_eq!(decompress_bound(&frames), Ok(1030));
+        assert_eq!(decompression_margin(&frames), Ok(1024 + 3 * 9 + skip.len()));
+        assert_eq!(decompressed_size(&unknown[..6]), Ok(None));
+        assert_eq!(get_decompressed_size(&known[..5]), 0);
+
+        frames.pop();
+        assert!(decompress_bound(&frames).is_err());
+        assert_eq!(
+            decompression_margin(&frames),
+            Err(CodecError::CorruptionDetected)
+        );
+        assert_eq!(
+            decompressed_size(&skip[..9]),
+            Err(CodecError::WrongSourceSize)
+        );
+
+        let mut oversized = b"\x28\xb5\x2f\xfd\xe0".to_vec();
+        oversized.extend_from_slice(&(u64::MAX - 2).to_le_bytes());
+        oversized.extend_from_slice(b"\x01\0\0"); // A scan does not decode the block.
+        oversized.extend_from_slice(known);
+        assert_eq!(
+            decompressed_size(&oversized),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(decompress_bound(&oversized), Ok(0));
+    }
+
+    fn mixed_frame_with_checksum() -> Vec<u8> {
+        let mut frame = vec![
+            0x28, 0xB5, 0x2F, 0xFD, 0x24, 9, // Single segment with checksum.
+            0x20, 0, 0, b'a', b'b', b'c', b'd', // Four raw history bytes.
+            0x3C, 0, 0, 0, 1, 0x54, 0, 0, 0, 1, // Repeat offset 4, match length 3.
+            0x13, 0, 0, b'!', // Last block: two RLE bytes.
+        ];
+        frame.extend_from_slice(&(xxh64(b"abcdabc!!", 0) as u32).to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn streaming_mixes_block_types_across_single_byte_inputs_and_outputs() {
+        let frame = mixed_frame_with_checksum();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let (mut consumed, mut restored) = (0, Vec::new());
+        for _ in 0..frame.len() * 2 {
+            let mut out = [0];
+            let end = (consumed + 1).min(frame.len());
+            let progress = decoder
+                .decode_step(&frame[consumed..end], &mut out)
+                .unwrap();
+            consumed += progress.consumed;
+            restored.extend_from_slice(&out[..progress.produced]);
+            if progress.status == DecodeStatus::FrameFinished {
+                assert_eq!(consumed, frame.len());
+                assert_eq!(restored, b"abcdabc!!");
+                return;
+            }
+        }
+        panic!("fragmented frame did not finish");
+    }
+
+    #[test]
+    fn simple_args_holds_last_byte_until_flush_and_leaves_following_frame_unread() {
+        let skip = b"\x5d\x2a\x4d\x18\x02\0\0\0xx";
+        let src = [
+            b"unused".as_slice(),
+            b"\x28\xb5\x2f\xfd\x20\x03\x19\0\0abc",
+            skip,
+        ]
+        .concat();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let (mut ip, mut op) = (6, 1);
+        let mut dst = [b'!'; 5];
+        let pending = Ok(DecodeStatus::InProgress { next_input_hint: 1 });
+        assert_eq!(
+            decoder.decode_step_simple_args(&src, &mut ip, &mut dst[..2], &mut op),
+            pending
+        );
+        assert_eq!((ip, op), (17, 2));
+        assert_eq!(
+            decoder.decode_step_simple_args(&src[..ip], &mut ip, &mut dst, &mut op),
+            pending
+        );
+        assert_eq!((ip, op), (17, 4));
+        assert_eq!(
+            decoder.decode_step_simple_args(&src, &mut ip, &mut dst, &mut op),
+            Ok(DecodeStatus::FrameFinished)
+        );
+        assert_eq!((ip, op, &dst), (18, 4, b"!abc!"));
+
+        assert_eq!(get_dict_id_from_frame(skip), 13);
+        assert_eq!(get_dict_id_from_frame(&skip[..7]), 0);
+        let partial = decoder
+            .decode_step(&src[ip..src.len() - 1], &mut [])
+            .unwrap();
+        assert_eq!(partial.consumed, skip.len() - 1);
+        assert_eq!(get_dict_id_from_frame(b"\x28\xb5\x2f\xfd\x21\x07\x08"), 7);
+        let final_step = decoder.decode_step(&src[src.len() - 1..], &mut []).unwrap();
+        assert_eq!(
+            (final_step.consumed, final_step.produced, final_step.status),
+            (1, 0, DecodeStatus::FrameFinished)
+        );
+    }
+
+    #[test]
+    fn streaming_retains_match_history_after_its_buffer_wraps() {
+        let mut frame = b"\x28\xb5\x2f\xfd\0\0".to_vec();
+        let mut expected = Vec::new();
+        for byte in [b'a', b'b', b'c'] {
+            frame.extend_from_slice(&[0, 0x20, 0]);
+            frame.extend(std::iter::repeat_n(byte, 1024));
+            expected.extend(std::iter::repeat_n(byte, 1024));
+        }
+        frame.extend_from_slice(b"\x3d\0\0\0\x01\x54\0\0\0\x01");
+        expected.extend_from_slice(b"ccc");
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut out = vec![0; expected.len()];
+        assert_eq!(
+            decoder.decode_step(&frame, &mut out),
+            Ok(StreamProgress {
+                consumed: frame.len(),
+                produced: out.len(),
+                status: DecodeStatus::FrameFinished
+            })
+        );
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn synchronous_decode_accepts_partial_raw_blocks_but_requires_exact_metadata() {
+        let frame = b"\x28\xb5\x2f\xfd\x20\x03\x19\0\0abc";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut storage = [0; 3];
+        let mut out = StableOutput::new(&mut storage);
+        assert_eq!(decoder.next_src_size_to_decompress(), 5);
+        assert_eq!(
+            decoder.decompress_continue(&frame[..4], &mut out),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(decoder.decompress_continue(&frame[..5], &mut out), Ok(0));
+        assert_eq!(decoder.next_input_type(), NextInputType::FrameHeader);
+        assert_eq!(decoder.decompress_continue(&frame[5..6], &mut out), Ok(0));
+        assert_eq!(decoder.next_input_type(), NextInputType::BlockHeader);
+        assert_eq!(decoder.decompress_continue(&frame[6..9], &mut out), Ok(0));
+        assert_eq!(decoder.next_input_type(), NextInputType::LastBlock);
+        assert_eq!(decoder.decompress_continue(&frame[9..10], &mut out), Ok(1));
+        assert_eq!(decoder.next_src_size_to_decompress(), 2);
+        assert_eq!(decoder.decompress_continue(&frame[10..], &mut out), Ok(2));
+        assert_eq!(decoder.next_src_size_to_decompress(), 0);
+        assert_eq!(out.written(), b"abc");
+    }
+
+    #[test]
+    fn synchronous_decode_skips_exactly_the_advertised_payload() {
+        let frame = b"\x5d\x2a\x4d\x18\x03\0\0\0xyz";
+        assert_eq!(get_dict_id_from_frame(frame), 13);
+        assert_eq!(get_dict_id_from_frame(&frame[..7]), 0);
+        assert_eq!(frame_compressed_size(frame), Ok(frame.len()));
+
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut storage = [0; 3];
+        let mut out = StableOutput::new(&mut storage);
+        assert_eq!(decoder.decompress_continue(&frame[..5], &mut out), Ok(0));
+        assert_eq!(decoder.next_input_type(), NextInputType::SkippableFrame);
+        assert_eq!(decoder.decompress_continue(&frame[5..8], &mut out), Ok(0));
+        assert_eq!(decoder.next_src_size_to_decompress(), 3);
+        assert_eq!(
+            decoder.decompress_continue(&frame[8..10], &mut out),
+            Err(CodecError::WrongSourceSize)
+        );
+        assert_eq!(decoder.decompress_continue(&frame[8..], &mut out), Ok(0));
+        assert_eq!(decoder.next_src_size_to_decompress(), 0);
+        assert!(out.written().is_empty());
+    }
+
+    #[test]
+    fn synchronous_decode_matches_across_output_segments() {
+        let mut frame = vec![
+            0x28, 0xB5, 0x2F, 0xFD, 0x24, 9, // Single segment with checksum.
+            0x20, 0, 0, b'a', b'b', b'c', b'd', // First segment.
+            0x08, 0, 0, b'e', // Raw prefix in the second segment.
+            0x3D, 0, 0, 0, 1, 0x54, 0, 0, 1, 1, // Offset 4 and length 4: "bcde".
+        ];
+        frame.extend_from_slice(&(xxh64(b"abcdebcde", 0) as u32).to_le_bytes());
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let (mut first, mut second) = ([0; 9], [0; 5]);
+        let mut first = StableOutput::new(&mut first);
+        let mut second = StableOutput::new(&mut second);
+
+        for header in [&frame[..5], &frame[5..6], &frame[6..9]] {
+            assert_eq!(decoder.decompress_continue(header, &mut first), Ok(0));
+        }
+        assert_eq!(
+            decoder.decompress_continue(&frame[9..13], &mut first),
+            Ok(4)
+        );
+        for (src, written) in [
+            (&frame[13..16], 0),
+            (&frame[16..17], 1),
+            (&frame[17..20], 0),
+            (&frame[20..27], 4),
+            (&frame[27..], 0),
+        ] {
+            assert_eq!(
+                decoder.decompress_continue_segmented(src, &mut second, Some(&first)),
+                Ok(written)
+            );
+        }
+        assert_eq!(decoder.next_src_size_to_decompress(), 0);
+        assert_eq!(first.written(), b"abcd");
+        assert_eq!(second.written(), b"ebcde");
+    }
+
+    #[test]
+    fn stable_simple_args_reuses_the_output_owner_and_updates_both_cursors() {
+        let frame = mixed_frame_with_checksum();
+        let src = [b"unused".as_slice(), &frame, b"trailing"].concat();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        decoder
+            .set_parameter(DecoderParameter::StableOutput, 1)
+            .unwrap();
+        let mut storage = [b'!'; 10];
+        let mut out = StableOutput::new(&mut storage);
+        let (mut ip, mut op) = (6, 1);
+        assert!(matches!(
+            decoder.decode_step_stable_simple_args(&src[..12], &mut ip, &mut out, &mut op),
+            Ok(DecodeStatus::InProgress { .. })
+        ));
+        assert_eq!((ip, op), (12, 1));
+        assert!(matches!(
+            decoder.decode_step_stable_simple_args(&src[..19], &mut ip, &mut out, &mut op),
+            Ok(DecodeStatus::InProgress { .. })
+        ));
+        assert_eq!((ip, op), (19, 5));
+
+        let mut other = [0; 10];
+        let mut other = StableOutput::new(&mut other);
+        assert_eq!(
+            decoder.decode_step_stable_simple_args(&src, &mut ip, &mut other, &mut op),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+        let mut wrong_op = op - 1;
+        assert_eq!(
+            decoder.decode_step_stable_simple_args(&src, &mut ip, &mut out, &mut wrong_op),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+        assert_eq!((ip, wrong_op, out.written()), (19, 4, &b"!abcd"[..]));
+        assert_eq!(
+            decoder.decode_step_stable_simple_args(&src, &mut ip, &mut out, &mut op),
+            Ok(DecodeStatus::FrameFinished)
+        );
+        assert_eq!((ip, op), (6 + frame.len(), 10));
+        assert_eq!(out.written(), b"!abcdabc!!");
+    }
+
+    #[test]
+    fn streaming_enforces_stable_output_and_session_dictionary_lifetime() {
+        let (dict, _) = formatted_dictionary(7);
+        let frame = b"\x28\xb5\x2f\xfd\x21\x07\x08\x3d\0\0\0\x01\x54\0\0\x05\x01";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        decoder
+            .set_parameter(DecoderParameter::StableOutput, 1)
+            .unwrap();
+        decoder
+            .set_prefix(dict.into(), DictionaryContentType::Full)
+            .unwrap();
+        let mut storage = [0; 8];
+        let mut out = StableOutput::new(&mut storage);
+        let mut other = [0; 8];
+        assert_eq!(
+            decoder
+                .decode_step_stable(&frame[..6], &mut out)
+                .unwrap()
+                .consumed,
+            6
+        );
+        assert_eq!(
+            decoder.reset(ResetDirective::Parameters),
+            Err(CodecError::WrongStage)
+        );
+        assert_eq!(
+            decoder.decode_step(&frame[6..], &mut other),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+        assert_eq!(
+            decoder
+                .decode_step_stable(&frame[6..], &mut out)
+                .unwrap()
+                .status,
+            DecodeStatus::FrameFinished
+        );
+        assert_eq!(out.written(), b"efghefgh");
+        assert_eq!(decoder.reset_stream(), Ok(5));
+        assert_eq!(
+            decoder.decompress(frame, &mut other),
+            Err(CodecError::WrongDictionary)
+        );
+    }
+
+    #[test]
+    fn streaming_selects_the_zero_id_dictionary_at_an_incomplete_header_probe() {
+        let (dict, _) = formatted_dictionary(7);
+        let frame = b"\x28\xb5\x2f\xfd\x21\x07\x08\x3d\0\0\0\x01\x54\0\0\x05\x01";
+        let mut decoder = Decoder::new(DecoderOptions {
+            multiple_dictionaries: true,
+            ..DecoderOptions::default()
+        })
+        .unwrap();
+        let mut out = [0; 8];
+        decoder
+            .load_dictionary_copy(&dict, DictionaryContentType::Full)
+            .unwrap();
+        assert_eq!(
+            decoder.decode_step(frame, &mut out).unwrap().status,
+            DecodeStatus::FrameFinished
+        );
+        assert_eq!(&out, b"efghefgh");
+
+        let zero = DecompressionDictionary::from_slice(b"raw history", DictionaryContentType::Raw)
+            .unwrap();
+        decoder.set_dictionary(Some(Arc::new(zero))).unwrap();
+        decoder
+            .load_dictionary_copy(&dict, DictionaryContentType::Full)
+            .unwrap();
+        assert_eq!(
+            decoder.decode_step(&frame[..4], &mut out).unwrap().consumed,
+            4
+        );
+        assert!(decoder.local_dictionary.is_some());
+        assert_eq!(
+            decoder
+                .decode_step(&frame[4..5], &mut out)
+                .unwrap()
+                .consumed,
+            1
+        );
+        assert!(decoder.local_dictionary.is_none());
+        assert_eq!(
+            decoder.decode_step(&frame[5..], &mut out),
+            Err(CodecError::WrongDictionary)
+        );
+    }
+
+    #[test]
+    fn fragmented_legacy_stream_does_not_save_the_advanced_stable_cursor() {
+        let legacy = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        decoder
+            .set_parameter(DecoderParameter::StableOutput, 1)
+            .unwrap();
+        let mut storage = [0; 2];
+        let mut out = StableOutput::new(&mut storage);
+        let progress = decoder.decode_step_stable(&legacy[..10], &mut out).unwrap();
+        assert!(matches!(progress.status, DecodeStatus::InProgress { .. }));
+        assert_eq!((progress.consumed, progress.produced), (10, 1));
+        assert_eq!(out.written(), b"Z");
+        assert_eq!(
+            decoder.decode_step_stable(&legacy[10..], &mut out),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+    }
+
+    #[test]
+    fn streaming_dispatches_legacy_then_restarts_with_modern_input() {
+        let legacy = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let modern = b"\x28\xb5\x2f\xfd\x20\x01\x09\0\0M";
+        let frames = [legacy.as_slice(), modern].concat();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut out = [0; 2];
+        let progress = decoder.decode_step(&frames, &mut out[..1]).unwrap();
+        assert_eq!(progress.status, DecodeStatus::FrameFinished);
+        assert_eq!(progress.consumed, legacy.len());
+        let progress = decoder
+            .decode_step(&frames[progress.consumed..], &mut out[1..])
+            .unwrap();
+        assert_eq!(progress.status, DecodeStatus::FrameFinished);
+        assert_eq!(progress.consumed, modern.len());
+        assert_eq!(&out, b"ZM");
+        out.fill(0);
+        assert_eq!(decompress(&frames, &mut out), Ok(2));
+        assert_eq!(&out, b"ZM");
+    }
+
+    #[test]
+    fn frame_decode_preserves_history_and_checks_each_frame_trailer() {
+        let mut frame = mixed_frame_with_checksum();
+        let expected = b"abcdabc!!";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut output = [0; 9];
+        assert_eq!(
+            decoder.decompress_using_dict(&frame, &mut output, None),
+            Ok(9)
+        );
+        assert_eq!(&output, expected);
+        assert_eq!(
+            decoder.decompress_using_dict(&frame, &mut output[..8], None),
+            Err(CodecError::DestinationTooSmall)
+        );
+
+        let mut extra = frame.clone();
+        extra.extend_from_slice(b"trailing junk");
+        assert_eq!(
+            decoder.decompress_using_dict(&extra, &mut output, None),
+            Err(CodecError::WrongSourceSize)
+        );
+        let last = frame.len() - 1;
+        frame[last] ^= 1;
+        assert_eq!(
+            decoder.decompress_using_dict(&frame, &mut output, None),
+            Err(CodecError::ChecksumMismatch)
+        );
+        decoder
+            .set_parameter(DecoderParameter::IgnoreChecksum, 1)
+            .unwrap();
+        decoder.set_format(FrameFormat::Magicless).unwrap();
+        assert_eq!(
+            decoder.decompress_using_dict(&frame[4..], &mut output, None),
+            Ok(9)
+        );
+        assert_eq!(
+            decoder.decompress_using_dict(&frame[4..last], &mut output, None),
+            Err(CodecError::ChecksumMismatch)
+        );
+        frame[5] = 8;
+        assert_eq!(
+            decoder.decompress_using_dict(&frame[4..], &mut output, None),
+            Err(CodecError::CorruptionDetected)
+        );
+    }
+
+    #[test]
+    fn in_place_decode_uses_the_margin_for_concatenated_frames() {
+        let frame = mixed_frame_with_checksum();
+        let skip = b"\x50\x2a\x4d\x18\x01\0\0\0!";
+        let frames = [frame.as_slice(), skip, &frame].concat();
+        let expected = b"abcdabc!!abcdabc!!";
+        let start = 3;
+        let end = start + expected.len() + decompression_margin(&frames).unwrap();
+        let input = end - frames.len()..end;
+        assert!(input.start < start + expected.len());
+
+        let mut storage = vec![0xFF; end + 1];
+        storage[input.clone()].copy_from_slice(&frames);
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, input.clone(), start..end),
+            Ok(expected.len())
+        );
+        assert_eq!(&storage[start..start + expected.len()], expected);
+        assert_eq!(&storage[..start], &[0xFF; 3]);
+        assert_eq!(storage[end], 0xFF);
+
+        storage[input.clone()].copy_from_slice(&frames);
+        storage[end - 1] ^= 1;
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, input, start..end),
+            Err(CodecError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn in_place_raw_copy_can_overlap_only_the_current_payload() {
+        let raw = b"\x28\xb5\x2f\xfd\x20\x03\x19\0\0abc";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        for output in [8..11, 10..13] {
+            let mut storage = [0; 13];
+            storage[..raw.len()].copy_from_slice(raw);
+            assert_eq!(
+                decoder.decompress_in_place(&mut storage, 0..raw.len(), output.clone()),
+                Ok(3)
+            );
+            assert_eq!(&storage[output], b"abc");
+        }
+
+        let frames = [raw.as_slice(), raw].concat();
+        let mut storage = frames.clone();
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, 0..frames.len(), 10..16),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert_eq!(storage, frames);
+    }
+
+    #[test]
+    fn in_place_nonraw_writes_stop_before_unread_payloads() {
+        let rle = b"\x28\xb5\x2f\xfd\x20\x04\x23\0\0!";
+        let compressed = b"\x28\xb5\x2f\xfd\x20\x0a\x45\0\0\x08y\x01\x54\x01\0\x06\x01";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        for (frame, expected) in [
+            (rle.as_slice(), b"!!!!".as_slice()),
+            (compressed.as_slice(), b"yyyyyyyyyy".as_slice()),
+        ] {
+            let end = frame.len() + expected.len();
+            let mut storage = vec![0; end];
+            storage[..frame.len()].copy_from_slice(frame);
+            assert_eq!(
+                decoder.decompress_in_place(&mut storage, 0..frame.len(), frame.len()..end),
+                Ok(expected.len())
+            );
+            assert_eq!(&storage[frame.len()..], expected);
+
+            assert_eq!(
+                decoder.decompress_in_place(&mut storage, 0..frame.len(), 8..end),
+                Err(CodecError::DestinationTooSmall)
+            );
+            assert_eq!(&storage[9..frame.len()], &frame[9..]);
+        }
+    }
+
+    #[test]
+    fn in_place_stored_blocks_can_overwrite_ignored_checksums_but_not_following_frames() {
+        let raw = b"\x28\xb5\x2f\xfd\x24\x03\x19\0\0abc\0\0\0\0";
+        let rle = b"\x28\xb5\x2f\xfd\x24\x04\x23\0\0!\0\0\0\0";
+        let next = b"\x50\x2a\x4d\x18\0\0\0\0";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+
+        for (frame, start, expected) in [(raw.as_slice(), 10, &b"abc"[..]), (rle, 10, b"!!!!")] {
+            let frames = [frame, next].concat();
+            let output = start..start + expected.len();
+            let mut storage = frames.clone();
+            decoder
+                .set_parameter(DecoderParameter::IgnoreChecksum, 0)
+                .unwrap();
+            assert_eq!(
+                decoder.decompress_in_place(&mut storage, 0..frames.len(), output.clone()),
+                Err(CodecError::DestinationTooSmall)
+            );
+            decoder
+                .set_parameter(DecoderParameter::IgnoreChecksum, 1)
+                .unwrap();
+            assert_eq!(
+                decoder.decompress_in_place(&mut storage, 0..frames.len(), output.clone()),
+                Ok(expected.len())
+            );
+            assert_eq!(&storage[output.clone()], expected);
+
+            storage.copy_from_slice(&frames);
+            let start = frame.len() - 1;
+            assert_eq!(
+                decoder.decompress_in_place(
+                    &mut storage,
+                    0..frames.len(),
+                    start..start + expected.len(),
+                ),
+                Err(CodecError::DestinationTooSmall)
+            );
+            assert_eq!(storage, frames);
+
+            for missing in 1..FRAME_CHECKSUM_SIZE {
+                let mut storage = frame.to_vec();
+                assert_eq!(
+                    decoder.decompress_in_place(
+                        &mut storage,
+                        0..frame.len() - missing,
+                        output.clone(),
+                    ),
+                    Err(CodecError::ChecksumMismatch)
+                );
+                assert_eq!(&storage[output.clone()], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_decode_rejects_invalid_buffer_ranges() {
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut storage = [0; 4];
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, 0..5, 0..4),
+            Err(CodecError::WrongSourceBuffer)
+        );
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, 0..4, 0..5),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+    }
+
+    #[test]
+    fn multi_frame_decode_dispatches_legacy_and_skips_payloads() {
+        let v05 = b"\x25\xb5\x2f\xfd\0\x40\0\x01X\xc0\0\0";
+        let v06 = b"\x26\xb5\x2f\xfd\x40\x01\x40\0\x01Y\xc0\0\0";
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let skip = b"\x50\x2a\x4d\x18\x01\0\0\0!";
+        let modern = b"\x28\xb5\x2f\xfd\x20\x01\x09\0\0M";
+        let frames = [v05.as_slice(), skip, v06, modern, v07].concat();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut output = [0; 4];
+        assert_eq!(
+            decoder.decompress_using_dict(&frames, &mut output, None),
+            Ok(4)
+        );
+        assert_eq!(&output, b"XYMZ");
+
+        let mut fixed =
+            Decoder::with_workspace_limit(DecoderOptions::default(), Decoder::estimate_size())
+                .unwrap();
+        assert_eq!(
+            fixed.decompress_using_dict(&frames, &mut output, None),
+            Err(CodecError::AllocationFailed)
+        );
+    }
+
+    #[test]
+    fn in_place_legacy_output_can_overlap_its_consumed_block_header() {
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let next = b"\x50\x2a\x4d\x18\0\0\0\0";
+        let frames = [v07.as_slice(), next].concat();
+        let mut storage = frames.clone();
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        assert_eq!(
+            decoder.decompress_in_place(&mut storage, 0..frames.len(), 6..frames.len()),
+            Ok(1)
+        );
+        assert_eq!(storage[6], b'Z');
+        assert_eq!(&storage[v07.len()..], next);
+    }
+
+    #[test]
+    fn direct_and_prepared_dictionaries_seed_block_history_and_validate_the_id() {
+        let (bytes, _) = formatted_dictionary(7);
+        let bytes: Arc<[u8]> = bytes.into();
+        let frame = b"\x28\xb5\x2f\xfd\x21\x07\x08\x3d\0\0\0\x01\x54\0\0\x05\x01";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut output = [0; 8];
+        assert_eq!(
+            decoder.decompress_using_dict(frame, &mut output, None),
+            Err(CodecError::WrongDictionary)
+        );
+        assert_eq!(
+            decoder.decompress_using_dict(frame, &mut output, Some(Arc::clone(&bytes))),
+            Ok(8)
+        );
+        assert_eq!(&output, b"efghefgh");
+
+        let prepared =
+            Arc::new(DecompressionDictionary::new(bytes, DictionaryContentType::Full).unwrap());
+        decoder.dictionary = DictionaryUse::Once(prepared);
+        let active = decoder.get_ddict().unwrap();
+        assert!(
+            matches!(&decoder.dictionary, DictionaryUse::Consumed(dict) if Arc::ptr_eq(dict, &active))
+        );
+        assert_eq!(
+            decoder.decompress_multi_frame(
+                frame,
+                &mut output,
+                Some(FrameDictionary::Prepared(active))
+            ),
+            Ok(8)
+        );
+        assert_eq!(&output, b"efghefgh");
+        assert!(decoder.get_ddict().is_none());
+    }
 
     #[test]
     fn dictionary_id_needs_only_a_complete_magic_and_id() {
