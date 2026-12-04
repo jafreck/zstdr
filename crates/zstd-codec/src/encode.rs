@@ -1594,7 +1594,7 @@ type SelectBlockCompressor =
     fn(Strategy, ParameterSwitch, DictionaryMode) -> Result<BlockCompressor>;
 type SeqToCodes = fn(&mut SequenceStore) -> bool;
 type BuildBlockEntropyStats = fn(
-    &SequenceStore,
+    &mut SequenceStore,
     &CompressionEntropyTables,
     &mut CompressionEntropyTables,
     &ContextParameters,
@@ -3399,6 +3399,380 @@ mod migrated_block_tests {
     fn fixed_encoder() -> Encoder {
         Encoder::new_with_fixed_workspace(Box::new([]), vec![0; 1 << 20].into_boxed_slice(), 0)
             .unwrap()
+    }
+
+    #[test]
+    fn sequence_store_skips_tiny_blocks_and_exports_replayable_matches() -> Result<()> {
+        let mut encoder = fixed_encoder();
+        let start = WINDOW_START_INDEX;
+        assert_eq!(
+            encoder.build_seq_store(b"a", start),
+            Err(CodecError::WrongStage)
+        );
+        let params = parameters(Strategy::Fast);
+        encoder.applied_parameters = Some(ContextParameters::from_compression(params));
+        let input = b"abcde".repeat(32);
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        reset_match_state(
+            state,
+            &mut encoder.workspace,
+            &params,
+            ParameterSwitch::Disable,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )?;
+        state.window.update(&input, true, None)?;
+        assert_eq!(
+            encoder.build_seq_store(&input[..1], start)?,
+            BuildSeqStore::NoCompress
+        );
+        encoder.sequence_store.max_sequences = sequence_bound(input.len());
+        encoder.sequence_store.max_literals = input.len();
+        assert_eq!(
+            encoder.build_seq_store(&input, start)?,
+            BuildSeqStore::Compress
+        );
+        let store = &encoder.sequence_store;
+        let mut collector = SequenceCollector {
+            sequences: Vec::new(),
+            max_sequences: store.sequences.len(),
+        };
+        assert_eq!(
+            copy_block_sequences(&mut collector, store, INITIAL_REPEAT_OFFSETS),
+            Err(CodecError::DestinationTooSmall)
+        );
+        assert!(collector.sequences.is_empty());
+        collector.max_sequences += 1;
+        copy_block_sequences(&mut collector, store, INITIAL_REPEAT_OFFSETS)?;
+        let (delimiter, matches) = collector.sequences.split_last().unwrap();
+        assert!(!matches.is_empty());
+        assert_eq!((delimiter.offset, delimiter.match_length), (0, 0));
+        let mut output = Vec::new();
+        let mut literals = store.literals.as_slice();
+        for sequence in matches {
+            let (prefix, rest) = literals.split_at(sequence.literal_length as usize);
+            output.extend_from_slice(prefix);
+            literals = rest;
+            for _ in 0..sequence.match_length {
+                output.push(output[output.len() - sequence.offset as usize]);
+            }
+        }
+        assert_eq!(literals.len(), delimiter.literal_length as usize);
+        output.extend_from_slice(literals);
+        assert_eq!(output, input);
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_export_resolves_repeats_and_restores_long_lengths() -> Result<()> {
+        let mut store = SequenceStore {
+            max_sequences: 2,
+            max_literals: 12,
+            ..SequenceStore::default()
+        };
+        store.store_seq(b"abcdefgh", offset_to_offbase(8), 4)?;
+        store.store_seq(b"", REPCODE1_TO_OFFBASE, 65_540)?;
+        store_last_literals(&mut store, b"tail")?;
+        let mut collector = SequenceCollector {
+            sequences: Vec::new(),
+            max_sequences: 3,
+        };
+        copy_block_sequences(&mut collector, &store, [4, 3, 2])?;
+        assert_eq!(
+            collector.sequences,
+            [
+                Sequence {
+                    offset: 8,
+                    literal_length: 8,
+                    match_length: 4,
+                    repeat: None,
+                },
+                Sequence {
+                    offset: 4,
+                    literal_length: 0,
+                    match_length: 65_540,
+                    repeat: Some(crate::RepeatCode::One),
+                },
+                Sequence {
+                    literal_length: 4,
+                    ..Sequence::default()
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rle_detection_and_block_headers_distinguish_regenerated_size_from_payload() {
+        assert!(!is_rle(b""));
+        assert!(is_rle(b"x"));
+        let mut bytes = [b'x'; 65];
+        assert!(is_rle(&bytes));
+        bytes[64] = b'y';
+        assert!(!is_rle(&bytes));
+        let mut store = SequenceStore {
+            sequences: vec![
+                SequenceDef {
+                    offset_base: 1,
+                    literal_length: 0,
+                    match_length_base: 0
+                };
+                3
+            ],
+            literals: vec![b'x'; 9],
+            ..SequenceStore::default()
+        };
+        assert!(maybe_rle(&store));
+        store.literals.push(b'x');
+        assert!(!maybe_rle(&store));
+        store.literals.pop();
+        store.sequences.push(store.sequences[0]);
+        assert!(!maybe_rle(&store));
+
+        let mut dst = [0xaa; 4];
+        assert_eq!(write_block_header(&mut dst, 1, 257, true), Ok(()));
+        assert_eq!(dst, [0x0b, 0x08, 0, 0xaa]);
+        assert_eq!(write_block_header(&mut dst, 33, 257, false), Ok(()));
+        assert_eq!(dst, [0x0c, 0x01, 0, 0xaa]);
+        assert_eq!(
+            write_block_header(&mut dst[..2], 1, 257, true),
+            Err(CodecError::DestinationTooSmall)
+        );
+    }
+
+    #[test]
+    fn literal_statistics_choose_raw_rle_new_and_reused_entropy() -> Result<()> {
+        let empty = CompressionEntropyTables::default().huffman;
+        let mut next = empty.clone();
+        for (size, disabled, mode) in [
+            (63, false, SymbolEncoding::Basic),
+            (64, false, SymbolEncoding::Rle),
+            (64, true, SymbolEncoding::Basic),
+        ] {
+            let stats = build_block_entropy_stats_literals(
+                &vec![b'x'; size],
+                &empty,
+                &mut next,
+                disabled,
+                false,
+            )?;
+            assert_eq!(stats.mode, mode);
+            assert_eq!(stats.description_len, 0);
+        }
+        let spread = std::array::from_fn::<_, 256, _>(|index| index as u8);
+        let stats = build_block_entropy_stats_literals(&spread, &empty, &mut next, false, false)?;
+        assert_eq!(stats.mode, SymbolEncoding::Basic);
+        let skewed = [0, 0, 0, 1].repeat(48);
+        let stats = build_block_entropy_stats_literals(&skewed, &empty, &mut next, false, false)?;
+        assert_eq!(stats.mode, SymbolEncoding::Compressed);
+        assert!(stats.description_len > 0);
+        let RepeatTable::Check(table) = &next.table else {
+            panic!("new Huffman table was not installed");
+        };
+        let previous = HuffmanEncodingTables {
+            table: RepeatTable::Valid(table.clone()),
+        };
+        let stats =
+            build_block_entropy_stats_literals(&skewed, &previous, &mut next, false, false)?;
+        assert_eq!(stats.mode, SymbolEncoding::Repeat);
+        assert_eq!(stats.description_len, 0);
+        for (size, mode) in [(6, SymbolEncoding::Basic), (7, SymbolEncoding::Rle)] {
+            let stats = build_block_entropy_stats_literals(
+                &[0; 7][..size],
+                &previous,
+                &mut next,
+                false,
+                false,
+            )?;
+            assert_eq!(stats.mode, mode);
+        }
+        assert!(matches!(next.table, RepeatTable::Valid(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn committing_a_block_updates_repeat_offsets_and_entropy_together() {
+        let mut encoder = fixed_encoder();
+        let block = encoder.block_state.as_mut().unwrap();
+        block.candidate.repeat_offsets = [8, 4, 2];
+        let tables = &mut block.candidate.entropy.fse;
+        tables.literal_length = FseEncodingTable::Check(fse::EncodeTable::rle(2));
+        tables.offset = FseEncodingTable::Valid(fse::EncodeTable::rle(3));
+        tables.match_length = FseEncodingTable::Valid(fse::EncodeTable::rle(4));
+        confirm_repcodes_and_entropy_tables(block);
+        assert_eq!(block.previous.repeat_offsets, [8, 4, 2]);
+        assert!(matches!(
+            block.previous.entropy.fse.offset,
+            FseEncodingTable::Valid(_)
+        ));
+        assert_eq!(block.candidate.repeat_offsets, INITIAL_REPEAT_OFFSETS);
+        assert!(matches!(
+            block.candidate.entropy.fse.offset,
+            FseEncodingTable::Empty
+        ));
+
+        let tables = &mut block.previous.entropy.fse;
+        let stats = build_dummy_sequences_statistics(tables);
+        assert_eq!(stats.literal_length_mode, SymbolEncoding::Basic);
+        assert_eq!(stats.offset_mode, SymbolEncoding::Basic);
+        assert_eq!(stats.match_length_mode, SymbolEncoding::Basic);
+        assert_eq!((stats.description_size, stats.last_count_size), (0, 0));
+        assert!(!stats.long_offsets);
+        assert!(matches!(tables.literal_length, FseEncodingTable::Empty));
+        assert!(matches!(tables.offset, FseEncodingTable::Empty));
+        assert!(matches!(tables.match_length, FseEncodingTable::Empty));
+    }
+
+    #[test]
+    fn block_compression_avoids_rle_until_after_the_first_block() -> Result<()> {
+        let mut encoder = fixed_encoder();
+        let params = parameters(Strategy::Fast);
+        encoder.applied_parameters = Some(ContextParameters::from_compression(params));
+        encoder.sequence_store.max_sequences = 128;
+        encoder.sequence_store.max_literals = 128;
+        let state = &mut encoder.block_state.as_mut().unwrap().match_state;
+        reset_match_state(
+            state,
+            &mut encoder.workspace,
+            &params,
+            ParameterSwitch::Disable,
+            CompressionResetPolicy::MakeClean,
+            IndexResetPolicy::Reset,
+            ResetTarget::Context,
+        )?;
+        let input = [b'x'; 256];
+        state.window.update(&input, true, None)?;
+
+        let mut dst = [0; 256];
+        let first =
+            encoder.compress_block_internal(&mut dst, &input[..128], WINDOW_START_INDEX, true)?;
+        assert!(first.is_some_and(|size| size > 1));
+        encoder.first_block = false;
+        assert_eq!(
+            encoder.compress_block_internal(
+                &mut dst,
+                &input[128..],
+                WINDOW_START_INDEX + 128,
+                true
+            )?,
+            Some(1)
+        );
+        assert_eq!(dst[0], b'x');
+        Ok(())
+    }
+
+    #[test]
+    fn entropy_estimation_splits_distinct_offset_distributions() -> Result<()> {
+        use crate::wire::BlockType;
+
+        let mut encoder = fixed_encoder();
+        let params = ContextParameters::from_compression(parameters(Strategy::Lazy));
+        encoder.applied_parameters = Some(params);
+        encoder.sequence_store = SequenceStore {
+            max_sequences: 320,
+            max_literals: 1027,
+            ..SequenceStore::default()
+        };
+        let store = &mut encoder.sequence_store;
+        for i in 0..320 {
+            let literals: &[u8] = if i == 0 { &[b'x'; 1024] } else { &[] };
+            let offset = if i < 160 { 1 } else { 1024 };
+            store.store_seq(literals, offset_to_offbase(offset), 32)?;
+        }
+        store_last_literals(store, b"end")?;
+        let mut src = vec![b'x'; 1024 + 320 * 32];
+        src.extend_from_slice(b"end");
+        let mut dst = vec![0; src.len() + 2 * BLOCK_HEADER_SIZE];
+        let written = encoder.compress_block_split_block_internal(&mut dst, &src, true)?;
+        let first = crate::decode::block::block_header(&dst[..written])?;
+        assert_eq!(first.block_type, BlockType::Compressed);
+        assert!(!first.last);
+        let next = BLOCK_HEADER_SIZE + first.size as usize;
+        let second = crate::decode::block::block_header(&dst[next..written])?;
+        assert_eq!(second.block_type, BlockType::Compressed);
+        assert!(second.last);
+        assert_eq!(written, next + BLOCK_HEADER_SIZE + second.size as usize);
+        assert_eq!(
+            encoder
+                .block_state
+                .as_ref()
+                .unwrap()
+                .previous
+                .repeat_offsets,
+            [1024; 3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn block_entropy_metadata_repeats_a_usable_huffman_tree() -> Result<()> {
+        let mut store = SequenceStore {
+            literals: [0, 0, 0, 1, 2].repeat(30),
+            ..SequenceStore::default()
+        };
+        let params = ContextParameters::from_compression(parameters(Strategy::Greedy));
+        let mut previous = CompressionEntropyTables::default();
+        let mut next = CompressionEntropyTables::default();
+        let build: BuildBlockEntropyStats = build_block_entropy_stats;
+        let metadata = build(&mut store, &previous, &mut next, &params, &mut [])?;
+        assert_eq!(metadata.huffman.mode, SymbolEncoding::Compressed);
+        assert!(metadata.huffman.description_len > 0);
+        assert_eq!(metadata.fse.literal_length_mode, SymbolEncoding::Basic);
+        std::mem::swap(&mut previous, &mut next);
+        let metadata = build(&mut store, &previous, &mut next, &params, &mut [])?;
+        assert_eq!(metadata.huffman.mode, SymbolEncoding::Repeat);
+        assert_eq!(metadata.huffman.description_len, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn block_entropy_stats_refresh_the_callers_sequence_codes() -> Result<()> {
+        let mut store = SequenceStore {
+            max_sequences: 2,
+            max_literals: 20,
+            literal_length_codes: vec![0; 3],
+            offset_codes: vec![0; 3],
+            match_length_codes: vec![0; 3],
+            ..SequenceStore::default()
+        };
+        store.store_seq(&[b'x'; 16], offset_to_offbase(13), 35)?;
+        store.store_seq(&[b'y'; 4], offset_to_offbase(1), 7)?;
+        let params = ContextParameters::from_compression(parameters(Strategy::Greedy));
+        let previous = CompressionEntropyTables::default();
+        let mut next = CompressionEntropyTables::default();
+
+        build_block_entropy_stats(&mut store, &previous, &mut next, &params, &mut [])?;
+        assert_eq!(store.literal_length_codes, [16, 4]);
+        assert_eq!(store.offset_codes, [4, 2]);
+        assert_eq!(store.match_length_codes, [32, 4]);
+
+        reset_seq_store(&mut store);
+        build_block_entropy_stats(&mut store, &previous, &mut next, &params, &mut [])?;
+        assert!(store.literal_length_codes.is_empty());
+        assert!(store.offset_codes.is_empty());
+        assert!(store.match_length_codes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn partition_repcode_repair_uses_the_full_literal_length() -> Result<()> {
+        let mut store = SequenceStore {
+            max_sequences: 2,
+            ..SequenceStore::default()
+        };
+        store.store_seq_only(1 << 16, REPCODE1_TO_OFFBASE, 4)?;
+        store.store_seq_only(0, REPCODE2_TO_OFFBASE, 4)?;
+        let mut decoder = [1, 5, 8];
+        let mut compressor = [16, 8, 4];
+
+        seq_store_resolve_off_codes(&mut store, &mut decoder, &mut compressor);
+
+        assert_eq!(store.sequences[0].offset_base, offset_to_offbase(16));
+        assert_eq!(store.sequences[1].offset_base, offset_to_offbase(4));
+        assert_eq!(decoder, [4, 16, 1]);
+        assert_eq!(compressor, [4, 16, 8]);
+        Ok(())
     }
 
     #[test]
@@ -5904,3 +6278,893 @@ pub mod fast;
 pub mod literals;
 pub mod opt;
 pub mod ldm;
+
+impl Encoder {
+    /// Builds the sequence store for a block already registered in the match window.
+    fn build_seq_store(&mut self, src: &[u8], block_start: u32) -> Result<BuildSeqStore> {
+        use crate::wire::MIN_COMPRESSED_BLOCK_SIZE;
+
+        if src.len() > MAX_BLOCK_SIZE {
+            return Err(CodecError::WrongSourceSize);
+        }
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        let state = &mut block.match_state;
+        let strategy = params.compression.strategy;
+        assert_equal_compression_parameters(params.compression, state.parameters);
+        if src.len() < MIN_COMPRESSED_BLOCK_SIZE + BLOCK_HEADER_SIZE + 2 {
+            if strategy >= Strategy::BtOpt {
+                ldm::skip_raw_seq_store_bytes(&mut self.external_sequences, src.len());
+            } else {
+                ldm::skip_sequences(
+                    &mut self.external_sequences,
+                    src.len(),
+                    params.compression.min_match,
+                );
+            }
+            return Ok(BuildSeqStore::NoCompress);
+        }
+
+        reset_seq_store(&mut self.sequence_store);
+        if let Some(optimal) = state.optimal.as_mut() {
+            optimal.symbol_costs = Some(Arc::new(block.previous.entropy.clone()));
+            optimal.literal_compression = params.options.literal_compression;
+        }
+        debug_assert!(
+            state.dictionary_match_state.is_none()
+                || state.loaded_dictionary_end == Some(state.window.dictionary_limit)
+        );
+        let gap = block_start.saturating_sub(state.next_to_update);
+        if gap > 384 {
+            state.next_to_update = block_start - (gap - 384).min(192);
+        }
+
+        block.candidate.repeat_offsets = block.previous.repeat_offsets;
+        let reps = &mut block.candidate.repeat_offsets;
+        let row = params.options.row_match_finder;
+        let block_end = block_start
+            .checked_add(src.len() as u32)
+            .ok_or(CodecError::FrameIndexTooLarge)?;
+        let trailing = if self.external_sequences.position < self.external_sequences.sequences.len()
+        {
+            debug_assert_ne!(params.ldm.mode, ParameterSwitch::Enable);
+            if self._producer.is_some() {
+                return Err(CodecError::UnsupportedParameterCombination);
+            }
+            ldm::block_compress(
+                &mut self.external_sequences,
+                state,
+                &mut self.sequence_store,
+                reps,
+                row,
+                block_start,
+                src,
+            )?
+        } else if params.ldm.mode == ParameterSwitch::Enable {
+            if self._producer.is_some() {
+                return Err(CodecError::UnsupportedParameterCombination);
+            }
+            let ldm_state = self
+                .ldm_state
+                .as_deref_mut()
+                .ok_or(CodecError::WrongStage)?;
+            // The two history windows can rebase independently.
+            let ldm_start = state
+                .window
+                .next_index
+                .checked_sub(u64::from(block_start))
+                .and_then(|distance| ldm_state.window.next_index.checked_sub(distance))
+                .ok_or(CodecError::WrongSourceBuffer)?;
+            let raw = &mut self.ldm_sequences;
+            raw.sequences.clear();
+            raw.position = 0;
+            raw.position_in_sequence = 0;
+            ldm::generate_sequences(ldm_state, raw, &params.ldm, ldm_start, src)?;
+            let trailing = ldm::block_compress(
+                raw,
+                state,
+                &mut self.sequence_store,
+                reps,
+                row,
+                block_start,
+                src,
+            )?;
+            debug_assert_eq!(raw.position, raw.sequences.len());
+            trailing
+        } else {
+            if let Some(producer) = self._producer.as_mut() {
+                let output = &mut self.producer_output;
+                let capacity = sequence_bound(self.block_size_max.max(src.len()));
+                if output.len() < capacity {
+                    output.try_reserve_exact(capacity - output.len())?;
+                    output.resize(capacity, Sequence::default());
+                }
+                let output = &mut output[..capacity];
+                let produced = producer.produce(
+                    src,
+                    &[],
+                    params.options.level,
+                    1usize << params.compression.window_log,
+                    output,
+                );
+                match post_process_sequence_producer_result(output, produced, src.len()) {
+                    Ok(count) => {
+                        if fast_sequence_length_sum(&output[..count]) > src.len() {
+                            return Err(CodecError::InvalidExternalSequences);
+                        }
+                        let rep_search = params.tuning.search_for_external_repcodes;
+                        let output = std::mem::take(&mut self.producer_output);
+                        let copied = self.transfer_sequences_with_block_delimiter(
+                            &mut SequencePosition::default(),
+                            &output[..count],
+                            src,
+                            rep_search,
+                            true,
+                        );
+                        self.producer_output = output;
+                        copied?;
+                        self.block_state
+                            .as_mut()
+                            .ok_or(CodecError::WrongStage)?
+                            .match_state
+                            .ldm_sequences = None;
+                        return Ok(BuildSeqStore::Compress);
+                    }
+                    Err(error) if !params.options.sequence_producer_fallback => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            state.ldm_sequences = None;
+            let dictionary = state.dict_mode();
+            let store = &mut self.sequence_store;
+            if u64::from(block_end) == state.window.next_index {
+                select_block_compressor(strategy, row, dictionary)?(state, store, reps, src)?
+            } else {
+                let range = block_start..block_end;
+                match strategy {
+                    Strategy::Fast => {
+                        fast::compress_block_fast_at(state, store, reps, range, dictionary)?
+                    }
+                    Strategy::DoubleFast => double_fast::compress_block_double_fast_at(
+                        state, store, reps, range, dictionary,
+                    )?,
+                    Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                        let strategy = if strategy == Strategy::BtUltra2
+                            && dictionary != DictionaryMode::None
+                        {
+                            Strategy::BtUltra
+                        } else {
+                            strategy
+                        };
+                        opt::compress_block_at(
+                            state,
+                            store,
+                            reps,
+                            src,
+                            block_start,
+                            strategy,
+                            dictionary,
+                        )?
+                    }
+                    _ => lazy::select_block_compressor_at(
+                        strategy,
+                        dictionary,
+                        row_match_finder_used(strategy, row),
+                    )
+                    .ok_or(CodecError::UnsupportedParameterCombination)?(
+                        state, store, reps, range,
+                    )?,
+                }
+            }
+        };
+        let tail = src
+            .len()
+            .checked_sub(trailing)
+            .ok_or(CodecError::WrongSourceSize)?;
+        store_last_literals(&mut self.sequence_store, &src[tail..])?;
+        validate_seq_store(&self.sequence_store, &params.compression);
+        Ok(BuildSeqStore::Compress)
+    }
+}
+
+fn copy_block_sequences(
+    collector: &mut SequenceCollector,
+    store: &SequenceStore,
+    mut reps: Repcodes,
+) -> Result<()> {
+    let count = store.sequences.len() + 1;
+    if count
+        > collector
+            .max_sequences
+            .saturating_sub(collector.sequences.len())
+    {
+        return Err(CodecError::DestinationTooSmall);
+    }
+    collector.sequences.try_reserve(count)?;
+    let mut literal_count = 0;
+    for (index, seq) in store.sequences.iter().enumerate() {
+        let length = store.sequence_length(index).expect("stored sequence");
+        let (offset, repeat) = if offbase_is_repcode(seq.offset_base) {
+            (
+                resolve_repcode_to_raw_offset(&reps, seq.offset_base, length.literal_length == 0),
+                Some(offbase_to_repcode(seq.offset_base)),
+            )
+        } else {
+            (offbase_to_offset(seq.offset_base), None)
+        };
+        collector.sequences.push(Sequence {
+            offset,
+            literal_length: length.literal_length,
+            match_length: length.match_length,
+            repeat,
+        });
+        // The reference exporter resolves the full length, then advances using the stored low bits.
+        update_rep(&mut reps, seq.offset_base, seq.literal_length == 0);
+        literal_count += length.literal_length;
+    }
+    let trailing = store
+        .literals
+        .len()
+        .checked_sub(literal_count as usize)
+        .ok_or(CodecError::WrongSourceSize)?;
+    collector.sequences.push(Sequence {
+        literal_length: trailing as u32,
+        ..Sequence::default()
+    });
+    Ok(())
+}
+
+pub const fn sequence_bound(source_size: usize) -> usize {
+    Sequence::bound(source_size)
+}
+
+fn is_rle(src: &[u8]) -> bool {
+    src.split_first()
+        .is_some_and(|(first, rest)| rest.iter().all(|byte| byte == first))
+}
+
+fn maybe_rle(store: &SequenceStore) -> bool {
+    store.sequences.len() < 4 && store.literals.len() < 10
+}
+
+fn confirm_repcodes_and_entropy_tables(state: &mut BlockState) {
+    std::mem::swap(&mut state.previous, &mut state.candidate);
+}
+
+fn write_block_header(
+    dst: &mut [u8],
+    compressed_size: usize,
+    block_size: usize,
+    last: bool,
+) -> Result<()> {
+    use crate::wire::BlockType;
+    use zstd_core::bytes::ByteWriter;
+
+    let (kind, size) = if compressed_size == 1 {
+        (BlockType::Rle, block_size)
+    } else {
+        (BlockType::Compressed, compressed_size)
+    };
+    ByteWriter::new(dst).write_le_u24(((size as u32) << 3) | ((kind as u32) << 1) | u32::from(last))
+}
+
+const COMPRESS_LITERALS_SIZE_MIN: usize = 63;
+
+fn build_block_entropy_stats_literals(
+    literals: &[u8],
+    previous: &HuffmanEncodingTables,
+    next: &mut HuffmanEncodingTables,
+    disabled: bool,
+    optimal_depth: bool,
+) -> Result<HuffmanMetadata> {
+    let mut metadata = HuffmanMetadata {
+        mode: SymbolEncoding::Basic,
+        description: [0; MAX_HUFFMAN_HEADER_SIZE],
+        description_len: 0,
+    };
+    next.clone_from(previous);
+    let minimum = if matches!(previous.table, RepeatTable::Valid(_)) {
+        6
+    } else {
+        COMPRESS_LITERALS_SIZE_MIN
+    };
+    if disabled || literals.len() <= minimum {
+        return Ok(metadata);
+    }
+
+    let hist = zstd_core::histogram::count(literals, u8::MAX)?;
+    let largest = hist.max_count as usize;
+    if largest == literals.len() {
+        metadata.mode = SymbolEncoding::Rle;
+        return Ok(metadata);
+    }
+    if largest <= (literals.len() >> 7) + 4 {
+        return Ok(metadata);
+    }
+
+    let counts = &hist.counts[..=usize::from(hist.max_symbol)];
+    let log = huffman::optimal_table_log(counts, huffman::DEFAULT_TABLE_LOG, optimal_depth)?;
+    let table = huffman::EncodeTable::from_counts(counts, log)?;
+    let new_size = table.estimate_size(counts)?.ok_or(CodecError::Generic)?;
+    let description = table.write_header(&mut metadata.description);
+    let (new_cost, overhead_threshold) = match &description {
+        Ok(size) => (new_size + size, size + 12),
+        Err(error) => {
+            // The reference compares sizes before checking the header writer's error.
+            let code = usize::from(*error as u8);
+            (new_size.wrapping_sub(code), 12usize.wrapping_sub(code))
+        }
+    };
+    if let RepeatTable::Check(table) | RepeatTable::Valid(table) = &previous.table {
+        if table.estimate_size(counts)?.is_some_and(|old_size| {
+            old_size < literals.len()
+                && (old_size <= new_cost || overhead_threshold >= literals.len())
+        }) {
+            metadata.mode = SymbolEncoding::Repeat;
+            return Ok(metadata);
+        }
+    }
+    if new_cost < literals.len() {
+        metadata.mode = SymbolEncoding::Compressed;
+        metadata.description_len = description?;
+        next.table = RepeatTable::Check(table);
+    }
+    Ok(metadata)
+}
+
+fn build_dummy_sequences_statistics(next: &mut FseEncodingTables) -> SequenceEncodingStats {
+    *next = FseEncodingTables::default();
+    SequenceEncodingStats {
+        literal_length_mode: SymbolEncoding::Basic,
+        offset_mode: SymbolEncoding::Basic,
+        match_length_mode: SymbolEncoding::Basic,
+        description_size: 0,
+        last_count_size: 0,
+        long_offsets: false,
+    }
+}
+
+fn build_block_entropy_stats_sequences(
+    store: &mut SequenceStore,
+    previous: &FseEncodingTables,
+    next: &mut FseEncodingTables,
+    strategy: Strategy,
+) -> Result<FseMetadata> {
+    let mut descriptions = [0; MAX_FSE_HEADERS_SIZE];
+    let stats = if store.sequences.is_empty() {
+        seq_to_codes(store);
+        build_dummy_sequences_statistics(next)
+    } else {
+        build_sequences_statistics(store, previous, next, &mut descriptions, strategy)?
+    };
+    Ok(FseMetadata {
+        literal_length_mode: stats.literal_length_mode,
+        offset_mode: stats.offset_mode,
+        match_length_mode: stats.match_length_mode,
+        descriptions,
+        descriptions_len: stats.description_size,
+        last_count_size: stats.last_count_size,
+    })
+}
+
+fn build_block_entropy_stats(
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+    _workspace: &mut [u32],
+) -> Result<BlockEntropyMetadata> {
+    build_block_entropy_stats_internal(None, store, previous, next, params)
+}
+
+fn build_block_entropy_stats_internal(
+    external_literals: Option<&[u8]>,
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+) -> Result<BlockEntropyMetadata> {
+    let strategy = params.compression.strategy;
+    let huffman = build_block_entropy_stats_literals(
+        external_literals.unwrap_or(&store.literals),
+        &previous.huffman,
+        &mut next.huffman,
+        literals_compression_is_disabled(params.options.literal_compression, &params.compression),
+        strategy >= Strategy::BtUltra,
+    )?;
+    let fse = build_block_entropy_stats_sequences(store, &previous.fse, &mut next.fse, strategy)?;
+    Ok(BlockEntropyMetadata { huffman, fse })
+}
+
+fn estimate_block_size_literal(
+    literals: &[u8],
+    huffman: &HuffmanEncodingTables,
+    metadata: &HuffmanMetadata,
+    write_entropy: bool,
+) -> Result<usize> {
+    let size = literals.len();
+    match metadata.mode {
+        SymbolEncoding::Basic => Ok(size),
+        SymbolEncoding::Rle => Ok(1),
+        SymbolEncoding::Compressed | SymbolEncoding::Repeat => {
+            let hist = zstd_core::histogram::count(literals, u8::MAX)?;
+            let table = match &huffman.table {
+                RepeatTable::Check(table) | RepeatTable::Valid(table) => table,
+                RepeatTable::None => return Err(CodecError::MissingInitialization),
+            };
+            let bytes = table
+                .estimate_size(&hist.counts)?
+                .ok_or(CodecError::Generic)?;
+            let header = 3 + usize::from(size >= 1024) + usize::from(size >= 16 * 1024);
+            let jump_table = if size < 256 { 0 } else { 6 };
+            let description = if write_entropy {
+                metadata.description_len
+            } else {
+                0
+            };
+            Ok(bytes + header + jump_table + description)
+        }
+    }
+}
+
+fn estimate_block_size_symbol_type(
+    mode: SymbolEncoding,
+    codes: &[u8],
+    alphabet: SequenceAlphabet,
+    table: &FseEncodingTable,
+) -> Result<usize> {
+    let hist = zstd_core::histogram::count(codes, alphabet.max_symbol())?;
+    let counts = &hist.counts[..=usize::from(hist.max_symbol)];
+    let bits = match mode {
+        SymbolEncoding::Basic => sequences::cross_entropy_cost(&alphabet.predefined(), counts),
+        SymbolEncoding::Rle => Ok(0),
+        SymbolEncoding::Compressed | SymbolEncoding::Repeat => match table {
+            FseEncodingTable::CurrentOnly(table)
+            | FseEncodingTable::Check(table)
+            | FseEncodingTable::Valid(table) => sequences::fse_bit_cost(table, counts),
+            FseEncodingTable::Empty => Err(CodecError::MissingInitialization),
+        },
+    };
+    let Ok(mut bits) = bits else {
+        // An unrepresentable estimate should not make this split look cheap.
+        return Ok(codes.len() * 10);
+    };
+    for &code in codes {
+        bits += usize::from(alphabet.extra_bits(code)?);
+    }
+    Ok(bits >> 3)
+}
+
+fn estimate_block_size_sequences(
+    store: &SequenceStore,
+    tables: &FseEncodingTables,
+    metadata: &FseMetadata,
+    write_entropy: bool,
+) -> Result<usize> {
+    let count = store.sequences.len();
+    let header =
+        2 + usize::from(count >= 128) + usize::from(count >= crate::wire::LONG_SEQUENCE_COUNT_BASE);
+    let offset = estimate_block_size_symbol_type(
+        metadata.offset_mode,
+        &store.offset_codes,
+        SequenceAlphabet::Offset,
+        &tables.offset,
+    )?;
+    let literal_length = estimate_block_size_symbol_type(
+        metadata.literal_length_mode,
+        &store.literal_length_codes,
+        SequenceAlphabet::LiteralLength,
+        &tables.literal_length,
+    )?;
+    let match_length = estimate_block_size_symbol_type(
+        metadata.match_length_mode,
+        &store.match_length_codes,
+        SequenceAlphabet::MatchLength,
+        &tables.match_length,
+    )?;
+    let descriptions = if write_entropy {
+        metadata.descriptions_len
+    } else {
+        0
+    };
+    Ok(header + offset + literal_length + match_length + descriptions)
+}
+
+fn estimate_block_size(
+    literals: &[u8],
+    store: &SequenceStore,
+    tables: &CompressionEntropyTables,
+    metadata: &BlockEntropyMetadata,
+    write_literal_entropy: bool,
+    write_sequence_entropy: bool,
+) -> Result<usize> {
+    let literals = estimate_block_size_literal(
+        literals,
+        &tables.huffman,
+        &metadata.huffman,
+        write_literal_entropy,
+    )?;
+    let sequences =
+        estimate_block_size_sequences(store, &tables.fse, &metadata.fse, write_sequence_entropy)?;
+    Ok(literals + sequences + BLOCK_HEADER_SIZE)
+}
+
+fn build_entropy_statistics_and_estimate_sub_block_size(
+    store: &SequenceStore,
+    chunk: &SequenceChunk,
+    block: &mut BlockState,
+    params: &ContextParameters,
+) -> Result<usize> {
+    let literals = &store.literals[chunk.literals.clone()];
+    let mut sequences = chunk.copy_sequences(store)?;
+    let entropy = &mut block.candidate.entropy;
+    let metadata = build_block_entropy_stats_internal(
+        Some(literals),
+        &mut sequences,
+        &block.previous.entropy,
+        entropy,
+        params,
+    )?;
+    estimate_block_size(
+        literals,
+        &sequences,
+        entropy,
+        &metadata,
+        metadata.huffman.mode == SymbolEncoding::Compressed,
+        true,
+    )
+}
+
+fn count_seq_store_literals_bytes(store: &SequenceStore, range: Range<usize>) -> usize {
+    let extra = match store.long_length {
+        LongLength::Literal(index) if range.contains(&index) => 1 << 16,
+        _ => 0,
+    };
+    extra
+        + store.sequences[range]
+            .iter()
+            .map(|seq| usize::from(seq.literal_length))
+            .sum::<usize>()
+}
+
+fn count_seq_store_match_bytes(store: &SequenceStore, range: Range<usize>) -> usize {
+    let extra = match store.long_length {
+        LongLength::Match(index) if range.contains(&index) => 1 << 16,
+        _ => 0,
+    };
+    extra
+        + store.sequences[range]
+            .iter()
+            .map(|seq| usize::from(seq.match_length_base) + MIN_MATCH as usize)
+            .sum::<usize>()
+}
+
+fn derive_seq_store_chunk(store: &SequenceStore, sequences: Range<usize>) -> SequenceChunk {
+    let start = count_seq_store_literals_bytes(store, 0..sequences.start);
+    let end = if sequences.end == store.sequences.len() {
+        store.literals.len()
+    } else {
+        start + count_seq_store_literals_bytes(store, sequences.clone())
+    };
+    SequenceChunk {
+        sequences,
+        literals: start..end,
+    }
+}
+
+impl SequenceChunk {
+    fn copy_sequences(&self, original: &SequenceStore) -> Result<SequenceStore> {
+        let sequences = &original.sequences[self.sequences.clone()];
+        let start = self.sequences.start;
+        let long_length = match original.long_length {
+            LongLength::Literal(index) if self.sequences.contains(&index) => {
+                LongLength::Literal(index - start)
+            }
+            LongLength::Match(index) if self.sequences.contains(&index) => {
+                LongLength::Match(index - start)
+            }
+            _ => LongLength::None,
+        };
+        let mut store = SequenceStore {
+            max_sequences: sequences.len(),
+            max_literals: self.literals.len(),
+            long_length,
+            ..SequenceStore::default()
+        };
+        store.sequences.try_reserve_exact(sequences.len())?;
+        store.sequences.extend_from_slice(sequences);
+        Ok(store)
+    }
+}
+
+fn resolve_repcode_to_raw_offset(
+    reps: &Repcodes,
+    offset_base: u32,
+    zero_literal_length: bool,
+) -> u32 {
+    let index = offbase_to_repcode(offset_base) as usize - 1 + usize::from(zero_literal_length);
+    if index == REPEAT_OFFSET_COUNT {
+        reps[0].wrapping_sub(1)
+    } else {
+        reps[index]
+    }
+}
+
+fn seq_store_resolve_off_codes(
+    store: &mut SequenceStore,
+    decoder_reps: &mut Repcodes,
+    compressor_reps: &mut Repcodes,
+) {
+    for (index, seq) in store.sequences.iter_mut().enumerate() {
+        let zero_literals =
+            seq.literal_length == 0 && store.long_length != LongLength::Literal(index);
+        let original = seq.offset_base;
+        if offbase_is_repcode(original) {
+            let decoded = resolve_repcode_to_raw_offset(decoder_reps, original, zero_literals);
+            let expected = resolve_repcode_to_raw_offset(compressor_reps, original, zero_literals);
+            if decoded != expected {
+                seq.offset_base = offset_to_offbase(expected);
+            }
+        }
+        update_rep(decoder_reps, seq.offset_base, zero_literals);
+        update_rep(compressor_reps, original, zero_literals);
+    }
+}
+
+fn recheck_offset_table(block: &mut BlockState) {
+    let offset = &mut block.previous.entropy.fse.offset;
+    if matches!(offset, FseEncodingTable::Valid(_)) {
+        if let FseEncodingTable::Valid(table) = std::mem::take(offset) {
+            *offset = FseEncodingTable::Check(table);
+        }
+    }
+}
+
+impl Encoder {
+    fn compress_seq_store_single_block(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        last: bool,
+        partition: Option<(&SequenceChunk, &mut Repcodes, &mut Repcodes)>,
+    ) -> Result<usize> {
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let mut chunk_store;
+        let mut decoder_history = None;
+        let store = if let Some((chunk, decoder_reps, compressor_reps)) = partition {
+            chunk_store = chunk.copy_sequences(&self.sequence_store)?;
+            store_last_literals(
+                &mut chunk_store,
+                &self.sequence_store.literals[chunk.literals.clone()],
+            )?;
+            let original = *decoder_reps;
+            seq_store_resolve_off_codes(&mut chunk_store, decoder_reps, compressor_reps);
+            decoder_history = Some((decoder_reps, original));
+            &mut chunk_store
+        } else {
+            &mut self.sequence_store
+        };
+
+        let payload = dst
+            .get_mut(BLOCK_HEADER_SIZE..)
+            .ok_or(CodecError::DestinationTooSmall)?;
+        let compressed = entropy_compress_seq_store(
+            store,
+            &block.previous.entropy,
+            &mut block.candidate.entropy,
+            params,
+            payload,
+            src.len(),
+        )?;
+        let rle = !self.first_block && compressed.unwrap_or(0) < 25 && is_rle(src);
+        if let Some(collector) = self.sequence_collector.as_mut() {
+            let original = decoder_history
+                .as_ref()
+                .map_or(block.previous.repeat_offsets, |(_, original)| *original);
+            copy_block_sequences(collector, store, original)?;
+            confirm_repcodes_and_entropy_tables(block);
+            return Ok(0);
+        }
+
+        let written = if rle {
+            rle_compress_block(dst, src[0], src.len(), last)?
+        } else if let Some(size) = compressed {
+            confirm_repcodes_and_entropy_tables(block);
+            write_block_header(dst, size, src.len(), last)?;
+            BLOCK_HEADER_SIZE + size
+        } else {
+            no_compress_block(dst, src, last)?
+        };
+        if rle || compressed.is_none() {
+            if let Some((repeats, original)) = decoder_history {
+                *repeats = original;
+            }
+        }
+        recheck_offset_table(block);
+        Ok(written)
+    }
+}
+
+struct SeqStoreSplits {
+    positions: [usize; MAX_BLOCK_SPLITS + 1],
+    count: usize,
+}
+
+const MIN_SEQUENCES_BLOCK_SPLITTING: usize = 300;
+
+fn derive_block_splits_helper(
+    splits: &mut SeqStoreSplits,
+    range: Range<usize>,
+    store: &SequenceStore,
+    block: &mut BlockState,
+    params: &ContextParameters,
+) {
+    if range.len() < MIN_SEQUENCES_BLOCK_SPLITTING || splits.count == MAX_BLOCK_SPLITS {
+        return;
+    }
+    let mid = range.start + range.len() / 2;
+    let full = derive_seq_store_chunk(store, range.clone());
+    let left = derive_seq_store_chunk(store, range.start..mid);
+    let right = derive_seq_store_chunk(store, mid..range.end);
+    let estimate = |chunk: &SequenceChunk, block: &mut BlockState| {
+        build_entropy_statistics_and_estimate_sub_block_size(store, chunk, block, params)
+    };
+    let (Ok(whole), Ok(first), Ok(second)) = (
+        estimate(&full, block),
+        estimate(&left, block),
+        estimate(&right, block),
+    ) else {
+        return;
+    };
+    if first + second < whole {
+        derive_block_splits_helper(splits, left.sequences, store, block, params);
+        if splits.count < MAX_BLOCK_SPLITS {
+            splits.positions[splits.count] = mid;
+            splits.count += 1;
+            derive_block_splits_helper(splits, right.sequences, store, block, params);
+        }
+    }
+}
+
+fn derive_block_splits(
+    store: &SequenceStore,
+    block: &mut BlockState,
+    params: &ContextParameters,
+) -> SeqStoreSplits {
+    let mut splits = SeqStoreSplits {
+        positions: [0; MAX_BLOCK_SPLITS + 1],
+        count: 0,
+    };
+    let count = store.sequences.len();
+    derive_block_splits_helper(&mut splits, 0..count, store, block, params);
+    splits.positions[splits.count] = count;
+    splits
+}
+
+impl Encoder {
+    fn compress_block_split_block_internal(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        last: bool,
+    ) -> Result<usize> {
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        let params = self
+            .applied_parameters
+            .as_ref()
+            .ok_or(CodecError::WrongStage)?;
+        let splits = derive_block_splits(&self.sequence_store, block, params);
+        if splits.count == 0 {
+            return self.compress_seq_store_single_block(dst, src, last, None);
+        }
+
+        // Only compressed partitions update decoder-visible repeat history.
+        let mut decoder_reps = block.previous.repeat_offsets;
+        let mut compressor_reps = decoder_reps;
+        let mut start = 0;
+        let mut source_pos = 0;
+        let mut written = 0;
+        for (partition, &end) in splits.positions[..=splits.count].iter().enumerate() {
+            let chunk = derive_seq_store_chunk(&self.sequence_store, start..end);
+            let size = chunk.literals.len()
+                + count_seq_store_match_bytes(&self.sequence_store, chunk.sequences.clone());
+            let source_end = source_pos + size;
+            let part = src
+                .get(source_pos..source_end)
+                .ok_or(CodecError::WrongSourceSize)?;
+            written += self.compress_seq_store_single_block(
+                &mut dst[written..],
+                part,
+                last && partition == splits.count,
+                Some((&chunk, &mut decoder_reps, &mut compressor_reps)),
+            )?;
+            source_pos = source_end;
+            start = end;
+        }
+        debug_assert_eq!(source_pos, src.len());
+        self.block_state
+            .as_mut()
+            .ok_or(CodecError::WrongStage)?
+            .previous
+            .repeat_offsets = decoder_reps;
+        Ok(written)
+    }
+
+    fn compress_block_split_block(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        block_start: u32,
+        last: bool,
+    ) -> Result<usize> {
+        if self.build_seq_store(src, block_start)? == BuildSeqStore::NoCompress {
+            recheck_offset_table(self.block_state.as_mut().ok_or(CodecError::WrongStage)?);
+            if self.sequence_collector.is_some() {
+                return Err(CodecError::SequenceProducerFailed);
+            }
+            return no_compress_block(dst, src, last);
+        }
+        self.compress_block_split_block_internal(dst, src, last)
+    }
+
+    /// Writes only the payload; the frame driver handles raw blocks and headers.
+    fn compress_block_internal(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        block_start: u32,
+        frame: bool,
+    ) -> Result<Option<usize>> {
+        let outcome = self.build_seq_store(src, block_start)?;
+        let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
+        let result = if outcome == BuildSeqStore::NoCompress {
+            if self.sequence_collector.is_some() {
+                return Err(CodecError::SequenceProducerFailed);
+            }
+            Ok(None)
+        } else if let Some(collector) = self.sequence_collector.as_mut() {
+            copy_block_sequences(
+                collector,
+                &self.sequence_store,
+                block.previous.repeat_offsets,
+            )?;
+            confirm_repcodes_and_entropy_tables(block);
+            return Ok(None);
+        } else {
+            let params = self
+                .applied_parameters
+                .as_ref()
+                .ok_or(CodecError::WrongStage)?;
+            entropy_compress_seq_store(
+                &mut self.sequence_store,
+                &block.previous.entropy,
+                &mut block.candidate.entropy,
+                params,
+                dst,
+                src.len(),
+            )
+            .and_then(|compressed| {
+                if frame && !self.first_block && compressed.unwrap_or(0) < 25 && is_rle(src) {
+                    *dst.first_mut().ok_or(CodecError::DestinationTooSmall)? = src[0];
+                    Ok(Some(1))
+                } else {
+                    Ok(compressed)
+                }
+            })
+        };
+        if matches!(result, Ok(Some(size)) if size > 1) {
+            confirm_repcodes_and_entropy_tables(block);
+        }
+        // A dictionary's offset table is known valid only for the first block.
+        recheck_offset_table(block);
+        result
+    }
+}
+pub mod superblock;
