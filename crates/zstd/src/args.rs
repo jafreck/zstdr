@@ -1694,10 +1694,14 @@ fn dispatch(
                 {
                     return Err(CliError::Policy("stdin is a console, aborting".into()));
                 }
+                // Output directories apply only to named inputs; stdin still goes to stdout.
                 if matches!(
                     command.mode,
                     FileMode::Compress {
-                        destination: Destination::Auto | Destination::Stdout,
+                        destination: Destination::Auto
+                            | Destination::Stdout
+                            | Destination::FlatDirectory(_)
+                            | Destination::MirroredDirectory(_),
                         ..
                     }
                 ) && !settings.force_stdout
@@ -2015,6 +2019,26 @@ mod tests {
             None,
         );
         (status, stdout, stderr)
+    }
+
+    #[test]
+    fn rejects_terminal_stdout_for_mixed_compression_with_output_directories() {
+        for option in ["--output-dir-flat", "--output-dir-mirror"] {
+            let (status, stdout, stderr) = run_captured(
+                &[
+                    "zstd",
+                    "--fake-stdout-is-console",
+                    option,
+                    "out",
+                    "-",
+                    "terminal-guard-input.txt",
+                ],
+                false,
+            );
+            assert_eq!(status, ExitCode::FAILURE, "{option}");
+            assert_eq!(stderr, b"stdout is a console, aborting\n", "{option}");
+            assert!(stdout.is_empty(), "{option}");
+        }
     }
 
     #[test]
