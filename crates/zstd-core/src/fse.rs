@@ -131,7 +131,9 @@ pub fn normalize_counts(
     let mut remaining = 1i32 << table_log;
     let mut largest = 0;
     let mut largest_probability = 0;
-    let mut normalized = vec![0; counts.len()];
+    let mut normalized = Vec::new();
+    normalized.try_reserve_exact(counts.len())?;
+    normalized.resize(counts.len(), 0);
 
     for (symbol, (&count, weight)) in counts.iter().zip(&mut normalized).enumerate() {
         let count = u64::from(count);
@@ -486,9 +488,12 @@ impl EncodeTable {
             return Err(CodecError::MaxSymbolValueTooLarge);
         }
 
-        let mut table_symbols = vec![0u8; table_size];
+        let mut table_symbols = Vec::new();
+        table_symbols.try_reserve_exact(table_size)?;
+        table_symbols.resize(table_size, 0u8);
         let mut cumulative = [0; MAX_SYMBOL_VALUE as usize + 1];
-        let mut transforms = Vec::with_capacity(counts.len());
+        let mut transforms = Vec::new();
+        transforms.try_reserve_exact(counts.len())?;
         let mut unreserved = table_size;
         let mut total = 0;
         for (symbol, &count) in counts.iter().enumerate() {
@@ -537,7 +542,9 @@ impl EncodeTable {
             }
         }
 
-        let mut states = vec![0; table_size];
+        let mut states = Vec::new();
+        states.try_reserve_exact(table_size)?;
+        states.resize(table_size, 0);
         for (state, symbol) in table_symbols.into_iter().enumerate() {
             let index = &mut cumulative[usize::from(symbol)];
             states[*index] = (table_size + state) as u16;

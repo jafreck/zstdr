@@ -176,7 +176,11 @@ impl EncodeTable {
             return Err(CodecError::ParameterOutOfBounds);
         }
 
-        let mut nodes = sort_nodes(counts);
+        let mut nodes = Vec::new();
+        // Sorting includes zero counts; the tree then has one fewer parent than leaves.
+        nodes.try_reserve_exact(counts.len().max(2 * leaves - 1))?;
+        nodes.resize(counts.len(), Node::default());
+        sort_nodes(counts, &mut nodes);
         nodes.truncate(leaves);
         build_tree(&mut nodes, leaves);
         if nodes[leaves - 1].bits.min(max_bits) > MAX_TABLE_LOG {
@@ -187,7 +191,7 @@ impl EncodeTable {
         for node in &nodes[..leaves] {
             lengths[usize::from(node.symbol)] = node.bits;
         }
-        Ok(Self::from_lengths(table_log, &lengths[..counts.len()]))
+        Self::from_lengths(table_log, &lengths[..counts.len()])
     }
 
     pub fn from_weights(weights: &Weights) -> Result<Self> {
@@ -219,10 +223,10 @@ impl EncodeTable {
         if total != 1 << table_log || rank_one < 2 || rank_one % 2 != 0 {
             return Err(CodecError::CorruptionDetected);
         }
-        Ok(Self::from_lengths(table_log, &lengths[..weights.len()]))
+        Self::from_lengths(table_log, &lengths[..weights.len()])
     }
 
-    fn from_lengths(table_log: u8, lengths: &[u8]) -> Self {
+    fn from_lengths(table_log: u8, lengths: &[u8]) -> Result<Self> {
         let mut per_length = [0u16; MAX_TABLE_LOG as usize + 1];
         for &bits in lengths {
             per_length[usize::from(bits)] += 1;
@@ -234,12 +238,12 @@ impl EncodeTable {
             next[bits] = value;
             value = (value + per_length[bits]) >> 1;
         }
-        let codes = lengths
-            .iter()
-            .map(|&bits| {
-                if bits == 0 {
-                    return Code::default();
-                }
+        let mut codes = Vec::new();
+        codes.try_reserve_exact(lengths.len())?;
+        for &bits in lengths {
+            let code = if bits == 0 {
+                Code::default()
+            } else {
                 let value = &mut next[usize::from(bits)];
                 let code = Code {
                     value: *value,
@@ -247,9 +251,10 @@ impl EncodeTable {
                 };
                 *value += 1;
                 code
-            })
-            .collect();
-        Self { table_log, codes }
+            };
+            codes.push(code);
+        }
+        Ok(Self { table_log, codes })
     }
 
     pub fn write_header(&self, dst: &mut [u8]) -> Result<usize> {
@@ -413,7 +418,7 @@ fn count_bucket(count: u32) -> usize {
     }
 }
 
-fn sort_nodes(counts: &[u32]) -> Vec<Node> {
+fn sort_nodes(counts: &[u32], nodes: &mut [Node]) {
     let mut buckets = [Bucket::default(); RANK_TABLE_SIZE];
     for &count in counts {
         buckets[count_bucket(count)].next += 1;
@@ -424,7 +429,6 @@ fn sort_nodes(counts: &[u32]) -> Vec<Node> {
         *bucket = Bucket { start, next: start };
         start += size;
     }
-    let mut nodes = vec![Node::default(); counts.len()];
     for (symbol, &count) in counts.iter().enumerate() {
         let bucket = &mut buckets[count_bucket(count)];
         nodes[bucket.next] = Node {
@@ -441,7 +445,6 @@ fn sort_nodes(counts: &[u32]) -> Vec<Node> {
         }
     }
     debug_assert!(nodes.windows(2).all(|pair| pair[0].count >= pair[1].count));
-    nodes
 }
 
 fn sort_bucket(mut nodes: &mut [Node]) {
