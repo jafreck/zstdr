@@ -334,6 +334,35 @@ pub(super) struct PreparedDictionary {
     pub(super) backing: Option<Arc<[u8]>>,
 }
 
+#[derive(Default)]
+pub(super) enum JobPrefix {
+    #[default]
+    Empty,
+    Dictionary(Arc<[u8]>),
+    Overlap(Vec<u8>),
+}
+
+impl JobPrefix {
+    fn owned_capacity(&self) -> usize {
+        match self {
+            Self::Overlap(bytes) => bytes.capacity(),
+            Self::Empty | Self::Dictionary(_) => 0,
+        }
+    }
+}
+
+impl Deref for JobPrefix {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Dictionary(bytes) => bytes,
+            Self::Overlap(bytes) => bytes,
+        }
+    }
+}
+
 /// Input owned by a worker, independent of subsequent input and parameter changes.
 pub(super) struct Job<'a> {
     pub id: u32,
@@ -343,7 +372,7 @@ pub(super) struct Job<'a> {
     pub dictionary: Option<PreparedDictionary>,
     /// Shared cache for worker-owned encoder contexts.
     pub contexts: Arc<CompressionContextPool>,
-    pub prefix: Arc<[u8]>,
+    pub prefix: JobPrefix,
     pub source: Vec<u8>,
     /// Ordered frame matches, whose offsets can refer beyond this job's prefix.
     pub ldm_sequences: &'a [Sequence],
@@ -699,8 +728,7 @@ pub(super) struct MtContext {
     round_pos: usize,
     rsync: Option<RSyncState>,
     input: Vec<u8>,
-    prefix: Arc<[u8]>,
-    owned_prefix_bytes: usize,
+    prefix: JobPrefix,
     prefix_pos: Option<usize>,
     next_job_id: u32,
     frame_ended: bool,
@@ -751,8 +779,7 @@ impl MtContext {
             round_pos: 0,
             rsync: None,
             input: Vec::new(),
-            prefix: Arc::default(),
-            owned_prefix_bytes: 0,
+            prefix: JobPrefix::Empty,
             prefix_pos: None,
             next_job_id: 0,
             frame_ended: false,
@@ -794,7 +821,7 @@ impl MtContext {
             + self.serial.sequences.memory_usage()?
             + self.jobs.capacity() * size_of::<Slot>()
             + self.input.capacity()
-            + self.owned_prefix_bytes;
+            + self.prefix.owned_capacity();
         if let Some(bytes) = self.local_dictionary_bytes {
             size += size_of::<CompressionDictionary>() + bytes;
         }
@@ -913,7 +940,9 @@ impl MtContext {
         }
 
         let (prefix, dictionary, local_dictionary_bytes) = match dictionary {
-            Some(FrameDictionary::Bytes(bytes, DictionaryContentType::Raw)) => (bytes, None, None),
+            Some(FrameDictionary::Bytes(bytes, DictionaryContentType::Raw)) => {
+                (JobPrefix::Dictionary(bytes), None, None)
+            }
             Some(FrameDictionary::Bytes(bytes, kind)) => {
                 let len = bytes.len();
                 let mut dictionary_params = ContextParameters::from_compression(parameters);
@@ -927,10 +956,10 @@ impl MtContext {
                     state: Arc::new(prepared),
                     backing: Some(bytes),
                 };
-                (Arc::default(), Some(prepared), Some(len))
+                (JobPrefix::Empty, Some(prepared), Some(len))
             }
-            Some(FrameDictionary::Prepared(prepared)) => (Arc::default(), Some(prepared), None),
-            None => (Arc::default(), None, None),
+            Some(FrameDictionary::Prepared(prepared)) => (JobPrefix::Empty, Some(prepared), None),
+            None => (JobPrefix::Empty, None, None),
         };
         self.outputs
             .set_buffer_size(CompressionParameters::compress_bound(section_size)?)?;
@@ -945,7 +974,6 @@ impl MtContext {
         self.rsync = rsync;
         self.input.clear();
         self.prefix = prefix;
-        self.owned_prefix_bytes = 0;
         self.prefix_pos = None;
         self.dictionary = dictionary;
         self.local_dictionary_bytes = local_dictionary_bytes;
@@ -1206,22 +1234,26 @@ impl MtContext {
         let source_size = self.input.len();
         let source_end = self.round_pos + source_size;
         let empty_last = last && id != 0 && source_size == 0;
+        let next_prefix = if last || self.target_prefix_size == 0 {
+            JobPrefix::Empty
+        } else {
+            let tail = &self.input[source_size.saturating_sub(self.target_prefix_size)..];
+            let mut overlap = Vec::new();
+            overlap.try_reserve_exact(tail.len())?;
+            overlap.extend_from_slice(tail);
+            JobPrefix::Overlap(overlap)
+        };
         let progress = Arc::new((
             Mutex::new(JobProgress {
                 retained_input_bytes: if empty_last {
                     0
                 } else {
-                    self.input.capacity() + self.owned_prefix_bytes
+                    self.input.capacity() + self.prefix.owned_capacity()
                 },
                 ..JobProgress::default()
             }),
             Condvar::new(),
         ));
-        let next_prefix: Arc<[u8]> = if last {
-            Arc::default()
-        } else {
-            Arc::from(&self.input[source_size.saturating_sub(self.target_prefix_size)..])
-        };
         let checksum_needed = last && options.frame.write_checksum;
 
         let prepared = if empty_last {
@@ -1252,7 +1284,7 @@ impl MtContext {
             } else {
                 None
             };
-            let prefix = Arc::clone(&self.prefix);
+            let prefix = std::mem::take(&mut self.prefix);
             let source = std::mem::take(&mut self.input);
             Some(PreparedJob::new(move || {
                 let (lock, wake) = &*state;
@@ -1339,7 +1371,6 @@ impl MtContext {
         });
         self.round_pos = source_end;
         self.prefix_pos = (!next_prefix.is_empty()).then_some(source_end - next_prefix.len());
-        self.owned_prefix_bytes = next_prefix.len();
         self.prefix = next_prefix;
         self.job_ready = prepared;
         Ok(())

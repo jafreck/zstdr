@@ -141,11 +141,7 @@ pub(super) fn decompress_block_internal(
     let mut use_prefetch = *dictionary_is_cold;
     if long_offsets || (!use_prefetch && history_size > (1 << 24) && sequence_count > ADVANCED_SEQS)
     {
-        let table = frame
-            .entropy
-            .sequences
-            .as_ref()
-            .map(|tables| &tables.offset);
+        let table = frame.entropy.sequence_tables().map(|tables| tables.offset);
         let info = get_offset_info(table, sequence_count)?;
         long_offsets &= info.max_nb_additional_bits > STREAM_ACCUMULATOR_MIN_32;
         if !use_prefetch {
@@ -385,10 +381,16 @@ pub(super) fn decode_literals_block(
             }
         }
         SymbolEncoding::Compressed | SymbolEncoding::Repeat => {
-            let repeat = encoding == SymbolEncoding::Repeat;
-            if repeat && frame.entropy.huffman.is_none() {
-                return Err(CodecError::CorruptedDictionary);
-            }
+            let repeated = if encoding == SymbolEncoding::Repeat {
+                Some(
+                    frame
+                        .entropy
+                        .huffman_table()
+                        .ok_or(CodecError::CorruptedDictionary)?,
+                )
+            } else {
+                None
+            };
             if src.len() < 5 {
                 return Err(CodecError::CorruptionDetected);
             }
@@ -432,12 +434,7 @@ pub(super) fn decode_literals_block(
             }
             // Owned scratch keeps unread literals separate from output in both modes.
             let literals = allocate_literals_buffer(&mut frame.literals, size)?;
-            if repeat {
-                let table = frame
-                    .entropy
-                    .huffman
-                    .as_ref()
-                    .ok_or(CodecError::CorruptedDictionary)?;
+            if let Some(table) = repeated {
                 table
                     .decode_payload(streams, payload, literals)
                     .map_err(entropy_error)?;
@@ -536,39 +533,28 @@ pub(super) fn decode_sequence_headers(
     if modes & 3 != 0 {
         return Err(CodecError::CorruptionDetected);
     }
+    let can_repeat = frame.entropy.sequence_tables().is_some();
     let mut read_table = |alphabet, shift| {
         build_sequence_table(
             &mut reader,
             alphabet,
             symbol_encoding(modes >> shift),
-            frame.entropy.sequences.is_some(),
+            can_repeat,
         )
         .map_err(entropy_error)
     };
     let literal_length = read_table(SequenceAlphabet::LiteralLength, 6)?;
     let offset = read_table(SequenceAlphabet::Offset, 4)?;
     let match_length = read_table(SequenceAlphabet::MatchLength, 2)?;
-    if let Some(tables) = &mut frame.entropy.sequences {
-        if let Some(table) = literal_length {
-            tables.literal_length = table;
-        }
-        if let Some(table) = offset {
-            tables.offset = table;
-        }
-        if let Some(table) = match_length {
-            tables.match_length = table;
-        }
-    } else {
-        let (Some(literal_length), Some(offset), Some(match_length)) =
-            (literal_length, offset, match_length)
-        else {
-            return Err(CodecError::CorruptionDetected);
-        };
-        frame.entropy.sequences = Some(SequenceTables {
-            literal_length,
-            offset,
-            match_length,
-        });
+    let tables = &mut frame.entropy.sequences;
+    if literal_length.is_some() {
+        tables.literal_length = literal_length;
+    }
+    if offset.is_some() {
+        tables.offset = offset;
+    }
+    if match_length.is_some() {
+        tables.match_length = match_length;
     }
     Ok((reader.position(), count))
 }
@@ -590,7 +576,7 @@ struct SequenceState<'table, 'src> {
 
 impl<'table, 'src> SequenceState<'table, 'src> {
     fn new(
-        tables: &'table SequenceTables,
+        tables: SequenceTables<&'table fse::DecodeTable>,
         payload: &'src [u8],
         repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
     ) -> Result<Self> {
@@ -736,8 +722,7 @@ fn decompress_sequences_impl<const QUEUED: bool>(
     if count != 0 {
         let tables = frame
             .entropy
-            .sequences
-            .as_ref()
+            .sequence_tables()
             .ok_or(CodecError::CorruptionDetected)?;
         let mut state = SequenceState::new(tables, src, frame.entropy.repeat_offsets)?;
         let mut emit =

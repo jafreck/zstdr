@@ -54,32 +54,88 @@ pub(crate) fn sequence_value(alphabet: SequenceAlphabet, symbol: u8) -> Result<(
 
 // The core FSE table owns the transition cells and table log. A complete set
 // of sequence tables can be repeated independently of the Huffman table.
-#[derive(Clone, Debug)]
-pub(crate) struct SequenceTables {
-    pub(crate) literal_length: fse::DecodeTable,
-    pub(crate) offset: fse::DecodeTable,
-    pub(crate) match_length: fse::DecodeTable,
+#[derive(Clone, Debug, Default)]
+struct SequenceTables<T> {
+    literal_length: T,
+    offset: T,
+    match_length: T,
+}
+
+#[derive(Debug)]
+pub(crate) struct DictionaryEntropy {
+    sequences: SequenceTables<fse::DecodeTable>,
+    huffman: huffman::DecodeTable,
+    repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct EntropyTables {
-    pub(crate) sequences: Option<SequenceTables>,
-    pub(crate) huffman: Option<huffman::DecodeTable>,
-    pub(crate) repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
+struct FrameEntropy {
+    // Retain the prepared tables even after dictionary history is displaced.
+    dictionary: Option<Arc<DecompressionDictionary>>,
+    sequences: SequenceTables<Option<fse::DecodeTable>>,
+    huffman: Option<huffman::DecodeTable>,
+    repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
 }
 
-impl Default for EntropyTables {
+impl Default for FrameEntropy {
     fn default() -> Self {
         Self {
-            sequences: None,
+            dictionary: None,
+            sequences: SequenceTables::default(),
             huffman: None,
             repeat_offsets: INITIAL_REPEAT_OFFSETS,
         }
     }
 }
 
+impl FrameEntropy {
+    fn from_owned(tables: DictionaryEntropy) -> Self {
+        Self {
+            dictionary: None,
+            sequences: SequenceTables {
+                literal_length: Some(tables.sequences.literal_length),
+                offset: Some(tables.sequences.offset),
+                match_length: Some(tables.sequences.match_length),
+            },
+            huffman: Some(tables.huffman),
+            repeat_offsets: tables.repeat_offsets,
+        }
+    }
+
+    fn prepared(&self) -> Option<&DictionaryEntropy> {
+        self.dictionary.as_ref()?.entropy()
+    }
+
+    fn huffman_table(&self) -> Option<&huffman::DecodeTable> {
+        self.huffman
+            .as_ref()
+            .or_else(|| self.prepared().map(|tables| &tables.huffman))
+    }
+
+    fn sequence_tables(&self) -> Option<SequenceTables<&fse::DecodeTable>> {
+        let prepared = self.prepared().map(|tables| &tables.sequences);
+        Some(SequenceTables {
+            literal_length: self
+                .sequences
+                .literal_length
+                .as_ref()
+                .or_else(|| prepared.map(|tables| &tables.literal_length))?,
+            offset: self
+                .sequences
+                .offset
+                .as_ref()
+                .or_else(|| prepared.map(|tables| &tables.offset))?,
+            match_length: self
+                .sequences
+                .match_length
+                .as_ref()
+                .or_else(|| prepared.map(|tables| &tables.match_length))?,
+        })
+    }
+}
+
 /// Reads a formatted dictionary's initial tables and locates its history bytes.
-pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(EntropyTables, usize)> {
+pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(DictionaryEntropy, usize)> {
     let corrupt = |_| CodecError::CorruptedDictionary;
     let mut remaining = dict
         .strip_prefix(&DICTIONARY_MAGIC.to_le_bytes())
@@ -121,13 +177,13 @@ pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(EntropyTables, 
     }
 
     Ok((
-        EntropyTables {
-            sequences: Some(SequenceTables {
+        DictionaryEntropy {
+            sequences: SequenceTables {
                 literal_length,
                 offset,
                 match_length,
-            }),
-            huffman: Some(huffman),
+            },
+            huffman,
             repeat_offsets,
         },
         dict.len() - history.len(),
@@ -341,7 +397,7 @@ impl History {
 
 #[derive(Clone, Debug, Default)]
 struct FrameState {
-    entropy: EntropyTables,
+    entropy: FrameEntropy,
     history: History,
     dictionary_id: u32,
     header_dictionary_id: u32,
@@ -394,7 +450,7 @@ impl FrameState {
             if dictionary.len() >= 8 && dictionary.starts_with(&DICTIONARY_MAGIC.to_le_bytes()) {
                 self.dictionary_id = dictionary_id(&dictionary);
                 let (entropy, history_start) = load_decompression_entropy(&dictionary)?;
-                self.entropy = entropy;
+                self.entropy = FrameEntropy::from_owned(entropy);
                 history_start
             } else {
                 0
@@ -1472,11 +1528,15 @@ impl Decoder {
         self.frame.begin(self.options.format);
         self.frame.dictionary_is_cold = cold;
         if let Some(dictionary) = dictionary {
-            let (id, history) = dictionary.copy_parameters(&mut self.frame.entropy);
-            self.frame.dictionary_id = id;
+            if let Some(tables) = dictionary.entropy() {
+                self.frame.entropy.dictionary = Some(Arc::clone(dictionary));
+                self.frame.entropy.repeat_offsets = tables.repeat_offsets;
+            }
+            self.frame.dictionary_id = dictionary.id();
+            // Unlike direct insertion, prepared dictionaries register the full span.
             self.frame.history.prefix = Some(HistorySegment {
                 buffer: HistoryBuffer::PreparedDictionary(Arc::clone(dictionary)),
-                bytes: 0..history.len(),
+                bytes: 0..dictionary.content_size(),
             });
         }
     }
@@ -3236,6 +3296,53 @@ mod decompress_internal_tests {
     }
 
     #[test]
+    fn prepared_dictionary_shares_tables_and_resets_frame_local_replacements() {
+        let (bytes, _) = formatted_dictionary(7);
+        let dictionary = Arc::new(
+            DecompressionDictionary::new(bytes.into(), DictionaryContentType::Full).unwrap(),
+        );
+        let prepared = dictionary.entropy().unwrap();
+        let shared_tables = |entropy: &FrameEntropy| {
+            let tables = entropy.sequence_tables().unwrap();
+            [
+                std::ptr::eq(entropy.huffman_table().unwrap(), &prepared.huffman),
+                std::ptr::eq(tables.literal_length, &prepared.sequences.literal_length),
+                std::ptr::eq(tables.offset, &prepared.sequences.offset),
+                std::ptr::eq(tables.match_length, &prepared.sequences.match_length),
+            ]
+        };
+        // Reuse the prepared Huffman table, replace Huffman and LL while
+        // repeating OF and ML, then reuse the replacement Huffman table.
+        let src = b"\x28\xb5\x2f\xfd\x21\x07\x0f\
+                    \x2c\0\0\x43\x40\0\x15\0\
+                    \x5c\0\0\x42\xc0\0\x81\x01\x15\x01\x7c\0\0\x40\
+                    \x2d\0\0\x43\x40\0\x15\0";
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+
+        for _ in 0..2 {
+            decoder.decompress_begin_using_ddict(Some(&dictionary));
+            let entropy = &decoder.frame.entropy;
+            assert_eq!(shared_tables(entropy), [true; 4]);
+            assert_eq!(entropy.repeat_offsets, [1, 4, 8]);
+
+            let mut output = [0; 15];
+            assert_eq!(
+                decoder.decompress_frame(&mut FrameBuffers {
+                    input: FrameInput::Separate(src),
+                    output: 0..output.len(),
+                    storage: &mut output,
+                }),
+                Ok((src.len(), 15))
+            );
+            assert_eq!(output, [0, 1, 0, 1, 0, 1, 0, 1, 2, 1, 2, 1, 2, 1, 2]);
+
+            let entropy = &decoder.frame.entropy;
+            assert_eq!(shared_tables(entropy), [false, false, true, true]);
+            assert_eq!(entropy.repeat_offsets, [4, 1, 8]);
+        }
+    }
+
+    #[test]
     fn dictionary_id_needs_only_a_complete_magic_and_id() {
         let id = 0x7856_3412u32;
         let mut header = [0; 8];
@@ -3294,7 +3401,6 @@ mod decompress_internal_tests {
         let (mut dict, header_size) = formatted_dictionary(123);
 
         let (tables, consumed) = load_decompression_entropy(&dict).unwrap();
-        assert!(tables.huffman.is_some() && tables.sequences.is_some());
         assert_eq!(tables.repeat_offsets, [1, 4, 8]);
         assert_eq!(consumed, header_size);
         assert!(matches!(
@@ -3326,14 +3432,16 @@ mod decompress_internal_tests {
             frame.history.prefix.as_ref().unwrap().dictionary_bytes(),
             Some(&b"abc"[..])
         );
-        assert!(frame.entropy.huffman.is_none());
+        assert!(frame.entropy.huffman_table().is_none());
 
         let (formatted, header_size) = formatted_dictionary(123);
         frame
             .insert_dictionary(Arc::from(formatted.as_slice()))
             .unwrap();
         assert_eq!(frame.dictionary_id, 123);
-        assert!(frame.entropy.huffman.is_some() && frame.entropy.sequences.is_some());
+        assert!(
+            frame.entropy.huffman_table().is_some() && frame.entropy.sequence_tables().is_some()
+        );
         assert_eq!(
             frame.history.prefix.as_ref().unwrap().dictionary_bytes(),
             Some(&formatted[header_size..])
@@ -3360,7 +3468,9 @@ mod decompress_internal_tests {
             (0, 0, 0)
         );
         assert!(frame.history.prefix.is_none() && frame.history.external.is_none());
-        assert!(frame.entropy.huffman.is_none() && frame.entropy.sequences.is_none());
+        assert!(
+            frame.entropy.huffman_table().is_none() && frame.entropy.sequence_tables().is_none()
+        );
         assert_eq!(frame.entropy.repeat_offsets, INITIAL_REPEAT_OFFSETS);
     }
 

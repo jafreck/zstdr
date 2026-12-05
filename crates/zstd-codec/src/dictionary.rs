@@ -6,7 +6,7 @@ use std::{mem::size_of, sync::Arc};
 
 use zstd_core::{fse, huffman};
 
-use crate::decode::{load_decompression_entropy, EntropyTables};
+use crate::decode::{load_decompression_entropy, DictionaryEntropy};
 use crate::encode::{create_cdict_advanced, create_cdict_at_level, PreparedCompressionDictionary};
 use crate::wire::{SequenceAlphabet, DICTIONARY_MAGIC};
 use crate::{CodecError, CompressionParameters, DictionaryContentType, Result};
@@ -63,7 +63,7 @@ impl CompressionDictionary {
 #[derive(Debug)]
 pub struct DecompressionDictionary {
     content: DecompressionContent,
-    entropy: Option<EntropyTables>,
+    entropy: Option<DictionaryEntropy>,
     entropy_bytes: usize,
     id: u32,
 }
@@ -197,16 +197,8 @@ impl DecompressionDictionary {
             }
     }
 
-    /// Seeds frame-local entropy and returns the dictionary ID and history.
-    pub(crate) fn copy_parameters(&self, entropy: &mut EntropyTables) -> (u32, &[u8]) {
-        if let Some(prepared) = &self.entropy {
-            entropy.clone_from(prepared);
-        } else {
-            entropy.huffman = None;
-            entropy.sequences = None;
-        }
-        // The prepared path registers the full span, unlike direct insertion.
-        (self.id(), self.content())
+    pub(crate) fn entropy(&self) -> Option<&DictionaryEntropy> {
+        self.entropy.as_ref()
     }
 }
 
@@ -421,19 +413,16 @@ mod tests {
     }
 
     #[test]
-    fn formatted_dictionary_seeds_entropy_independently_of_id() {
+    fn formatted_dictionary_retains_entropy_independently_of_id() {
         let mut bytes = formatted_dictionary(&[128, 0x10], [5; 3]);
-        let mut entropy = EntropyTables::default();
         let full =
             DecompressionDictionary::from_slice(&bytes, DictionaryContentType::Full).unwrap();
-        assert_eq!(full.copy_parameters(&mut entropy), (0, bytes.as_slice()));
-        assert!(entropy.huffman.is_some() && entropy.sequences.is_some());
-        assert_eq!(entropy.repeat_offsets, [3, 2, 1]);
+        assert_eq!(full.id(), 0);
+        assert_eq!(full.content(), bytes.as_slice());
+        assert!(full.entropy().is_some());
 
         let raw = DecompressionDictionary::from_slice(&bytes, DictionaryContentType::Raw).unwrap();
-        raw.copy_parameters(&mut entropy);
-        assert!(entropy.huffman.is_none() && entropy.sequences.is_none());
-        assert_eq!(entropy.repeat_offsets, [3, 2, 1]);
+        assert!(raw.entropy().is_none());
         assert_eq!(
             full.memory_size() - raw.memory_size(),
             2048 * 6 + 3 * 32 * 4
