@@ -138,7 +138,8 @@ struct Code {
 #[derive(Clone, Debug)]
 pub struct EncodeTable {
     table_log: u8,
-    codes: Vec<Code>,
+    symbol_count: usize,
+    codes: [Code; SYMBOL_COUNT],
 }
 
 fn table_counts(counts: &[u32]) -> Result<&[u32]> {
@@ -238,23 +239,22 @@ impl EncodeTable {
             next[bits] = value;
             value = (value + per_length[bits]) >> 1;
         }
-        let mut codes = Vec::new();
-        codes.try_reserve_exact(lengths.len())?;
-        for &bits in lengths {
-            let code = if bits == 0 {
-                Code::default()
-            } else {
+        let mut codes = [Code::default(); SYMBOL_COUNT];
+        for (slot, &bits) in codes.iter_mut().zip(lengths.iter()) {
+            if bits != 0 {
                 let value = &mut next[usize::from(bits)];
-                let code = Code {
+                *slot = Code {
                     value: *value,
                     bits,
                 };
                 *value += 1;
-                code
-            };
-            codes.push(code);
+            }
         }
-        Ok(Self { table_log, codes })
+        Ok(Self {
+            table_log,
+            symbol_count: lengths.len(),
+            codes,
+        })
     }
 
     pub fn write_header(&self, dst: &mut [u8]) -> Result<usize> {
@@ -262,8 +262,8 @@ impl EncodeTable {
             .split_first_mut()
             .ok_or(CodecError::DestinationTooSmall)?;
         let mut weights = [0; SYMBOL_COUNT - 1];
-        let weights = &mut weights[..self.codes.len() - 1];
-        for (weight, code) in weights.iter_mut().zip(&self.codes) {
+        let weights = &mut weights[..self.symbol_count - 1];
+        for (weight, code) in weights.iter_mut().zip(&self.codes[..self.symbol_count]) {
             if code.bits != 0 {
                 *weight = self.table_log + 1 - code.bits;
             }
@@ -290,8 +290,9 @@ impl EncodeTable {
         Ok(size + 1)
     }
 
+    #[inline(always)]
     pub fn bit_len(&self, symbol: u8) -> Option<u8> {
-        let bits = self.codes.get(usize::from(symbol))?.bits;
+        let bits = self.codes[usize::from(symbol)].bits;
         (bits != 0).then_some(bits)
     }
 
@@ -350,18 +351,51 @@ impl EncodeTable {
     }
 
     fn encode_stream(&self, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>> {
-        if dst.len() < 8 {
+        if dst.len() <= size_of::<usize>() {
             return Ok(None);
         }
-        let mut writer = BitWriter::new(dst);
-        // The shared bit writer drains complete bytes, so it needs no second accumulator.
-        for &symbol in src.iter().rev() {
-            let code = self
-                .codes
-                .get(usize::from(symbol))
-                .filter(|code| code.bits != 0)
-                .ok_or(CodecError::MaxSymbolValueTooSmall)?;
-            match writer.write_bits(u64::from(code.value), code.bits) {
+        let codes = &self.codes;
+        let mut written = 0usize;
+        let mut container = 0u64;
+        let mut bit_pos = 0u32;
+        let mut idx = src.len();
+        let safe_limit = dst.len().saturating_sub(16);
+
+        // Fast 4-symbol batched loop: each Huffman code is <= 12 bits, so after
+        // flushing whole bytes (leaving bit_pos <= 7), 4 codes (<= 48 bits)
+        // always fit in `container` (7 + 48 = 55 <= 64) with one 8-byte store.
+        while idx >= 4 && written <= safe_limit {
+            let c0 = codes[usize::from(src[idx - 1])];
+            let c1 = codes[usize::from(src[idx - 2])];
+            let c2 = codes[usize::from(src[idx - 3])];
+            let c3 = codes[usize::from(src[idx - 4])];
+            if (c0.bits == 0) | (c1.bits == 0) | (c2.bits == 0) | (c3.bits == 0) {
+                return Err(CodecError::MaxSymbolValueTooSmall);
+            }
+            container |= u64::from(c0.value) << bit_pos;
+            bit_pos += u32::from(c0.bits);
+            container |= u64::from(c1.value) << bit_pos;
+            bit_pos += u32::from(c1.bits);
+            container |= u64::from(c2.value) << bit_pos;
+            bit_pos += u32::from(c2.bits);
+            container |= u64::from(c3.value) << bit_pos;
+            bit_pos += u32::from(c3.bits);
+
+            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
+            let bytes = (bit_pos >> 3) as usize;
+            written += bytes;
+            container >>= bytes * 8;
+            bit_pos &= 7;
+            idx -= 4;
+        }
+
+        let mut writer = BitWriter::from_raw(dst, written, container, bit_pos);
+        for &symbol in src[..idx].iter().rev() {
+            let code = codes[usize::from(symbol)];
+            if code.bits == 0 {
+                return Err(CodecError::MaxSymbolValueTooSmall);
+            }
+            match writer.write_bits_fast(u64::from(code.value), code.bits) {
                 Ok(()) => {}
                 Err(CodecError::DestinationTooSmall) => return Ok(None),
                 Err(error) => return Err(error),
@@ -819,22 +853,70 @@ impl DecodeTable {
         mut dst: &mut [u8],
         double: bool,
     ) -> Result<()> {
+        if self.log == DECODER_FAST_TABLE_LOG {
+            if double {
+                if let Ok(table) = <&[DoubleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(
+                    self.double.as_slice(),
+                ) {
+                    let mut pos = 0usize;
+                    while pos + 10 <= dst.len() && reader.can_fast_refill() {
+                        let mut window = reader.fast_window();
+                        let mut consumed = 0u32;
+                        for _ in 0..5 {
+                            let (sequence, bits, emitted) = table[(window >> 53) as usize];
+                            dst[pos..pos + 2].copy_from_slice(&sequence.to_le_bytes());
+                            pos += usize::from(emitted);
+                            window <<= bits;
+                            consumed += u32::from(bits);
+                        }
+                        reader.advance_consumed(consumed);
+                    }
+                    dst = &mut dst[pos..];
+                }
+            } else if let Ok(table) = <&[SingleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(
+                self.single.as_slice(),
+            ) {
+                let mut pos = 0usize;
+                while pos + 5 <= dst.len() && reader.can_fast_refill() {
+                    let mut window = reader.fast_window();
+                    let mut consumed = 0u32;
+                    for slot in &mut dst[pos..pos + 5] {
+                        let entry = table[(window >> 53) as usize];
+                        *slot = entry.symbol;
+                        window <<= entry.bits;
+                        consumed += u32::from(entry.bits);
+                    }
+                    pos += 5;
+                    reader.advance_consumed(consumed);
+                }
+                dst = &mut dst[pos..];
+            }
+        }
+
         if double {
-            while dst.len() >= 2 {
+            let mut pos = 0usize;
+            while pos + 2 <= dst.len() {
+                reader.refill();
                 let index = reader.peek_padded(self.log)? as usize;
                 let (sequence, bits, symbols) = self.double[index];
-                reader.read_bits(bits)?;
-                let (prefix, rest) = dst.split_at_mut(usize::from(symbols));
-                prefix.copy_from_slice(&sequence.to_le_bytes()[..prefix.len()]);
-                dst = rest;
+                reader.read_bits_fast(bits)?;
+                if symbols == 2 {
+                    dst[pos..pos + 2].copy_from_slice(&sequence.to_le_bytes());
+                    pos += 2;
+                } else {
+                    dst[pos] = sequence as u8;
+                    pos += 1;
+                }
             }
+            dst = &mut dst[pos..];
         }
         // Unlike the reference X2 tail, do not consume the second code of a pair
         // when only one output byte remains.
         for byte in dst {
+            reader.refill();
             let index = reader.peek_padded(self.log)? as usize;
             let entry = self.single[index];
-            reader.read_bits(entry.bits)?;
+            reader.read_bits_fast(entry.bits)?;
             *byte = entry.symbol;
         }
         // Unlike the reference four-stream fast wrappers, require input exhaustion
@@ -851,42 +933,118 @@ impl DecodeTable {
         outputs: &mut [&mut [u8]; 4],
         double: bool,
     ) -> Result<()> {
-        const LOOKUPS: usize = 5;
-        const BATCH_BITS: u8 = DECODER_FAST_TABLE_LOG * LOOKUPS as u8;
-        let batch_output = if double { 2 * LOOKUPS } else { LOOKUPS };
-        while outputs.iter().all(|dst| dst.len() >= batch_output)
-            && readers
-                .iter()
-                .all(|reader| reader.remaining_bits() >= usize::from(BATCH_BITS))
-        {
-            // Refill each window within its own stream. The low set bit tracks
-            // how many bits the five lookups consume before the next refill.
-            let mut windows = [0; 4];
-            for (window, reader) in windows.iter_mut().zip(readers.iter()) {
-                *window =
-                    (reader.peek_padded(BATCH_BITS)? << (u64::BITS - u32::from(BATCH_BITS))) | 1;
-            }
-            for _ in 0..LOOKUPS {
-                if double {
-                    for stream in 0..4 {
-                        decode_4x2_symbol(stream, true, &mut windows, outputs, &self.double)?;
-                    }
-                } else {
-                    for (window, output) in windows.iter_mut().zip(outputs.iter_mut()) {
-                        let index =
-                            (*window >> (u64::BITS - u32::from(DECODER_FAST_TABLE_LOG))) as usize;
-                        let entry = self.single[index];
-                        *window <<= entry.bits;
-                        let (byte, rest) = std::mem::take(output).split_at_mut(1);
-                        byte[0] = entry.symbol;
-                        *output = rest;
-                    }
+        const TABLE_LEN: usize = 1 << DECODER_FAST_TABLE_LOG;
+        let [r0, r1, r2, r3] = readers;
+        let [out0, out1, out2, out3] = outputs;
+        let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
+
+        if double {
+            let Ok(table) = <&[DoubleDecodeEntry; TABLE_LEN]>::try_from(self.double.as_slice())
+            else {
+                return Ok(());
+            };
+            let lim0 = out0.len().saturating_sub(10);
+            let lim1 = out1.len().saturating_sub(10);
+            let lim2 = out2.len().saturating_sub(10);
+            let lim3 = out3.len().saturating_sub(10);
+            while p0 <= lim0
+                && p1 <= lim1
+                && p2 <= lim2
+                && p3 <= lim3
+                && r0.can_fast_refill()
+                && r1.can_fast_refill()
+                && r2.can_fast_refill()
+                && r3.can_fast_refill()
+            {
+                let mut w0 = r0.fast_window();
+                let mut w1 = r1.fast_window();
+                let mut w2 = r2.fast_window();
+                let mut w3 = r3.fast_window();
+                let (mut c0, mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32, 0u32);
+                // 5 X2 lookups consume at most 5 * 11 = 55 <= 57 valid bits per stream.
+                for _ in 0..5 {
+                    let (s0, b0, n0) = table[(w0 >> 53) as usize];
+                    let (s1, b1, n1) = table[(w1 >> 53) as usize];
+                    let (s2, b2, n2) = table[(w2 >> 53) as usize];
+                    let (s3, b3, n3) = table[(w3 >> 53) as usize];
+                    out0[p0..p0 + 2].copy_from_slice(&s0.to_le_bytes());
+                    out1[p1..p1 + 2].copy_from_slice(&s1.to_le_bytes());
+                    out2[p2..p2 + 2].copy_from_slice(&s2.to_le_bytes());
+                    out3[p3..p3 + 2].copy_from_slice(&s3.to_le_bytes());
+                    p0 += usize::from(n0);
+                    p1 += usize::from(n1);
+                    p2 += usize::from(n2);
+                    p3 += usize::from(n3);
+                    w0 <<= b0;
+                    w1 <<= b1;
+                    w2 <<= b2;
+                    w3 <<= b3;
+                    c0 += u32::from(b0);
+                    c1 += u32::from(b1);
+                    c2 += u32::from(b2);
+                    c3 += u32::from(b3);
                 }
+                r0.advance_consumed(c0);
+                r1.advance_consumed(c1);
+                r2.advance_consumed(c2);
+                r3.advance_consumed(c3);
             }
-            for (reader, window) in readers.iter_mut().zip(windows) {
-                reader.read_bits(window.trailing_zeros() as u8)?;
+        } else {
+            let Ok(table) = <&[SingleDecodeEntry; TABLE_LEN]>::try_from(self.single.as_slice())
+            else {
+                return Ok(());
+            };
+            let lim0 = out0.len().saturating_sub(5);
+            let lim1 = out1.len().saturating_sub(5);
+            let lim2 = out2.len().saturating_sub(5);
+            let lim3 = out3.len().saturating_sub(5);
+            while p0 <= lim0
+                && p1 <= lim1
+                && p2 <= lim2
+                && p3 <= lim3
+                && r0.can_fast_refill()
+                && r1.can_fast_refill()
+                && r2.can_fast_refill()
+                && r3.can_fast_refill()
+            {
+                let mut w0 = r0.fast_window();
+                let mut w1 = r1.fast_window();
+                let mut w2 = r2.fast_window();
+                let mut w3 = r3.fast_window();
+                let (mut c0, mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32, 0u32);
+                for k in 0..5 {
+                    let e0 = table[(w0 >> 53) as usize];
+                    let e1 = table[(w1 >> 53) as usize];
+                    let e2 = table[(w2 >> 53) as usize];
+                    let e3 = table[(w3 >> 53) as usize];
+                    out0[p0 + k] = e0.symbol;
+                    out1[p1 + k] = e1.symbol;
+                    out2[p2 + k] = e2.symbol;
+                    out3[p3 + k] = e3.symbol;
+                    w0 <<= e0.bits;
+                    w1 <<= e1.bits;
+                    w2 <<= e2.bits;
+                    w3 <<= e3.bits;
+                    c0 += u32::from(e0.bits);
+                    c1 += u32::from(e1.bits);
+                    c2 += u32::from(e2.bits);
+                    c3 += u32::from(e3.bits);
+                }
+                p0 += 5;
+                p1 += 5;
+                p2 += 5;
+                p3 += 5;
+                r0.advance_consumed(c0);
+                r1.advance_consumed(c1);
+                r2.advance_consumed(c2);
+                r3.advance_consumed(c3);
             }
         }
+
+        *out0 = &mut std::mem::take(out0)[p0..];
+        *out1 = &mut std::mem::take(out1)[p1..];
+        *out2 = &mut std::mem::take(out2)[p2..];
+        *out3 = &mut std::mem::take(out3)[p3..];
         Ok(())
     }
 }
@@ -1036,6 +1194,7 @@ fn reuse_table(
 }
 
 /// Entries hold the little-endian symbol pair, bits consumed, and bytes emitted.
+#[cfg(test)]
 pub(crate) fn decode_4x2_symbol(
     stream: usize,
     decode_last_stream: bool,
@@ -1269,7 +1428,10 @@ mod tests {
             ),
         ] {
             let table = EncodeTable::from_counts(counts, 4)?;
-            let lengths: Vec<_> = table.codes.iter().map(|code| code.bits).collect();
+            let lengths: Vec<_> = table.codes[..table.symbol_count]
+                .iter()
+                .map(|code| code.bits)
+                .collect();
             assert_eq!(lengths, expected);
         }
         assert_eq!(optimal_table_log(&counts, 7, true)?, 5);

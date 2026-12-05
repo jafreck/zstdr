@@ -114,19 +114,23 @@ pub(super) fn fill_hash_table(
     }
 }
 
-type Match4Found = fn(&[u8], Option<&[u8]>) -> bool;
-
-fn match4_found_cmov(current: &[u8], candidate: Option<&[u8]>) -> bool {
-    let word = candidate.and_then(<[u8]>::first_chunk::<4>);
-    let candidate = word.unwrap_or(&[0x12, 0x34, 0x56, 0x78]);
-    current.first_chunk::<4>() == Some(candidate) && word.is_some()
-}
-
-fn match4_found_branch(current: &[u8], candidate: Option<&[u8]>) -> bool {
-    let Some(word) = candidate.and_then(<[u8]>::first_chunk::<4>) else {
-        return false;
-    };
-    current.first_chunk::<4>() == Some(word)
+#[inline(always)]
+fn match4_found<const USE_CMOV: bool>(current: &[u8], candidate: Option<&[u8]>) -> bool {
+    if USE_CMOV {
+        let word = candidate.and_then(<[u8]>::first_chunk::<4>);
+        let candidate = word.unwrap_or(&[0x12, 0x34, 0x56, 0x78]);
+        current
+            .first_chunk::<4>()
+            .is_some_and(|a| u32::from_ne_bytes(*a) == u32::from_ne_bytes(*candidate))
+            && word.is_some()
+    } else {
+        let Some(word) = candidate.and_then(<[u8]>::first_chunk::<4>) else {
+            return false;
+        };
+        current
+            .first_chunk::<4>()
+            .is_some_and(|a| u32::from_ne_bytes(*a) == u32::from_ne_bytes(*word))
+    }
 }
 
 struct BlockInput<'a> {
@@ -149,6 +153,7 @@ impl<'a> BlockInput<'a> {
         })
     }
 
+    #[inline(always)]
     fn at(&self, index: usize) -> &'a [u8] {
         &self.prefix[index - self.origin..]
     }
@@ -164,15 +169,18 @@ struct FastSearch<'a> {
 }
 
 impl FastSearch<'_> {
+    #[inline(always)]
     fn hash<const MLS: u32>(&self, index: usize) -> usize {
         hash_bytes(self.input.at(index), self.hash_log, MLS)
     }
 
+    #[inline(always)]
     fn insert<const MLS: u32>(&mut self, index: usize) {
         let hash = self.hash::<MLS>(index);
         self.table[hash] = index as u32;
     }
 
+    #[inline(always)]
     fn segment(&self, index: usize) -> Option<&[u8]> {
         if index < self.prefix_limit {
             let start = self.prefix_limit - self.dictionary.len();
@@ -182,13 +190,21 @@ impl FastSearch<'_> {
         }
     }
 
-    fn matches(&self, current: usize, index: usize, found: Match4Found) -> bool {
-        found(
-            self.input.at(current),
-            (index < current).then(|| self.segment(index)).flatten(),
-        )
+    #[inline(always)]
+    fn matches<const EXTERNAL: bool, const USE_CMOV: bool>(
+        &self,
+        current: usize,
+        index: usize,
+    ) -> bool {
+        let candidate = if EXTERNAL {
+            (index < current).then(|| self.segment(index)).flatten()
+        } else {
+            (index < current && index >= self.prefix_limit).then(|| self.input.at(index))
+        };
+        match4_found::<USE_CMOV>(self.input.at(current), candidate)
     }
 
+    #[inline(always)]
     fn repeat_index<const SEGMENTED: bool>(&self, current: usize, distance: u32) -> Option<usize> {
         if distance == 0 {
             return None;
@@ -199,9 +215,10 @@ impl FastSearch<'_> {
         } else {
             (index >= self.input.origin).then(|| self.input.at(index))
         };
-        match4_found_branch(self.input.at(current), candidate).then_some(index)
+        match4_found::<false>(self.input.at(current), candidate).then_some(index)
     }
 
+    #[inline(always)]
     fn match_length<const SEGMENTED: bool>(&self, current: usize, index: usize) -> usize {
         let remaining = self.input.at(current + 4);
         if SEGMENTED && index < self.prefix_limit {
@@ -216,8 +233,14 @@ impl FastSearch<'_> {
         }
     }
 
-    fn extend_match(&self, anchor: usize, current: usize, index: usize) -> (usize, usize) {
-        let (segment, segment_index) = if index < self.prefix_limit {
+    #[inline(always)]
+    fn extend_match<const SEGMENTED: bool>(
+        &self,
+        anchor: usize,
+        current: usize,
+        index: usize,
+    ) -> (usize, usize) {
+        let (segment, segment_index) = if SEGMENTED && index < self.prefix_limit {
             (
                 self.dictionary,
                 index - (self.prefix_limit - self.dictionary.len()),
@@ -233,15 +256,17 @@ impl FastSearch<'_> {
             .count();
         (
             current - backwards,
-            self.match_length::<true>(current, index) + backwards,
+            self.match_length::<SEGMENTED>(current, index) + backwards,
         )
     }
 
+    #[inline(always)]
     fn store(&mut self, anchor: usize, start: usize, code: u32, length: usize) -> Result<()> {
         self.store
             .store_seq(&self.input.at(anchor)[..start - anchor], code, length)
     }
 
+    #[inline(always)]
     fn finish_match<const MLS: u32, const SEGMENTED: bool>(
         &mut self,
         current: usize,
@@ -278,12 +303,7 @@ fn compress_block_fast_no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
     reps: &mut Repcodes,
     source: Range<u32>,
 ) -> Result<usize> {
-    let found = if USE_CMOV {
-        match4_found_cmov as Match4Found
-    } else {
-        match4_found_branch
-    };
-    compress_paired::<MLS, false>(state, store, reps, source, found)
+    compress_paired::<MLS, false, USE_CMOV>(state, store, reps, source)
 }
 
 fn compress_block_fast_ext_dict_generic<const MLS: u32>(
@@ -292,15 +312,14 @@ fn compress_block_fast_ext_dict_generic<const MLS: u32>(
     reps: &mut Repcodes,
     source: Range<u32>,
 ) -> Result<usize> {
-    compress_paired::<MLS, true>(state, store, reps, source, match4_found_branch)
+    compress_paired::<MLS, true, false>(state, store, reps, source)
 }
 
-fn compress_paired<const MLS: u32, const EXTERNAL: bool>(
+fn compress_paired<const MLS: u32, const EXTERNAL: bool, const USE_CMOV: bool>(
     state: &mut MatchState,
     store: &mut SequenceStore,
     reps: &mut Repcodes,
     source: Range<u32>,
-    found: Match4Found,
 ) -> Result<usize> {
     let input = BlockInput::new(&state.window, source.clone())?;
     let params = state.parameters;
@@ -399,13 +418,13 @@ fn compress_paired<const MLS: u32, const EXTERNAL: bool>(
                 );
             }
 
-            if search.matches(ip0, index, found) {
+            if search.matches::<EXTERNAL, USE_CMOV>(ip0, index) {
                 if !EXTERNAL {
                     search.table[hash1] = ip1 as u32;
                 }
                 let distance = (ip0 - index) as u32;
                 offsets = [distance, offsets[0]];
-                let (start, length) = search.extend_match(anchor, ip0, index);
+                let (start, length) = search.extend_match::<EXTERNAL>(anchor, ip0, index);
                 break (start, length, offset_to_offbase(distance));
             }
 
@@ -414,13 +433,13 @@ fn compress_paired<const MLS: u32, const EXTERNAL: bool>(
             hash1 = search.hash::<MLS>(ip2);
             (ip0, ip1, ip2) = (ip1, ip2, ip3);
             search.table[hash0] = ip0 as u32;
-            if search.matches(ip0, index, found) {
+            if search.matches::<EXTERNAL, USE_CMOV>(ip0, index) {
                 if !EXTERNAL && step <= 4 {
                     search.table[hash1] = ip1 as u32;
                 }
                 let distance = (ip0 - index) as u32;
                 offsets = [distance, offsets[0]];
-                let (start, length) = search.extend_match(anchor, ip0, index);
+                let (start, length) = search.extend_match::<EXTERNAL>(anchor, ip0, index);
                 break (start, length, offset_to_offbase(distance));
             }
 
@@ -535,19 +554,19 @@ fn compress_block_fast_dict_match_state_generic<const MLS: u32>(
                 let previous = dict_index as usize + index_delta;
                 if dict_index > dict.window.dictionary_limit
                     && previous < prefix_limit
-                    && search.matches(ip0, previous, match4_found_branch)
+                    && search.matches::<true, false>(ip0, previous)
                 {
                     let distance = (ip0 - previous) as u32;
                     offsets = [distance, offsets[0]];
-                    let (start, length) = search.extend_match(anchor, ip0, previous);
+                    let (start, length) = search.extend_match::<true>(anchor, ip0, previous);
                     break (start, length, offset_to_offbase(distance));
                 }
             }
 
-            if index >= prefix_limit && search.matches(ip0, index, match4_found_cmov) {
+            if index >= prefix_limit && search.matches::<false, true>(ip0, index) {
                 let distance = (ip0 - index) as u32;
                 offsets = [distance, offsets[0]];
-                let (start, length) = search.extend_match(anchor, ip0, index);
+                let (start, length) = search.extend_match::<true>(anchor, ip0, index);
                 break (start, length, offset_to_offbase(distance));
             }
 

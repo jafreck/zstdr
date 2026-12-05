@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use super::{
-    compare_packed_tags, count_2segments, hash_bytes, offset_to_offbase, write_tagged_index,
+    compare_packed_tags, count, count_2segments, hash_bytes, offset_to_offbase, write_tagged_index,
     CodecError, CompressionParameters, DictionaryMode, DictionaryTableLoad, MatchState, Repcodes,
     Result, SequenceStore, TableFillPurpose, Window, HASH_READ_SIZE, REPCODE1_TO_OFFBASE,
     SEARCH_STRENGTH, SHORT_CACHE_TAG_BITS,
@@ -51,18 +51,22 @@ impl<'a> Segment<'a> {
         Ok(prefix)
     }
 
+    #[inline(always)]
     fn end(self) -> usize {
         self.start + self.bytes.len()
     }
 
+    #[inline(always)]
     fn get(self, index: usize) -> Option<&'a [u8]> {
         self.bytes.get(index.checked_sub(self.start)?..)
     }
 
+    #[inline(always)]
     fn at(self, index: usize) -> &'a [u8] {
         &self.bytes[index - self.start..]
     }
 
+    #[inline(always)]
     fn from(self, start: usize) -> Self {
         let start = start.max(self.start);
         Self {
@@ -81,6 +85,7 @@ struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
+    #[inline(always)]
     fn prefix(segment: Segment<'a>, index: usize, ip: usize) -> Option<Self> {
         (index < ip && index >= segment.start).then(|| Self {
             segment,
@@ -90,6 +95,7 @@ impl<'a> Candidate<'a> {
         })
     }
 
+    #[inline(always)]
     fn dictionary(
         segment: Segment<'a>,
         index: usize,
@@ -106,20 +112,38 @@ impl<'a> Candidate<'a> {
         })
     }
 
+    #[inline(always)]
     fn matching(self, input: &[u8], width: usize) -> Option<Self> {
-        let candidate = self.segment.get(self.index)?.get(..width)?;
-        (candidate == &input[..width]).then_some(self)
+        let candidate = self.segment.get(self.index)?;
+        let eq = match width {
+            4 => candidate
+                .first_chunk::<4>()
+                .zip(input.first_chunk::<4>())
+                .is_some_and(|(a, b)| u32::from_ne_bytes(*a) == u32::from_ne_bytes(*b)),
+            8 => candidate
+                .first_chunk::<8>()
+                .zip(input.first_chunk::<8>())
+                .is_some_and(|(a, b)| u64::from_ne_bytes(*a) == u64::from_ne_bytes(*b)),
+            _ => candidate.get(..width) == input.get(..width),
+        };
+        eq.then_some(self)
     }
 
+    #[inline(always)]
     fn length(self, input: &[u8], width: usize) -> usize {
-        width
-            + count_2segments(
-                &input[width..],
-                self.segment.at(self.index + width),
-                self.continuation,
-            )
+        if self.continuation.is_empty() {
+            width + count(&input[width..], self.segment.at(self.index + width))
+        } else {
+            width
+                + count_2segments(
+                    &input[width..],
+                    self.segment.at(self.index + width),
+                    self.continuation,
+                )
+        }
     }
 
+    #[inline(always)]
     fn catch_up(
         self,
         prefix: Segment<'_>,
@@ -145,21 +169,26 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
+    #[inline(always)]
     fn long_hash(&self, bytes: &[u8]) -> usize {
         hash_bytes(bytes, self.parameters.hash_log, 8)
     }
 
+    #[inline(always)]
     fn short_hash<const MLS: u32>(&self, bytes: &[u8]) -> usize {
         hash_bytes(bytes, self.parameters.chain_log, MLS)
     }
 
+    #[inline(always)]
     fn insert<const MLS: u32>(&mut self, prefix: Segment<'_>, index: usize) {
-        let long = self.long_hash(prefix.at(index));
-        let short = self.short_hash::<MLS>(prefix.at(index));
+        let bytes = prefix.at(index);
+        let long = self.long_hash(bytes);
+        let short = self.short_hash::<MLS>(bytes);
         self.long[long] = index as u32;
         self.short[short] = index as u32;
     }
 
+    #[inline(always)]
     fn complement<const MLS: u32>(&mut self, prefix: Segment<'_>, current: usize, end: usize) {
         self.insert::<MLS>(prefix, current + 2);
         let long = self.long_hash(prefix.at(end - 2));
@@ -244,6 +273,7 @@ pub(super) fn fill_double_hash_table(
     }
 }
 
+#[inline(always)]
 fn prefix_match(
     prefix: Segment<'_>,
     index: usize,
@@ -253,6 +283,7 @@ fn prefix_match(
     Candidate::prefix(prefix, index, ip)?.matching(prefix.at(ip), width)
 }
 
+#[inline(always)]
 fn prefix_rep(prefix: Segment<'_>, ip: usize, offset: usize) -> Option<Candidate<'_>> {
     prefix_match(prefix, ip.checked_sub(offset)?, ip, 4)
 }

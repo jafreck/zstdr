@@ -4,19 +4,13 @@ use crate::{CodecError, Result};
 
 type BitContainer = usize;
 const CONTAINER_BYTES: usize = std::mem::size_of::<BitContainer>();
-const STREAM_ACCUMULATOR_MIN_32: u8 = 25;
-const STREAM_ACCUMULATOR_MIN_64: u8 = 57;
-const STREAM_ACCUMULATOR_MIN: u8 = if BitContainer::BITS == 32 {
-    STREAM_ACCUMULATOR_MIN_32
-} else {
-    STREAM_ACCUMULATOR_MIN_64
-};
 
+#[inline(always)]
 fn lower_bits(value: u64, width: u8) -> u64 {
     if u32::from(width) == u64::BITS {
         value
     } else {
-        value & ((1 << width) - 1)
+        value & ((1u64 << width) - 1)
     }
 }
 
@@ -24,70 +18,123 @@ fn lower_bits(value: u64, width: u8) -> u64 {
 pub struct BitWriter<'a> {
     output: &'a mut [u8],
     written: usize,
-    pending: u8,
-    pending_bits: u8,
+    container: u64,
+    bit_pos: u32,
 }
 
 impl<'a> BitWriter<'a> {
+    #[inline]
     pub fn new(output: &'a mut [u8]) -> Self {
         Self {
             output,
             written: 0,
-            pending: 0,
-            pending_bits: 0,
+            container: 0,
+            bit_pos: 0,
         }
     }
 
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u64, width: u8) -> Result<()> {
-        if u32::from(width) > u64::BITS {
+        let w = u32::from(width);
+        if w > u64::BITS {
             return Err(CodecError::ParameterOutOfBounds);
         }
         if self.output.len() <= CONTAINER_BYTES {
             return Err(CodecError::DestinationTooSmall);
         }
+        let masked = lower_bits(value, width);
+        let new_pos = self.bit_pos + w;
+        if new_pos < 64 {
+            self.container |= masked << self.bit_pos;
+            self.bit_pos = new_pos;
+            return Ok(());
+        }
+        self.flush_word(masked, new_pos)
+    }
 
-        let total_bits = self.pending_bits + width;
-        let whole_bytes = usize::from(total_bits / 8);
-        let dst = self.output[self.written..]
-            .get_mut(..usize::from(total_bits.div_ceil(8)))
+    /// Fast path for callers that already validated `width <= 56` and `output.len() > 8`.
+    #[inline(always)]
+    pub fn write_bits_fast(&mut self, value: u64, width: u8) -> Result<()> {
+        debug_assert!(width <= 56);
+        let w = u32::from(width);
+        let masked = value & ((1u64 << w) - 1);
+        let new_pos = self.bit_pos + w;
+        if new_pos < 64 {
+            self.container |= masked << self.bit_pos;
+            self.bit_pos = new_pos;
+            return Ok(());
+        }
+        self.flush_word(masked, new_pos)
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_raw(
+        output: &'a mut [u8],
+        written: usize,
+        container: u64,
+        bit_pos: u32,
+    ) -> Self {
+        Self {
+            output,
+            written,
+            container,
+            bit_pos,
+        }
+    }
+
+    #[inline]
+    fn flush_word(&mut self, masked: u64, new_pos: u32) -> Result<()> {
+        let combined = self.container | (masked << self.bit_pos);
+        let slot = self
+            .output
+            .get_mut(self.written..self.written + 8)
             .ok_or(CodecError::DestinationTooSmall)?;
-
-        // A full-width field can straddle nine bytes when a partial byte is pending.
-        let bits =
-            u128::from(self.pending) | (u128::from(lower_bits(value, width)) << self.pending_bits);
-        let bytes = bits.to_le_bytes();
-        dst[..whole_bytes].copy_from_slice(&bytes[..whole_bytes]);
-        self.written += whole_bytes;
-        self.pending = bytes[whole_bytes];
-        self.pending_bits = total_bits % 8;
+        slot.copy_from_slice(&combined.to_le_bytes());
+        self.written += 8;
+        self.container = if self.bit_pos == 0 {
+            0
+        } else {
+            masked >> (64 - self.bit_pos)
+        };
+        self.bit_pos = new_pos - 64;
         Ok(())
     }
 
     /// Append the stop bit and report the total bytes written.
+    #[inline]
     pub fn finish(mut self) -> Result<usize> {
         self.write_bits(1, 1)?;
+        let whole_bytes = (self.bit_pos / 8) as usize;
+        let rem_bits = self.bit_pos % 8;
+        let whole_cursor = self.written + whole_bytes;
         // The reserved word is measured from the whole-byte cursor, before rounding up.
-        if self.written >= self.output.len() - CONTAINER_BYTES {
+        if whole_cursor >= self.output.len() - CONTAINER_BYTES {
             return Err(CodecError::DestinationTooSmall);
         }
-        if self.pending_bits != 0 {
-            self.output[self.written] = self.pending;
-            self.written += 1;
+        let tail_bytes = whole_bytes + usize::from(rem_bits != 0);
+        if tail_bytes != 0 {
+            let bytes = self.container.to_le_bytes();
+            self.output[self.written..self.written + tail_bytes]
+                .copy_from_slice(&bytes[..tail_bytes]);
         }
-        Ok(self.written)
+        Ok(self.written + tail_bytes)
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ReverseBitReader<'a> {
     payload: &'a [u8],
-    remaining: Option<usize>,
+    ptr: usize,
+    container: u64,
+    bits_consumed: u32,
+    overflowed: bool,
 }
 
 impl<'a> ReverseBitReader<'a> {
     /// Excludes the stop bit; empty input or a missing marker is an error.
+    #[inline]
     pub fn new(payload: &'a [u8]) -> Result<Self> {
-        let (&last, prefix) = payload.split_last().ok_or(CodecError::WrongSourceSize)?;
+        let (&last, _) = payload.split_last().ok_or(CodecError::WrongSourceSize)?;
         let marker = last
             .checked_ilog2()
             .ok_or(if payload.len() < CONTAINER_BYTES {
@@ -95,71 +142,226 @@ impl<'a> ReverseBitReader<'a> {
             } else {
                 CodecError::Generic
             })?;
-        let remaining = prefix
-            .len()
-            .checked_mul(8)
-            .and_then(|bits| bits.checked_add(marker as usize))
-            .ok_or(CodecError::WrongSourceSize)?;
-        Ok(Self {
-            payload,
-            remaining: Some(remaining),
-        })
+        if payload.len() >= 8 {
+            let ptr = payload.len() - 8;
+            let window: [u8; 8] = payload[ptr..].try_into().unwrap();
+            Ok(Self {
+                payload,
+                ptr,
+                container: u64::from_le_bytes(window),
+                bits_consumed: 8 - marker,
+                overflowed: false,
+            })
+        } else {
+            let mut buf = [0u8; 8];
+            buf[..payload.len()].copy_from_slice(payload);
+            let bits_consumed = ((8 - payload.len()) as u32) * 8 + (8 - marker);
+            Ok(Self {
+                payload,
+                ptr: 0,
+                container: u64::from_le_bytes(buf),
+                bits_consumed,
+                overflowed: false,
+            })
+        }
     }
 
+    #[inline(always)]
     pub fn remaining_bits(&self) -> usize {
-        self.remaining.unwrap_or(0)
+        if self.overflowed {
+            0
+        } else {
+            self.ptr * 8 + (64 - self.bits_consumed) as usize
+        }
+    }
+
+    /// Refill the 64-bit bit container from `payload` so at least 57 bits are
+    /// buffered whenever 8+ bytes remain unread.
+    #[inline(always)]
+    pub fn refill(&mut self) {
+        if self.overflowed {
+            return;
+        }
+        let bytes_consumed = (self.bits_consumed >> 3) as usize;
+        if self.ptr >= bytes_consumed {
+            if bytes_consumed != 0 {
+                self.ptr -= bytes_consumed;
+                self.bits_consumed &= 7;
+                let window: [u8; 8] = self.payload[self.ptr..self.ptr + 8].try_into().unwrap();
+                self.container = u64::from_le_bytes(window);
+            }
+        } else if self.ptr != 0 {
+            self.bits_consumed -= (self.ptr as u32) * 8;
+            self.ptr = 0;
+            let window: [u8; 8] = self.payload[..8].try_into().unwrap();
+            self.container = u64::from_le_bytes(window);
+        }
+    }
+
+    /// Fast refill when the caller already verified `self.ptr >= 8` and `!self.overflowed`.
+    #[inline(always)]
+    pub(crate) fn can_fast_refill(&self) -> bool {
+        !self.overflowed && self.ptr >= 8
+    }
+
+    /// True when at least 16 unread bytes remain before the current 8-byte window,
+    /// guaranteeing up to two consecutive `fast_window()` refills stay in bounds.
+    #[inline(always)]
+    pub fn can_fast_refill_wide(&self) -> bool {
+        !self.overflowed && self.ptr >= 16
+    }
+
+    /// Refills and returns the left-aligned 64-bit bit window (at least 57 valid bits).
+    #[inline(always)]
+    pub fn fast_window(&mut self) -> u64 {
+        let bytes_consumed = (self.bits_consumed >> 3) as usize;
+        self.ptr -= bytes_consumed;
+        self.bits_consumed &= 7;
+        let window: [u8; 8] = self.payload[self.ptr..self.ptr + 8].try_into().unwrap();
+        let container = u64::from_le_bytes(window);
+        self.container = container;
+        container << self.bits_consumed
+    }
+
+    #[inline(always)]
+    pub fn advance_consumed(&mut self, bits: u32) {
+        self.bits_consumed += bits;
     }
 
     /// Reads exactly `width` bits; zero-bit state transitions are valid.
+    #[inline(always)]
     pub fn read_bits(&mut self, width: u8) -> Result<u64> {
-        self.read_bits_or_overflow(width)?
+        let w = u32::from(width);
+        if w > u64::BITS {
+            return Err(CodecError::ParameterOutOfBounds);
+        }
+        if self.overflowed {
+            return Err(CodecError::CorruptionDetected);
+        }
+        if w == 0 {
+            return Ok(0);
+        }
+        if self.bits_consumed + w <= 64 {
+            let value = (self.container << self.bits_consumed) >> (64 - w);
+            self.bits_consumed += w;
+            return Ok(value);
+        }
+        self.read_bits_slow(w)?
+            .ok_or(CodecError::CorruptionDetected)
+    }
+
+    /// Fast bit read for callers that know `width <= 56` and have called `refill()`.
+    #[inline(always)]
+    pub fn read_bits_fast(&mut self, width: u8) -> Result<u64> {
+        debug_assert!(width <= 56);
+        let w = u32::from(width);
+        if w == 0 {
+            return if self.overflowed {
+                Err(CodecError::CorruptionDetected)
+            } else {
+                Ok(0)
+            };
+        }
+        if !self.overflowed && self.bits_consumed + w <= 64 {
+            let value = (self.container << self.bits_consumed) >> (64 - w);
+            self.bits_consumed += w;
+            return Ok(value);
+        }
+        self.read_bits_slow(w)?
             .ok_or(CodecError::CorruptionDetected)
     }
 
     /// An FSE tail transition that first over-consumes returns `Ok(None)`.
     /// Further reads after overflow fail, even for zero bits.
+    #[inline(always)]
     pub(crate) fn read_bits_or_overflow(&mut self, width: u8) -> Result<Option<u64>> {
-        if u32::from(width) > u64::BITS {
+        let w = u32::from(width);
+        if w > u64::BITS {
             return Err(CodecError::ParameterOutOfBounds);
         }
-        let remaining = self.remaining.ok_or(CodecError::CorruptionDetected)?;
-        let Some(next) = remaining.checked_sub(usize::from(width)) else {
-            self.remaining = None;
+        if self.overflowed {
+            return Err(CodecError::CorruptionDetected);
+        }
+        if w == 0 {
+            return Ok(Some(0));
+        }
+        if self.bits_consumed + w <= 64 {
+            let value = (self.container << self.bits_consumed) >> (64 - w);
+            self.bits_consumed += w;
+            return Ok(Some(value));
+        }
+        self.read_bits_slow(w)
+    }
+
+    #[cold]
+    fn read_bits_slow(&mut self, w: u32) -> Result<Option<u64>> {
+        if self.overflowed {
+            return Err(CodecError::CorruptionDetected);
+        }
+        if self.remaining_bits() < w as usize {
+            self.overflowed = true;
             return Ok(None);
-        };
-        let value = self.look_bits(remaining, width);
-        self.remaining = Some(next);
-        Ok(Some(value))
+        }
+        self.refill();
+        if self.bits_consumed + w <= 64 {
+            let value = (self.container << self.bits_consumed) >> (64 - w);
+            self.bits_consumed += w;
+            return Ok(Some(value));
+        }
+        // Only reachable for widths > 56 when `bits_consumed` is 1..=7.
+        let hi_w = 64 - self.bits_consumed;
+        let hi = (self.container << self.bits_consumed) >> (64 - hi_w);
+        self.bits_consumed = 64;
+        self.refill();
+        let lo_w = w - hi_w;
+        let lo = (self.container << self.bits_consumed) >> (64 - lo_w);
+        self.bits_consumed += lo_w;
+        Ok(Some((hi << lo_w) | lo))
     }
 
     /// Huffman lookup only: pad missing low bits with zeros without consuming any.
+    #[inline(always)]
     pub fn peek_padded(&self, width: u8) -> Result<u64> {
-        if u32::from(width) > u64::BITS {
+        let w = u32::from(width);
+        if w > u64::BITS {
             return Err(CodecError::ParameterOutOfBounds);
         }
-        let remaining = self.remaining.ok_or(CodecError::CorruptionDetected)?;
-        let available = usize::from(width).min(remaining) as u8;
-        if available == 0 {
+        if self.overflowed {
+            return Err(CodecError::CorruptionDetected);
+        }
+        if w == 0 {
             return Ok(0);
         }
-        Ok(self.look_bits(remaining, available) << (width - available))
+        if self.bits_consumed + w <= 64 || self.ptr == 0 {
+            if self.bits_consumed == 64 {
+                return Ok(0);
+            }
+            return Ok((self.container << self.bits_consumed) >> (64 - w));
+        }
+        Ok(self.peek_padded_slow(w))
     }
 
-    fn look_bits(&self, mut end: usize, mut width: u8) -> u64 {
-        let mut value = 0;
-        while width != 0 {
-            // A word can hold this many bits even when the field starts seven bits into a byte.
-            let count = width.min(STREAM_ACCUMULATOR_MIN);
-            let start = end - usize::from(count);
-            let bytes = &self.payload[start / 8..end.div_ceil(8)];
-            let mut word = [0; CONTAINER_BYTES];
-            word[..bytes.len()].copy_from_slice(bytes);
-            let field = BitContainer::from_le_bytes(word) >> (start % 8);
-            value = (value << count) | lower_bits(field as u64, count);
-            end = start;
-            width -= count;
+    #[cold]
+    fn peek_padded_slow(&self, w: u32) -> u64 {
+        let mut copy = self.clone();
+        copy.refill();
+        if copy.bits_consumed + w <= 64 || copy.ptr == 0 {
+            if copy.bits_consumed == 64 {
+                return 0;
+            }
+            return (copy.container << copy.bits_consumed) >> (64 - w);
         }
-        value
+        let hi_w = 64 - copy.bits_consumed;
+        let hi = (copy.container << copy.bits_consumed) >> (64 - hi_w);
+        copy.bits_consumed = 64;
+        copy.refill();
+        let lo_w = w - hi_w;
+        let lo = if copy.bits_consumed == 64 {
+            0
+        } else {
+            (copy.container << copy.bits_consumed) >> (64 - lo_w)
+        };
+        (hi << lo_w) | lo
     }
 }
 

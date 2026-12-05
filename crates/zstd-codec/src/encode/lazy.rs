@@ -159,25 +159,30 @@ fn high_bit(value: u32) -> i32 {
     31 - value.leading_zeros() as i32
 }
 
+#[inline(always)]
 fn prefix_at(window: &Window, index: u32) -> &[u8] {
     &window.prefix[(index - window.dictionary_limit) as usize..]
 }
 
+#[inline(always)]
 fn external_at(window: &Window, index: u32) -> &[u8] {
     &window.external_dictionary[(index - window.low_limit) as usize..]
 }
 
+#[inline(always)]
 fn prefix_input(window: &Window, current: u32, end: u32) -> &[u8] {
     &prefix_at(window, current)[..(end - current) as usize]
 }
 
+#[inline(always)]
 fn same_four(input: &[u8], candidate: &[u8]) -> bool {
     input
         .first_chunk::<4>()
         .zip(candidate.first_chunk::<4>())
-        .is_some_and(|(left, right)| left == right)
+        .is_some_and(|(left, right)| u32::from_ne_bytes(*left) == u32::from_ne_bytes(*right))
 }
 
+#[inline(always)]
 fn dictionary_match_length(input: &[u8], dictionary: &[u8], prefix: &[u8]) -> usize {
     if same_four(input, dictionary) {
         4 + count_2segments(&input[4..], &dictionary[4..], prefix)
@@ -186,6 +191,7 @@ fn dictionary_match_length(input: &[u8], dictionary: &[u8], prefix: &[u8]) -> us
     }
 }
 
+#[inline(always)]
 fn chain_match_length(window: &Window, input: &[u8], index: u32, best: usize) -> usize {
     if index < window.dictionary_limit {
         dictionary_match_length(input, external_at(window, index), &window.prefix)
@@ -761,10 +767,12 @@ fn row_next_cached_hash(state: &mut MatchState, index: u32, min_match: u32) -> u
     )
 }
 
+#[inline(always)]
 fn row_start(hash: u32, row_log: u32) -> usize {
     ((hash >> ROW_HASH_TAG_BITS) as usize) << row_log
 }
 
+#[inline(always)]
 fn row_insert(state: &mut MatchState, index: u32, hash: u32, row_log: u32) {
     let start = row_start(hash, row_log);
     let position = row_next_index(&mut state.tags[start], (1 << row_log) - 1);
@@ -827,18 +835,41 @@ pub(super) fn row_update(state: &mut MatchState, target: u32) {
     );
 }
 
-fn row_match_mask(tags: &[u8], tag: u8, head: usize) -> MatchMask {
-    // The scalar mask uses one bit per slot; the head is the first bit visited.
-    let (before_head, after_head) = tags.split_at(head);
-    after_head
-        .iter()
-        .chain(before_head)
-        .enumerate()
-        .fold(0, |mask, (bit, &value)| {
-            mask | (u64::from(value == tag) << bit)
-        })
+#[inline(always)]
+fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
+    const MULT: u64 = 0x0102_0408_1020_4080;
+    let x = u64::from_le_bytes(*chunk) ^ splat;
+    let low7 = x & 0x7F7F_7F7F_7F7F_7F7F;
+    let is_zero = !(low7.wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | x) & 0x8080_8080_8080_8080;
+    (is_zero >> 7).wrapping_mul(MULT) >> 56
 }
 
+#[inline(always)]
+fn row_match_mask(tags: &[u8], tag: u8, head: usize) -> MatchMask {
+    let splat = u64::from_ne_bytes([tag; 8]);
+    let (chunks, _) = tags.as_chunks::<8>();
+    let mut raw = 0u64;
+    for (i, chunk) in chunks.iter().enumerate() {
+        raw |= swar_eq8(chunk, splat) << (i * 8);
+    }
+    match tags.len() {
+        16 => u64::from((raw as u16).rotate_right(head as u32)),
+        32 => u64::from((raw as u32).rotate_right(head as u32)),
+        64 => raw.rotate_right(head as u32),
+        _ => {
+            let (before_head, after_head) = tags.split_at(head);
+            after_head
+                .iter()
+                .chain(before_head)
+                .enumerate()
+                .fold(0, |mask, (bit, &value)| {
+                    mask | (u64::from(value == tag) << bit)
+                })
+        }
+    }
+}
+
+#[inline(always)]
 fn row_candidates(
     state: &MatchState,
     hash: u32,

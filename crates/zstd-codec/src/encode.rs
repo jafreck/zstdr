@@ -4624,6 +4624,7 @@ const fn offbase_to_repcode(offset_base: u32) -> crate::RepeatCode {
 }
 
 impl SequenceStore {
+    #[inline(always)]
     fn store_seq_only(
         &mut self,
         literal_length: usize,
@@ -4640,35 +4641,46 @@ impl SequenceStore {
             return Err(CodecError::WrongSourceSize);
         }
         let match_base = match_length - MIN_MATCH as usize;
-        let long_literal = literal_length > u16::MAX as usize;
-        let long_match = match_base > u16::MAX as usize;
-        let long_length = match (long_literal, long_match, self.long_length) {
-            (false, false, previous) => previous,
-            (true, false, LongLength::None) => LongLength::Literal(index),
-            (false, true, LongLength::None) => LongLength::Match(index),
-            _ => return Err(CodecError::WrongSourceSize),
-        };
+        if (literal_length > u16::MAX as usize) | (match_base > u16::MAX as usize) {
+            if self.long_length != LongLength::None
+                || (literal_length > u16::MAX as usize && match_base > u16::MAX as usize)
+            {
+                return Err(CodecError::WrongSourceSize);
+            }
+            self.long_length = if literal_length > u16::MAX as usize {
+                LongLength::Literal(index)
+            } else {
+                LongLength::Match(index)
+            };
+        }
         debug_assert!(offbase_is_repcode(offset_base) || offbase_is_offset(offset_base));
-        self.sequences.try_reserve(1)?;
+        if index == self.sequences.capacity() {
+            self.sequences.try_reserve(1)?;
+        }
         self.sequences.push(SequenceDef {
             offset_base,
             literal_length: literal_length as u16,
             match_length_base: match_base as u16,
         });
-        self.long_length = long_length;
         Ok(())
     }
 
+    #[inline(always)]
     fn store_seq(&mut self, literals: &[u8], offset_base: u32, match_length: usize) -> Result<()> {
-        if literals.len() > self.max_literals.saturating_sub(self.literals.len()) {
+        let lit_len = literals.len();
+        if lit_len > self.max_literals.saturating_sub(self.literals.len()) {
             return Err(CodecError::WorkspaceTooSmall);
         }
-        if literals.len().saturating_add(match_length) > MAX_BLOCK_SIZE {
+        if lit_len.saturating_add(match_length) > MAX_BLOCK_SIZE {
             return Err(CodecError::WrongSourceSize);
         }
-        self.literals.try_reserve(literals.len())?;
-        self.store_seq_only(literals.len(), offset_base, match_length)?;
-        safecopy_literals(&mut self.literals, literals);
+        if self.literals.capacity() - self.literals.len() < lit_len {
+            self.literals.try_reserve(lit_len)?;
+        }
+        self.store_seq_only(lit_len, offset_base, match_length)?;
+        if lit_len != 0 {
+            safecopy_literals(&mut self.literals, literals);
+        }
         Ok(())
     }
 }
@@ -4741,6 +4753,7 @@ fn new_rep(mut reps: Repcodes, offset_base: u32, zero_literal_length: bool) -> R
     reps
 }
 
+#[inline(always)]
 fn count(input: &[u8], candidate: &[u8]) -> usize {
     let (input_words, _) = input.as_chunks::<8>();
     let (candidate_words, _) = candidate.as_chunks::<8>();
@@ -4760,6 +4773,7 @@ fn count(input: &[u8], candidate: &[u8]) -> usize {
             .count()
 }
 
+#[inline(always)]
 fn count_2segments(input: &[u8], dictionary: &[u8], prefix: &[u8]) -> usize {
     let matched = count(input, dictionary);
     if matched == dictionary.len() {
@@ -4778,16 +4792,19 @@ const PRIME8_BYTES: u64 = 0xCF1B_BCDC_B7A5_6463;
 
 macro_rules! match_hash {
     ($hash:ident, $bytes:ident, $salted:ident, $word:ty, $key_bytes:literal, $prime:ident) => {
+        #[inline(always)]
         fn $hash(word: $word, bits: u32, salt: $word) -> usize {
             debug_assert!((1..=<$word>::BITS).contains(&bits));
             let key = word << (<$word>::BITS - 8 * $key_bytes);
             ((key.wrapping_mul($prime) ^ salt) >> (<$word>::BITS - bits)) as usize
         }
 
+        #[inline(always)]
         fn $bytes(input: &[u8], bits: u32) -> usize {
             $salted(input, bits, 0)
         }
 
+        #[inline(always)]
         fn $salted(input: &[u8], bits: u32, salt: $word) -> usize {
             let word =
                 <$word>::from_le_bytes(*input.first_chunk().expect("short match hash input"));
@@ -4803,6 +4820,7 @@ match_hash!(hash6, hash6_bytes, hash6_bytes_salted, u64, 6, PRIME6_BYTES);
 match_hash!(hash7, hash7_bytes, hash7_bytes_salted, u64, 7, PRIME7_BYTES);
 match_hash!(hash8, hash8_bytes, hash8_bytes_salted, u64, 8, PRIME8_BYTES);
 
+#[inline(always)]
 fn hash_bytes(input: &[u8], bits: u32, match_length: u32) -> usize {
     debug_assert!(bits <= u32::BITS);
     match match_length {
@@ -4814,6 +4832,7 @@ fn hash_bytes(input: &[u8], bits: u32, match_length: u32) -> usize {
     }
 }
 
+#[inline(always)]
 fn hash_bytes_salted(input: &[u8], bits: u32, match_length: u32, salt: u64) -> usize {
     debug_assert!(bits <= u32::BITS);
     match match_length {

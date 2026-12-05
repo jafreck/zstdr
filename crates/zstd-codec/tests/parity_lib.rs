@@ -653,6 +653,21 @@ fn streaming_flush_skippable_zbuff_and_error_recovery() -> Result<()> {
     ddec.reset(ResetDirective::SessionAndParameters)?;
     assert!(ddec.decompress(&dframe, &mut pout).is_err());
 
+    // Overlapping repeat matches (offset < match_len) ending at exact destination boundary.
+    for period in [1usize, 2, 3, 5, 7, 8, 13, 21, 37] {
+        let pattern: Vec<u8> = (0..period).map(|i| b'a' + (i as u8 % 26)).collect();
+        let mut repeated = Vec::with_capacity(period * 80);
+        for _ in 0..80 {
+            repeated.extend_from_slice(&pattern);
+        }
+        let mut frame = vec![0u8; compress_bound(repeated.len())?];
+        let written = compress(&repeated, &mut frame, 3)?;
+        let mut exact_dst = vec![0u8; repeated.len()];
+        let decoded = decompress(&frame[..written], &mut exact_dst)?;
+        assert_eq!(decoded, repeated.len());
+        assert_eq!(exact_dst, repeated, "overlapping repeat period={period}");
+    }
+
     Ok(())
 }
 

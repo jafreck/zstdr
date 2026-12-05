@@ -1,8 +1,11 @@
 //! FSE table selection, descriptions, and the reverse sequence bitstream.
 
+use std::sync::OnceLock;
 use zstd_core::bitstream::BitWriter;
 use zstd_core::fse::{self, Distribution, EncodeTable};
-use zstd_core::wire::{SequenceAlphabet, SymbolEncoding, MAX_SEQUENCE_SYMBOL};
+use zstd_core::wire::{
+    SequenceAlphabet, SymbolEncoding, LL_BITS, MAX_OFFSET_SYMBOL, MAX_SEQUENCE_SYMBOL, ML_BITS,
+};
 use zstd_core::{CodecError, Result, Strategy};
 
 use super::{FseEncodingTable, SequenceDef};
@@ -286,6 +289,23 @@ pub(super) fn select_encoding_type(
     Ok(SymbolEncoding::Compressed)
 }
 
+fn predefined_encode_table(alphabet: SequenceAlphabet) -> &'static EncodeTable {
+    static LL: OnceLock<EncodeTable> = OnceLock::new();
+    static OF: OnceLock<EncodeTable> = OnceLock::new();
+    static ML: OnceLock<EncodeTable> = OnceLock::new();
+    match alphabet {
+        SequenceAlphabet::LiteralLength => LL.get_or_init(|| {
+            EncodeTable::from_counts(&alphabet.predefined()).expect("predefined LL encode table")
+        }),
+        SequenceAlphabet::Offset => OF.get_or_init(|| {
+            EncodeTable::from_counts(&alphabet.predefined()).expect("predefined OF encode table")
+        }),
+        SequenceAlphabet::MatchLength => ML.get_or_init(|| {
+            EncodeTable::from_counts(&alphabet.predefined()).expect("predefined ML encode table")
+        }),
+    }
+}
+
 /// Returns the next table and the number of description bytes, not payload bytes.
 pub(super) fn build_ctable(
     dst: &mut [u8],
@@ -307,7 +327,7 @@ pub(super) fn build_ctable(
             _ => Err(CodecError::Generic),
         },
         SymbolEncoding::Basic => {
-            let table = EncodeTable::from_counts(&alphabet.try_predefined()?)?;
+            let table = predefined_encode_table(alphabet).clone();
             Ok((FseEncodingTable::CurrentOnly(table), 0))
         }
         SymbolEncoding::Compressed => {
@@ -370,26 +390,36 @@ pub(super) fn encode_sequences(
     let Some((((last, &ll), &of), &ml)) = symbols.next() else {
         return Err(CodecError::WrongSourceSize);
     };
+    if dst.len() <= std::mem::size_of::<usize>() {
+        return Err(CodecError::DestinationTooSmall);
+    }
     let mut bits = BitWriter::new(dst);
     let mut ml_state = ml_table.start(ml)?;
     let mut of_state = of_table.start(of)?;
     let mut ll_state = ll_table.start(ll)?;
 
-    let write_extras = |bits: &mut BitWriter<'_>, seq: &SequenceDef, ll, of, ml| -> Result<()> {
-        bits.write_bits(
-            u64::from(seq.literal_length),
-            SequenceAlphabet::LiteralLength.extra_bits(ll)?,
-        )?;
-        bits.write_bits(
-            u64::from(seq.match_length_base),
-            SequenceAlphabet::MatchLength.extra_bits(ml)?,
-        )?;
-        // The scalar writer drains whole bytes, so wide offsets need no split.
-        bits.write_bits(
-            u64::from(seq.offset_base),
-            SequenceAlphabet::Offset.extra_bits(of)?,
-        )
-    };
+    #[inline(always)]
+    fn write_extras(
+        bits: &mut BitWriter<'_>,
+        seq: &SequenceDef,
+        ll: u8,
+        of: u8,
+        ml: u8,
+    ) -> Result<()> {
+        let &ll_bits = LL_BITS
+            .get(usize::from(ll))
+            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
+        let &ml_bits = ML_BITS
+            .get(usize::from(ml))
+            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
+        if of > MAX_OFFSET_SYMBOL {
+            return Err(CodecError::MaxSymbolValueTooLarge);
+        }
+        bits.write_bits_fast(u64::from(seq.literal_length), ll_bits)?;
+        bits.write_bits_fast(u64::from(seq.match_length_base), ml_bits)?;
+        bits.write_bits_fast(u64::from(seq.offset_base), of)
+    }
+
     write_extras(&mut bits, last, ll, of, ml)?;
     for (((seq, &ll), &of), &ml) in symbols {
         of_state.encode_symbol(of, &mut bits)?;
