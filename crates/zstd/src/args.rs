@@ -12,6 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::RangeInclusive;
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1531,11 +1532,21 @@ fn print_compression_parameters(
 
 /// Dispatches the migrated CLI entry logic using the process environment and supplied streams.
 pub fn run(argv: impl IntoIterator<Item = OsString>, stdio: &mut Stdio<'_>) -> ExitCode {
+    run_with_stdout_fd(argv, stdio, None)
+}
+
+/// Binary entry point; `stdout_fd` must refer to the same output as `stdio.stdout`.
+#[doc(hidden)]
+pub fn run_with_stdout_fd(
+    argv: impl IntoIterator<Item = OsString>,
+    stdio: &mut Stdio<'_>,
+    stdout_fd: Option<BorrowedFd<'_>>,
+) -> ExitCode {
     let (level, threads) = (
         std::env::var_os(ENV_CLEVEL),
         std::env::var_os(ENV_NBTHREADS),
     );
-    run_with_defaults(argv, level.as_deref(), threads.as_deref(), stdio)
+    run_with_defaults(argv, level.as_deref(), threads.as_deref(), stdio, stdout_fd)
 }
 
 fn run_with_defaults(
@@ -1543,6 +1554,7 @@ fn run_with_defaults(
     level: Option<&OsStr>,
     threads: Option<&OsStr>,
     stdio: &mut Stdio<'_>,
+    stdout_fd: Option<BorrowedFd<'_>>,
 ) -> ExitCode {
     files::add_abort_handler();
     let mut argv = argv.into_iter();
@@ -1560,7 +1572,13 @@ fn run_with_defaults(
                 stdout_is_terminal: stdio.stdout_is_terminal || settings.stdout_console,
                 stderr_is_terminal: stdio.stderr_is_terminal || settings.stderr_console,
             };
-            dispatch(&invocation, settings, &mut streams, trace.as_ref())
+            dispatch(
+                &invocation,
+                settings,
+                &mut streams,
+                trace.as_ref(),
+                stdout_fd,
+            )
         }
         Err(error) => Err(error),
     };
@@ -1627,6 +1645,7 @@ fn dispatch(
     settings: &RunSettings,
     stdio: &mut Stdio<'_>,
     trace: Option<&TraceSink>,
+    stdout_fd: Option<BorrowedFd<'_>>,
 ) -> CliResult<()> {
     let mut display = invocation.display;
     match &invocation.command {
@@ -1710,6 +1729,7 @@ fn dispatch(
                 stdio,
                 trace,
                 settings.patch_memory_limit,
+                stdout_fd,
             )?;
         }
     }
@@ -1992,6 +2012,7 @@ mod tests {
             None,
             Some(OsStr::new("1")),
             &mut stdio,
+            None,
         );
         (status, stdout, stderr)
     }

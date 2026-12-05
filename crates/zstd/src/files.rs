@@ -10,6 +10,7 @@ use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::ops::{Range, RangeInclusive};
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::panic::{self, Location};
@@ -370,7 +371,7 @@ pub fn process_files(
     stdio: &mut Stdio<'_>,
     trace: Option<&TraceSink>,
 ) -> CliResult<()> {
-    process_files_with_patch_memory_limit(command, display, stdio, trace, None)
+    process_files_with_patch_memory_limit(command, display, stdio, trace, None, None)
 }
 
 pub(crate) fn process_files_with_patch_memory_limit(
@@ -379,6 +380,7 @@ pub(crate) fn process_files_with_patch_memory_limit(
     stdio: &mut Stdio<'_>,
     trace: Option<&TraceSink>,
     patch_memory_limit: Option<usize>,
+    stdout_fd: Option<BorrowedFd<'_>>,
 ) -> CliResult<()> {
     if let FileMode::Compress {
         options,
@@ -432,6 +434,7 @@ pub(crate) fn process_files_with_patch_memory_limit(
             display,
             stdio,
             trace,
+            None,
         );
     }
 
@@ -464,6 +467,7 @@ pub(crate) fn process_files_with_patch_memory_limit(
         display,
         stdio,
         trace,
+        stdout_fd,
     )
 }
 
@@ -473,10 +477,7 @@ pub fn list_files(
     display: DisplayOptions,
     stdio: &mut Stdio<'_>,
 ) -> CliResult<()> {
-    if paths
-        .iter()
-        .any(|path| path.as_os_str() == "-" || path.as_os_str() == r"/*stdin*\")
-    {
+    if paths.iter().any(|path| path.as_os_str() == r"/*stdin*\") {
         return Err(CliError::Usage(
             "--list does not support reading from standard input".into(),
         ));
@@ -2433,6 +2434,7 @@ fn process_file_batch(
     display: DisplayOptions,
     stdio: &mut Stdio<'_>,
     trace: Option<&TraceSink>,
+    stdout_fd: Option<BorrowedFd<'_>>,
 ) -> CliResult<()> {
     let inputs = &command.inputs;
     if inputs.is_empty() {
@@ -2446,9 +2448,10 @@ fn process_file_batch(
             && match destination {
                 Destination::Stdout => true,
                 Destination::File(_) => false,
-                // In a decode batch, stdin's implicit stdout is not a shared destination.
-                _ if matches!(mode, BatchMode::Decompress(_)) && inputs.len() > 1 => false,
-                _ => ctx.has_stdin_input,
+                // In a multi-input batch, stdin's implicit stdout is not a shared destination.
+                Destination::Auto
+                | Destination::FlatDirectory(_)
+                | Destination::MirroredDirectory(_) => inputs.len() == 1 && ctx.has_stdin_input,
             },
     );
     let mut display = FileDisplay::new(display);
@@ -2525,6 +2528,7 @@ fn process_file_batch(
                 )?)
             }
         };
+        resources.write().stdout_fd = stdout_fd;
         multi_files_concat_warning(&ctx, &mut prefs, destination, &display, 1, &mut batch_stdio)?;
         let shared_output = if shared {
             match destination {
@@ -3611,6 +3615,36 @@ mod batch_file_tests {
     }
 
     #[test]
+    fn mixed_compression_batch_removes_named_source_and_writes_stdin_to_stdout() -> CliResult<()> {
+        with_directory(|dir| {
+            let named = dir.join("named");
+            fs::write(&named, b"named")?;
+            let mut command = command(
+                FileMode::Compress {
+                    destination: Destination::Auto,
+                    options: EncoderOptions::default(),
+                    stream_size: None,
+                    adaptive_levels: None,
+                },
+                vec![Input::Stdin, Input::File(named.clone())],
+            );
+            command.remove_source = true;
+            let (result, stdout, _) = operate(b"piped", 1, |display, stdio| {
+                process_files(&command, display, stdio, None)
+            });
+            result?;
+            assert!(!named.try_exists()?);
+            let named_frame = fs::read(dir.join("named.zst"))?;
+            for (frame, expected) in [(&stdout, b"piped"), (&named_frame, b"named")] {
+                let mut plain = [0; 5];
+                assert_eq!(decode::decompress(frame, &mut plain)?, plain.len());
+                assert_eq!(&plain, expected);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn empty_inputs_produce_separate_frames_and_a_summary_without_ratio() -> CliResult<()> {
         with_directory(|dir| {
             let first = dir.join("first");
@@ -4629,6 +4663,7 @@ struct WritePool<'io> {
     base: IoPool<'io, WriteState>,
     sparse: ParameterSwitch,
     test_mode: bool,
+    stdout_fd: Option<BorrowedFd<'io>>,
 }
 
 impl<'io> WritePool<'io> {
@@ -4655,6 +4690,7 @@ impl<'io> WritePool<'io> {
             )?,
             sparse,
             test_mode,
+            stdout_fd: None,
         })
     }
 
@@ -4696,6 +4732,14 @@ impl<'io> WritePool<'io> {
     }
 
     fn set_stdout(&mut self, stdout: &'io mut (dyn Write + Send)) -> io::Result<()> {
+        if let (ParameterSwitch::Enable, Some(fd)) = (self.sparse, self.stdout_fd) {
+            // Duplicate the inherited descriptor so its current file offset is preserved.
+            let file = File::from(fd.try_clone_to_owned()?);
+            if file.metadata()?.is_file() {
+                stdout.flush()?;
+                return self.set_file(Some(file), OutputKind::Stdout);
+            }
+        }
         self.set_output(
             Some(IoTarget::Stdout(Mutex::new(stdout))),
             OutputKind::Stdout,
@@ -5028,6 +5072,7 @@ impl<'io> ReadPool<'io> {
 mod aio_tests {
     use super::*;
     use std::fs::OpenOptions;
+    use std::os::fd::AsFd;
     use std::time::SystemTime;
 
     fn scratch_file() -> io::Result<File> {
@@ -5288,6 +5333,33 @@ mod aio_tests {
             Ok(())
         })?;
         assert_eq!(stdout.stream, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sparse_stdout_preserves_inherited_file_offset() -> io::Result<()> {
+        let output = scratch_file()?;
+        let mut stdout = &output;
+        stdout.write_all(b"prefix")?;
+
+        thread::scope(|scope| -> io::Result<()> {
+            let mut pool = WritePool::new(scope, true, ParameterSwitch::Enable, false, 8)?;
+            pool.stdout_fd = Some(output.as_fd());
+            pool.set_stdout(&mut stdout)?;
+            let mut job = pool.acquire_job()?;
+            job.used_buffer_size = 8;
+            let job = pool.enqueue_and_reacquire_write_job(job)?;
+            pool.release_io_job(job);
+            pool.base.join()?;
+            assert_eq!(output.metadata()?.len(), b"prefix".len() as u64);
+            pool.close_file()
+        })?;
+
+        stdout.write_all(b"suffix")?;
+        stdout.rewind()?;
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"prefix\0\0\0\0\0\0\0\0suffix");
         Ok(())
     }
 
