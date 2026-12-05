@@ -2350,8 +2350,8 @@ fn exec_sequence(
     // History is dictionary, then the retained prefix, then this call's output.
     let wrap_start = dictionary.len() + prefix.len();
     let prefix_end = wrap_start + wrapped.len();
-    let mut read = sequence_match_index(prefix_end + match_start, sequence.offset)?;
-    for write in match_start..end {
+    let read_start = sequence_match_index(prefix_end + match_start, sequence.offset)?;
+    for (read, write) in (read_start..).zip(match_start..end) {
         dst[write] = if read < dictionary.len() {
             dictionary[read]
         } else if read < wrap_start {
@@ -2361,7 +2361,6 @@ fn exec_sequence(
         } else {
             dst[read - prefix_end]
         };
-        read += 1;
     }
     Ok(end - position)
 }
@@ -3903,7 +3902,11 @@ mod tests {
         ];
         let mut dst = [0xff; 67];
         assert_eq!(fse_decompress(&src, &mut dst), Ok(66));
-        assert!(dst[..66].chunks_exact(2).all(|pair| pair == [0, 1]));
+        assert!(dst[..66]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| pair == &[0, 1]));
         assert_eq!(dst[66], 0xff);
         assert_eq!(
             fse_decompress(&src, &mut dst[..65]),

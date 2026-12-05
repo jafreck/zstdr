@@ -10,7 +10,12 @@ members = [
 ]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
+license = "BSD-3-Clause"
+license-file = "LICENSE"
+repository = "https://github.com/jafreck/zstdr"
+readme = "README.md"
 
 [profile.release]
 lto = "thin"

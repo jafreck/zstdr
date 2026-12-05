@@ -791,6 +791,7 @@ impl FileDisplay {
     }
 
     #[track_caller]
+    #[allow(dead_code, reason = "Retain the upstream fatal diagnostic helper")]
     pub(crate) fn throw(
         &self,
         stderr: &mut dyn Write,
@@ -818,6 +819,7 @@ impl FileDisplay {
     }
 
     #[track_caller]
+    #[allow(dead_code, reason = "Retain the upstream checked diagnostic helper")]
     pub(crate) fn check<T>(
         &self,
         stderr: &mut dyn Write,
@@ -1853,6 +1855,10 @@ fn display_compression_progress(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn compress_zstd_frame(
     resources: &mut CompressionResources<'_>,
     prefs: &FilePreferences,
@@ -1963,6 +1969,10 @@ fn compress_zstd_frame(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn compress_filename_internal(
     resources: &mut CompressionResources<'_>,
     prefs: &FilePreferences,
@@ -2041,6 +2051,10 @@ fn compress_filename_internal(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn compress_filename_dst_file<'io>(
     resources: &mut CompressionResources<'io>,
     prefs: &FilePreferences,
@@ -2217,6 +2231,10 @@ fn verify_compression_source(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn compress_filename_src_file<'io>(
     resources: &mut CompressionResources<'io>,
     prefs: &FilePreferences,
@@ -2276,6 +2294,10 @@ fn compress_filename_src_file<'io>(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn compress_filename(
     prefs: &mut FilePreferences,
     input: &Input,
@@ -2376,6 +2398,10 @@ impl From<io::Error> for InputFailure {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Avoid a new allocation for per-batch codec resources"
+)]
 enum BatchResources<'io> {
     Compress(CompressionResources<'io>, i32),
     Decompress(DecompressionResources<'io>),
@@ -2426,6 +2452,10 @@ impl<T: Write + ?Sized> Write for StreamSlot<'_, T> {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn process_file_batch(
     command: &FileCommand,
     destination: &Destination,
@@ -2951,6 +2981,10 @@ fn decompress_zstd_frame(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn decompress_frames(
     resources: &mut DecompressionResources<'_>,
     prefs: &FilePreferences,
@@ -3018,6 +3052,10 @@ fn decompress_frames(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn decompress_filename_dst_file<'io>(
     resources: &mut DecompressionResources<'io>,
     prefs: &FilePreferences,
@@ -3117,6 +3155,10 @@ fn decompress_filename_dst_file<'io>(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep typed I/O and policy borrows separate"
+)]
 fn decompress_filename_src_file<'io>(
     resources: &mut DecompressionResources<'io>,
     prefs: &FilePreferences,
@@ -4326,6 +4368,7 @@ enum IoTarget<'io> {
 }
 
 impl IoTarget<'_> {
+    #[cfg(test)]
     fn file(&self) -> Option<&File> {
         match self {
             Self::File(file) => Some(file),
@@ -5053,6 +5096,7 @@ impl<'io> ReadPool<'io> {
         Ok(added)
     }
 
+    #[cfg(test)]
     fn consume_and_refill(&mut self) -> io::Result<usize> {
         self.consume_bytes(self.src_buffer.len());
         self.fill_buffer(self.base.job_buffer_size)

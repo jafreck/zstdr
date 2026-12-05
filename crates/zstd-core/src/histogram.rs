@@ -100,7 +100,7 @@ fn count_parallel(src: &[u8], check: InputCheck, workspace: &mut Workspace) -> R
     // The reference leaves at least its final prefetched word to the scalar tail.
     let striped_len = src.len().saturating_sub(4) / 16 * 16;
     let (stripes, tail) = src.split_at(striped_len);
-    for word in stripes.chunks_exact(4) {
+    for word in stripes.as_chunks::<4>().0 {
         increment(&mut first[usize::from(word[0])]);
         increment(&mut second[usize::from(word[1])]);
         increment(&mut third[usize::from(word[2])]);

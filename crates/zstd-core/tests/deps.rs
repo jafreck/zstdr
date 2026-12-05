@@ -54,7 +54,10 @@ fn malloc_returns_writable_storage_that_can_be_freed() {
     assert_eq!(bytes, b"abc");
     free(bytes);
     assert!(malloc(0).unwrap().is_empty());
-    assert!(matches!(malloc(usize::MAX), Err(CodecError::AllocationFailed)));
+    assert!(matches!(
+        malloc(usize::MAX),
+        Err(CodecError::AllocationFailed)
+    ));
 }
 
 #[test]

@@ -33,7 +33,7 @@ pub const DECOMPRESS_WORKSPACE_SIZE_U32: usize = DECOMPRESS_WORKSPACE_SIZE / siz
 pub const READ_STATS_WORKSPACE_SIZE_U32: usize = {
     let fse_table_size = 1 << 6;
     let build_bytes = size_of::<i16>() * MAX_TABLE_LOG as usize + fse_table_size + 8;
-    let normalized_counts_words = (crate::fse::MAX_SYMBOL_VALUE as usize + 1) / 2;
+    let normalized_counts_words = (crate::fse::MAX_SYMBOL_VALUE as usize).div_ceil(2);
     (1 + fse_table_size) + 1 + build_bytes.div_ceil(size_of::<u32>()) + normalized_counts_words + 1
 };
 pub const READ_STATS_WORKSPACE_SIZE: usize = READ_STATS_WORKSPACE_SIZE_U32 * size_of::<u32>();
@@ -1073,6 +1073,10 @@ impl Default for CompressionOptions {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the public result and its entropy table allocation-free"
+)]
 pub enum CompressionOutcome {
     NotCompressed,
     Rle(u8),
@@ -1195,6 +1199,10 @@ fn reuse_table(
 
 /// Entries hold the little-endian symbol pair, bits consumed, and bytes emitted.
 #[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream four-stream symbol helper for parity tests"
+)]
 pub(crate) fn decode_4x2_symbol(
     stream: usize,
     decode_last_stream: bool,
@@ -1357,7 +1365,9 @@ mod tests {
             .expect("encode all four streams");
         payload.truncate(written);
         let fourth_start = 6 + payload[..6]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| usize::from(u16::from_le_bytes([pair[0], pair[1]])))
             .sum::<usize>();
         let mut extended = payload.clone();

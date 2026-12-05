@@ -124,7 +124,7 @@ fn split_block_by_chunks(src: &[u8], level: usize, workspace: &mut PresplitWorks
     let mut penalty = THRESHOLD_PENALTY;
 
     record(&mut workspace.past, &src[..CHUNK_SIZE]);
-    for (index, chunk) in src.chunks_exact(CHUNK_SIZE).enumerate().skip(1) {
+    for (index, chunk) in src.as_chunks::<CHUNK_SIZE>().0.iter().enumerate().skip(1) {
         record(&mut workspace.current, chunk);
         if compare_fingerprints(&workspace.past, &workspace.current, penalty, hash_log) {
             return index * CHUNK_SIZE;
@@ -239,7 +239,7 @@ mod tests {
         let chunk_size = 8 * 1024;
         let boundary = 3 * chunk_size;
         let mut block = vec![0; MAX_BLOCK_SIZE];
-        for pair in block[..boundary].chunks_exact_mut(2) {
+        for pair in block[..boundary].as_chunks_mut::<2>().0 {
             pair[1] = 1;
         }
         for chunk in block[boundary..].chunks_exact_mut(chunk_size) {

@@ -225,8 +225,20 @@ impl LegacyDecoder {
 }
 
 // The v0.1-v0.4 reader files are inventory only under ZSTD_LEGACY_SUPPORT=5.
+#[allow(
+    dead_code,
+    reason = "Retain upstream legacy entry points and entropy tables for parity tests"
+)]
 pub mod v05;
+#[allow(
+    dead_code,
+    reason = "Retain upstream legacy entry points and entropy tables for parity tests"
+)]
 pub mod v06;
+#[allow(
+    dead_code,
+    reason = "Retain upstream legacy entry points and entropy tables for parity tests"
+)]
 pub mod v07;
 
 #[cfg(test)]

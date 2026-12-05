@@ -63,6 +63,7 @@ pub(super) enum AllocationPhase {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(test)]
 pub(super) enum ReservationKind {
     Object,
     Table,
@@ -78,18 +79,21 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    #[cfg(test)]
     pub(super) fn range(&self) -> Range<usize> {
         self.range.clone()
     }
 }
 
 /// A byte view over a reservation, including any portion stored in typed words.
+#[cfg(test)]
 pub(super) struct ReservationBytes<'a> {
     words: &'a mut [u32],
     word_bytes: Range<usize>,
     bytes: &'a mut [u8],
 }
 
+#[cfg(test)]
 impl ReservationBytes<'_> {
     pub(super) fn len(&self) -> usize {
         self.word_bytes.len() + self.bytes.len()
@@ -230,7 +234,7 @@ impl Workspace {
         }
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| CodecError::AllocationFailed)?;
         let mut workspace = Self {
             backing,
@@ -298,6 +302,7 @@ impl Workspace {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn owns_buffer(&self, reservation: Option<&Reservation>) -> bool {
         reservation.is_some_and(|reservation| {
             reservation.workspace_id == self.id && reservation.range.start < self.capacity()
@@ -447,6 +452,7 @@ impl Workspace {
         Ok(self.reservation(start..start + bytes))
     }
 
+    #[cfg(test)]
     pub(super) fn reserve_object_aligned(
         &mut self,
         bytes: usize,
@@ -526,6 +532,7 @@ impl Workspace {
         self.alloc_start.wrapping_sub(self.table_end)
     }
 
+    #[cfg(test)]
     pub(super) fn check_available(&self, additional: usize, kind: ReservationKind) -> bool {
         let object_end = if matches!(kind, ReservationKind::Object) {
             return self.phase == AllocationPhase::Objects
@@ -576,6 +583,7 @@ impl Workspace {
 
     /// Borrows the reservation in place. Callers must discard reservations
     /// invalidated by `clear` or `clear_tables`.
+    #[cfg(test)]
     pub(super) fn reservation_bytes_mut(
         &mut self,
         reservation: &Reservation,

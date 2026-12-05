@@ -5,7 +5,8 @@ use zstd_train::{
     DictionaryOptions, NotificationLevel, Result, SearchOptions, MIN_DICTIONARY_SIZE,
 };
 
-const _: fn(&[&[u8]], usize) -> Result<Vec<u8>> = train;
+type TrainFn = fn(&[&[u8]], usize) -> Result<Vec<u8>>;
+const _: TrainFn = train;
 
 #[test]
 fn dictionary_options_default_to_codec_level_automatic_id_and_silence() {

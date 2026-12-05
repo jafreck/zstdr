@@ -96,10 +96,18 @@ pub(crate) struct PreparedCompressionDictionary {
     retained_bytes: Option<Arc<[u8]>>,
     content_size: usize,
     content_type: DictionaryContentType,
+    #[allow(
+        dead_code,
+        reason = "Retain the dictionary workspace reservation for its lifetime"
+    )]
     entropy_workspace: workspace::Reservation,
     workspace: workspace::Workspace,
     match_state: Arc<MatchState>,
     block_state: CompressedBlockState,
+    #[allow(
+        dead_code,
+        reason = "Retain custom allocation policy ownership with the prepared dictionary"
+    )]
     allocation_policy: workspace::AllocationPolicy,
     pub(crate) id: u32,
     // Absent when the caller supplied concrete parameters rather than a level.
@@ -882,6 +890,7 @@ impl ContextParameters {
         }
     }
 
+    #[cfg(test)]
     fn set_zstd_parameters(&mut self, params: Parameters) {
         debug_assert!(validate_parameters(params.compression).is_ok());
         self.compression = params.compression;
@@ -1451,6 +1460,10 @@ struct SequenceChunk {
     literals: Range<usize>,
 }
 
+#[allow(
+    dead_code,
+    reason = "Retain the upstream split-context layout for the block-splitting implementation"
+)]
 struct BlockSplitContext {
     full: SequenceChunk,
     first_half: SequenceChunk,
@@ -1474,6 +1487,7 @@ enum FrameDictionary<'a> {
 }
 
 /// Counts the dictionary's owned workspace, without counting an in-arena header twice.
+#[cfg(test)]
 pub(crate) fn sizeof_cdict(
     workspace_capacity: Option<usize>,
     dictionary_in_workspace: bool,
@@ -1488,6 +1502,7 @@ pub(crate) fn sizeof_cdict(
     })
 }
 
+#[cfg(test)]
 fn sizeof_local_dictionary(
     owned_buffer_size: Option<usize>,
     prepared_workspace_capacity: Option<usize>,
@@ -1497,6 +1512,8 @@ fn sizeof_local_dictionary(
         + sizeof_cdict(prepared_workspace_capacity, dictionary_in_workspace)
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "Retain the upstream dictionary lifetime helper")]
 fn free_cdict(dictionary: Option<Arc<CompressionDictionary>>) {
     drop(dictionary);
 }
@@ -1566,6 +1583,8 @@ fn sizeof_match_state(
     Ok(bytes)
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "Retain the upstream dictionary ID query")]
 pub(crate) fn get_dict_id_from_cdict(dictionary: Option<&CompressionDictionary>) -> u32 {
     dictionary.map_or(0, CompressionDictionary::id)
 }
@@ -1659,9 +1678,20 @@ type BlockCompressor = fn(
 
 // The header declares these operations; their engines are owned by the
 // compression implementation, not by the internal types and inline helpers.
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream compressor callback signature"
+)]
 type SelectBlockCompressor =
     fn(Strategy, ParameterSwitch, DictionaryMode) -> Result<BlockCompressor>;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream sequence-code callback signature"
+)]
 type SeqToCodes = fn(&mut SequenceStore) -> bool;
+#[cfg(test)]
 type BuildBlockEntropyStats = fn(
     &mut SequenceStore,
     &CompressionEntropyTables,
@@ -3091,6 +3121,7 @@ impl Encoder {
             .map_or(Ok(0), mt::MtContext::memory_usage)
     }
 
+    #[cfg(test)]
     fn sequence_store(&self) -> &SequenceStore {
         &self.sequence_store
     }
@@ -4525,6 +4556,7 @@ fn c_param_within_bounds(parameter: EncoderParameter, value: i32) -> bool {
     parameter_bounds(parameter).contains(&value)
 }
 
+#[cfg(test)]
 fn select_addr<T>(index: u32, low_limit: u32, candidate: T, backup: T) -> T {
     if index >= low_limit {
         candidate
@@ -5160,7 +5192,7 @@ const REDUCE_TABLE_ROW_SIZE: usize = 16;
 
 fn reduce_table_internal(table: &mut [u32], reducer: u32, preserve_mark: bool) {
     debug_assert_eq!(table.len() % REDUCE_TABLE_ROW_SIZE, 0);
-    for row in table.chunks_exact_mut(REDUCE_TABLE_ROW_SIZE) {
+    for row in table.as_chunks_mut::<REDUCE_TABLE_ROW_SIZE>().0 {
         for index in row {
             if preserve_mark && *index == DUBT_UNSORTED_MARK {
                 continue;
@@ -10348,6 +10380,7 @@ fn create_cdict_advanced_internal(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn create_cdict_advanced2(
     bytes: Arc<[u8]>,
     content_type: DictionaryContentType,
@@ -10521,10 +10554,12 @@ pub(crate) fn prepare_cdict_at_level(
     Ok(dictionary)
 }
 
+#[cfg(test)]
 pub(crate) fn create_cdict(bytes: Arc<[u8]>, level: i32) -> Result<PreparedCompressionDictionary> {
     create_cdict_at_level(bytes, true, DictionaryContentType::Auto, level)
 }
 
+#[cfg(test)]
 pub(crate) fn create_cdict_by_reference(
     bytes: Arc<[u8]>,
     level: i32,
@@ -10532,6 +10567,7 @@ pub(crate) fn create_cdict_by_reference(
     create_cdict_at_level(bytes, false, DictionaryContentType::Auto, level)
 }
 
+#[cfg(test)]
 pub(crate) fn init_static_cdict(
     storage: (Box<[u32]>, Box<[u8]>, usize),
     bytes: Arc<[u8]>,
@@ -10675,6 +10711,11 @@ impl Encoder {
         self.compress_end_public(dst, src)
     }
 
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Retain the upstream prepared-dictionary compatibility entry point"
+    )]
     pub(crate) fn compress_using_cdict_advanced(
         &mut self,
         src: &[u8],
@@ -10789,6 +10830,11 @@ impl Encoder {
         self.set_pledged_size(pledge.filter(|&size| size != 0))
     }
 
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Retain the upstream streaming compatibility entry point"
+    )]
     fn init_cstream_internal(
         &mut self,
         dictionary: Option<&[u8]>,

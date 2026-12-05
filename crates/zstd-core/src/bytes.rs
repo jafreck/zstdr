@@ -87,7 +87,7 @@ fn count_trailing_zeros32_fallback(value: u32) -> u32 {
         0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8, 31, 27, 13, 23, 21, 19, 16, 7,
         26, 12, 18, 6, 11, 5, 10, 9,
     ];
-    let lowest_bit = value & value.wrapping_neg();
+    let lowest_bit = value.isolate_lowest_one();
     POSITIONS[(lowest_bit.wrapping_mul(0x077C_B531) >> 27) as usize]
 }
 

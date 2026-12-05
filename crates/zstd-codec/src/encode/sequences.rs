@@ -33,114 +33,6 @@ pub(super) enum DefaultPolicy {
     Allowed,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zstd_core::fse::NormalizedCounts;
-
-    #[test]
-    fn sequence_costs_account_for_skew_and_low_probability_symbols() {
-        assert_eq!(entropy_cost(&[16, 8, 0, 8], 32), 48);
-        assert!(!use_low_prob_count(2047));
-        assert!(use_low_prob_count(2048));
-
-        let norm = NormalizedCounts {
-            table_log: 5,
-            counts: vec![-1, 0, 15, 16],
-        };
-        let model = (norm.table_log, norm.counts.as_slice());
-        assert_eq!(cross_entropy_cost(model, &[2, 0, 0, 8]), Ok(18));
-        assert_eq!(
-            cross_entropy_cost(model, &[2, 1, 0, 8]),
-            Err(CodecError::Generic)
-        );
-        let table = EncodeTable::from_counts(&norm).unwrap();
-        assert_eq!(fse_bit_cost(&table, &[2, 0, 0, 8]), Ok(18));
-        for counts in [&[2, 1, 0, 8][..], &[0, 0, 0, 0, 1][..]] {
-            assert_eq!(fse_bit_cost(&table, counts), Err(CodecError::Generic));
-        }
-    }
-
-    #[test]
-    fn encoding_selection_compares_prior_and_fresh_tables() {
-        let alphabet = SequenceAlphabet::LiteralLength;
-        let empty = FseEncodingTable::Empty;
-        let previous = FseEncodingTable::Check(
-            EncodeTable::from_counts(&NormalizedCounts {
-                table_log: 5,
-                counts: vec![16, 16],
-            })
-            .unwrap(),
-        );
-        for (counts, prior, policy, strategy, expected) in [
-            (
-                &[0, 2][..],
-                &empty,
-                DefaultPolicy::Allowed,
-                Strategy::Fast,
-                SymbolEncoding::Basic,
-            ),
-            (
-                &[0, 2][..],
-                &empty,
-                DefaultPolicy::Disallowed,
-                Strategy::Fast,
-                SymbolEncoding::Rle,
-            ),
-            (
-                &[1, 1][..],
-                &empty,
-                DefaultPolicy::Allowed,
-                Strategy::Fast,
-                SymbolEncoding::Basic,
-            ),
-            (
-                &[1, 1][..],
-                &empty,
-                DefaultPolicy::Allowed,
-                Strategy::Lazy,
-                SymbolEncoding::Basic,
-            ),
-            (
-                &[256, 256][..],
-                &empty,
-                DefaultPolicy::Disallowed,
-                Strategy::Lazy,
-                SymbolEncoding::Compressed,
-            ),
-            (
-                &[256, 256][..],
-                &previous,
-                DefaultPolicy::Disallowed,
-                Strategy::Lazy,
-                SymbolEncoding::Repeat,
-            ),
-            (
-                &[256, 0, 256][..],
-                &previous,
-                DefaultPolicy::Disallowed,
-                Strategy::Lazy,
-                SymbolEncoding::Compressed,
-            ),
-        ] {
-            assert_eq!(
-                select_encoding_type(counts, alphabet, prior, policy, strategy),
-                Ok(expected)
-            );
-        }
-        assert_eq!(
-            select_encoding_type(
-                &[0],
-                alphabet,
-                &empty,
-                DefaultPolicy::Allowed,
-                Strategy::Lazy
-            ),
-            Err(CodecError::WrongSourceSize)
-        );
-    }
-}
-
 fn get_fse_max_symbol_value(table: &EncodeTable) -> Option<u8> {
     // Sequence distributions end at their highest occupied symbol.
     (0..=MAX_SEQUENCE_SYMBOL)
@@ -712,4 +604,112 @@ pub(super) fn encode_sequences(
         dst, written, container, bit_pos, sequences, ll_table, of_table, ml_table, ll_codes,
         of_codes, ml_codes, ll_state, of_state, ml_state, remaining,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zstd_core::fse::NormalizedCounts;
+
+    #[test]
+    fn sequence_costs_account_for_skew_and_low_probability_symbols() {
+        assert_eq!(entropy_cost(&[16, 8, 0, 8], 32), 48);
+        assert!(!use_low_prob_count(2047));
+        assert!(use_low_prob_count(2048));
+
+        let norm = NormalizedCounts {
+            table_log: 5,
+            counts: vec![-1, 0, 15, 16],
+        };
+        let model = (norm.table_log, norm.counts.as_slice());
+        assert_eq!(cross_entropy_cost(model, &[2, 0, 0, 8]), Ok(18));
+        assert_eq!(
+            cross_entropy_cost(model, &[2, 1, 0, 8]),
+            Err(CodecError::Generic)
+        );
+        let table = EncodeTable::from_counts(&norm).unwrap();
+        assert_eq!(fse_bit_cost(&table, &[2, 0, 0, 8]), Ok(18));
+        for counts in [&[2, 1, 0, 8][..], &[0, 0, 0, 0, 1][..]] {
+            assert_eq!(fse_bit_cost(&table, counts), Err(CodecError::Generic));
+        }
+    }
+
+    #[test]
+    fn encoding_selection_compares_prior_and_fresh_tables() {
+        let alphabet = SequenceAlphabet::LiteralLength;
+        let empty = FseEncodingTable::Empty;
+        let previous = FseEncodingTable::Check(
+            EncodeTable::from_counts(&NormalizedCounts {
+                table_log: 5,
+                counts: vec![16, 16],
+            })
+            .unwrap(),
+        );
+        for (counts, prior, policy, strategy, expected) in [
+            (
+                &[0, 2][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Fast,
+                SymbolEncoding::Basic,
+            ),
+            (
+                &[0, 2][..],
+                &empty,
+                DefaultPolicy::Disallowed,
+                Strategy::Fast,
+                SymbolEncoding::Rle,
+            ),
+            (
+                &[1, 1][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Fast,
+                SymbolEncoding::Basic,
+            ),
+            (
+                &[1, 1][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Lazy,
+                SymbolEncoding::Basic,
+            ),
+            (
+                &[256, 256][..],
+                &empty,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Compressed,
+            ),
+            (
+                &[256, 256][..],
+                &previous,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Repeat,
+            ),
+            (
+                &[256, 0, 256][..],
+                &previous,
+                DefaultPolicy::Disallowed,
+                Strategy::Lazy,
+                SymbolEncoding::Compressed,
+            ),
+        ] {
+            assert_eq!(
+                select_encoding_type(counts, alphabet, prior, policy, strategy),
+                Ok(expected)
+            );
+        }
+        assert_eq!(
+            select_encoding_type(
+                &[0],
+                alphabet,
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Lazy
+            ),
+            Err(CodecError::WrongSourceSize)
+        );
+    }
 }

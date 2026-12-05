@@ -174,6 +174,10 @@ pub fn normalize_counts(
     }))
 }
 
+#[allow(
+    clippy::manual_checked_ops,
+    reason = "Zero-total counts use a separate redistribution algorithm"
+)]
 fn normalize_secondary(
     normalized: &mut [i16],
     counts: &[u32],
@@ -1115,7 +1119,7 @@ fn huf_read_stats_body(
         if count >= weights.len() {
             return Err(CodecError::CorruptionDetected);
         }
-        for (&byte, pair) in packed.iter().zip(weights.chunks_exact_mut(2)) {
+        for (&byte, pair) in packed.iter().zip(weights.as_chunks_mut::<2>().0) {
             pair[0] = byte >> 4;
             pair[1] = byte & 0x0f;
         }
@@ -1130,7 +1134,7 @@ fn huf_read_stats_body(
         // Match FSE_DECOMPRESS_WKSP_SIZE_U32 before allocating the Rust decode table.
         let table_size = 1usize << counts.table_log;
         let build_words = (2 * counts.counts.len() + table_size + 8).div_ceil(4);
-        let normalized_counts_words = (usize::from(MAX_SYMBOL_VALUE) + 1) / 2;
+        let normalized_counts_words = usize::from(MAX_SYMBOL_VALUE).div_ceil(2);
         let workspace_words = (1 + table_size) + 1 + build_words + normalized_counts_words + 1;
         if workspace_words > crate::huffman::READ_STATS_WORKSPACE_SIZE_U32 {
             return Err(CodecError::TableLogTooLarge);

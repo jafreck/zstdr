@@ -7,12 +7,27 @@ pub(super) const LAZY_DDSS_BUCKET_LOG: u32 = 2;
 pub(super) const ROW_HASH_TAG_BITS: u32 = 8;
 
 // The index arguments are logical positions in the match state's window.
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream match-finder callback signature"
+)]
 pub(super) type InsertAndFindFirstIndex = fn(&mut MatchState, u32) -> u32;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream row-update callback signature"
+)]
 pub(super) type RowUpdate = fn(&mut MatchState, u32);
+#[cfg(test)]
 pub(super) type LoadDedicatedDictionary = fn(&mut MatchState, u32);
 
 // Resolve the aliases at the selector, where the implementation module is in
 // scope. All four strategies are enabled in the scalar build profile.
+#[allow(
+    unused_macros,
+    reason = "Retain the upstream strategy dispatch template for match-finder parity"
+)]
 macro_rules! lazy_block_compressor {
     ($implementation:ident, $strategy:expr, $dictionary:expr, $row:expr) => {{
         use $crate::encode::{BlockCompressor, DictionaryMode, Strategy};
@@ -107,8 +122,6 @@ macro_rules! lazy_block_compressor {
         compressor
     }};
 }
-
-pub(super) use lazy_block_compressor;
 
 use super::{
     count, count_2segments, hash_bytes, hash_bytes_salted, index_overlap_check, offbase_is_offset,

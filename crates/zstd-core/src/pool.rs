@@ -775,7 +775,7 @@ mod tests {
     impl PoolMemory for Budget {
         fn reserve(&self, bytes: usize) -> Result<()> {
             self.remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .map_err(|_| CodecError::AllocationFailed)?;
             self.reserved.fetch_add(bytes, Ordering::Relaxed);
             Ok(())

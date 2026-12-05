@@ -20,9 +20,13 @@ target/
 *.dll
 *.exe
 
-# Cargo lockfiles
+# Keep the release workspace lockfile; ignore nested package lockfiles.
 Cargo.lock
 **/Cargo.lock
+!/Cargo.lock
+
+# Python release tooling
+__pycache__/
 
 # ── OS-level temp / metadata files ──────────────────────────────────
 .DS_Store

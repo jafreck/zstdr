@@ -93,13 +93,14 @@ pub(super) struct LiteralSection {
 }
 
 type SequenceDecoder = fn(&mut FrameState, BlockOutput<'_>, &[u8], usize, bool) -> Result<usize>;
+type SequenceHeaderDecoder = fn(&mut FrameState, &[u8]) -> Result<(usize, usize)>;
 
 // Keep dispatch independent of the literal, sequence-header, and sequence-loop implementations.
 #[derive(Debug)]
 pub(super) struct BlockDecoders {
     pub(super) decode_literals:
         fn(&mut FrameState, &[u8], usize, usize, StreamingOperation) -> Result<LiteralSection>,
-    pub(super) decode_sequence_headers: fn(&mut FrameState, &[u8]) -> Result<(usize, usize)>,
+    pub(super) decode_sequence_headers: SequenceHeaderDecoder,
     pub(super) decompress_sequences: SequenceDecoder,
     pub(super) decompress_sequences_long: SequenceDecoder,
 }

@@ -160,7 +160,10 @@ fn count_header_and_encode_table_reject_incorrect_slot_totals() {
             table_log: 5,
             counts: weights,
         };
-        assert_eq!(write_ncount(&counts, &mut [0; 32]), Err(CodecError::Generic));
+        assert_eq!(
+            write_ncount(&counts, &mut [0; 32]),
+            Err(CodecError::Generic)
+        );
         assert_eq!(
             EncodeTable::from_counts(&counts).unwrap_err(),
             CodecError::Generic
@@ -239,14 +242,21 @@ fn decode_table_transitions_across_the_full_byte_alphabet() {
     state.advance(&mut bits).unwrap();
     assert_eq!(state.symbol(), 0);
     assert!(!state.is_finished());
-    assert_eq!(state.advance(&mut bits), Err(CodecError::CorruptionDetected));
+    assert_eq!(
+        state.advance(&mut bits),
+        Err(CodecError::CorruptionDetected)
+    );
 }
 
 #[test]
 fn decode_table_rejects_invalid_alphabet_log_and_slot_totals() {
     for (table_log, counts, error) in [
         (5, vec![0; 257], CodecError::MaxSymbolValueTooLarge),
-        (MAX_TABLE_LOG + 1, vec![4096; 2], CodecError::TableLogTooLarge),
+        (
+            MAX_TABLE_LOG + 1,
+            vec![4096; 2],
+            CodecError::TableLogTooLarge,
+        ),
         (5, vec![16, 15], CodecError::Generic),
         (5, vec![16, 17], CodecError::Generic),
     ] {

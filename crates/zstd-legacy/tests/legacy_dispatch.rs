@@ -2,8 +2,8 @@
 
 use zstd_core::{CodecError, DecodeStatus};
 use zstd_legacy::{
-    FrameSizeInfo, LegacyDecoder, LegacyVersion, decompress_frame, detect_version,
-    frame_compressed_size, frame_content_size, frame_size_info,
+    decompress_frame, detect_version, frame_compressed_size, frame_content_size, frame_size_info,
+    FrameSizeInfo, LegacyDecoder, LegacyVersion,
 };
 
 const CASES: [(LegacyVersion, &[u8], Option<u64>); 3] = [
