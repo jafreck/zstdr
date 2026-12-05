@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 use zstd_core::bitstream::BitWriter;
-use zstd_core::fse::{self, Distribution, EncodeTable};
+use zstd_core::fse::{self, Distribution, EncodeTable, FlatSymbolTransform};
 use zstd_core::wire::{
     SequenceAlphabet, SymbolEncoding, LL_BITS, MAX_OFFSET_SYMBOL, MAX_SEQUENCE_SYMBOL, ML_BITS,
 };
@@ -368,7 +368,137 @@ pub(super) fn build_ctable(
     }
 }
 
-pub(super) fn encode_sequences(
+const LL_BITS_64: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < LL_BITS.len() {
+        t[i] = LL_BITS[i];
+        i += 1;
+    }
+    t
+};
+
+const ML_BITS_64: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < ML_BITS.len() {
+        t[i] = ML_BITS[i];
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn mask_low_bits(val: u64, width: u32) -> u64 {
+    val & ((1u64 << width) - 1)
+}
+
+#[inline(always)]
+fn step_flat_fse(
+    state: &mut u32,
+    symbol: u8,
+    transforms: &[FlatSymbolTransform; 64],
+    states: &[u16; 512],
+) -> (u64, u32) {
+    let t = transforms[usize::from(symbol & 63)];
+    let s = *state;
+    let width = s.wrapping_add(t.delta_nb_bits) >> 16;
+    let idx = ((s >> width) as i32).wrapping_add(t.delta_find_state) as usize;
+    *state = u32::from(states[idx & 511]);
+    (u64::from(s), width)
+}
+
+#[inline(never)]
+fn validate_sequence_codes(
+    ll_codes: &[u8],
+    of_codes: &[u8],
+    ml_codes: &[u8],
+    ll_valid: u64,
+    of_valid: u64,
+    ml_valid: u64,
+) -> bool {
+    let mut invalid = 0u64;
+    for &c in ll_codes {
+        invalid |= u64::from(c >= 64) | (((ll_valid >> (c & 63)) & 1) ^ 1);
+    }
+    for &c in of_codes {
+        invalid |= u64::from(c >= 64) | (((of_valid >> (c & 63)) & 1) ^ 1);
+    }
+    for &c in ml_codes {
+        invalid |= u64::from(c >= 64) | (((ml_valid >> (c & 63)) & 1) ^ 1);
+    }
+    invalid == 0
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_sequences_tail(
+    dst: &mut [u8],
+    written: usize,
+    container: u64,
+    bit_pos: u32,
+    sequences: &[SequenceDef],
+    ll_table: &EncodeTable,
+    of_table: &EncodeTable,
+    ml_table: &EncodeTable,
+    ll_codes: &[u8],
+    of_codes: &[u8],
+    ml_codes: &[u8],
+    ll_state_val: u32,
+    of_state_val: u32,
+    ml_state_val: u32,
+    remaining: usize,
+) -> Result<usize> {
+    let ll_flat = ll_table.flat_64();
+    let of_flat = of_table.flat_64();
+    let ml_flat = ml_table.flat_64();
+    let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
+    let mut ll_s = ll_state_val;
+    let mut of_s = of_state_val;
+    let mut ml_s = ml_state_val;
+    if let (Some(ll_f), Some(of_f), Some(ml_f)) = (ll_flat, of_flat, ml_flat) {
+        let ll_valid = ll_f.valid_mask & ((1u64 << LL_BITS.len()) - 1);
+        let of_valid = of_f.valid_mask & ((1u64 << (usize::from(MAX_OFFSET_SYMBOL) + 1)) - 1);
+        let ml_valid = ml_f.valid_mask & ((1u64 << ML_BITS.len()) - 1);
+        for i in (0..remaining).rev() {
+            let seq = sequences[i];
+            let ll = ll_codes[i];
+            let of = of_codes[i];
+            let ml = ml_codes[i];
+            if of >= 64 || (of_f.valid_mask >> of) & 1 == 0 {
+                return Err(CodecError::ParameterOutOfBounds);
+            }
+            if ml >= 64 || (ml_f.valid_mask >> ml) & 1 == 0 {
+                return Err(CodecError::ParameterOutOfBounds);
+            }
+            if ll >= 64 || (ll_f.valid_mask >> ll) & 1 == 0 {
+                return Err(CodecError::ParameterOutOfBounds);
+            }
+            let (of_v, of_w) = step_flat_fse(&mut of_s, of, of_f.transforms, of_f.states);
+            let (ml_v, ml_w) = step_flat_fse(&mut ml_s, ml, ml_f.transforms, ml_f.states);
+            let (ll_v, ll_w) = step_flat_fse(&mut ll_s, ll, ll_f.transforms, ll_f.states);
+            bits.write_bits_fast(of_v, of_w as u8)?;
+            bits.write_bits_fast(ml_v, ml_w as u8)?;
+            bits.write_bits_fast(ll_v, ll_w as u8)?;
+            if (ll_valid >> ll) & 1 == 0 || (ml_valid >> ml) & 1 == 0 || (of_valid >> of) & 1 == 0 {
+                return Err(CodecError::MaxSymbolValueTooLarge);
+            }
+            bits.write_bits_fast(u64::from(seq.literal_length), LL_BITS[usize::from(ll)])?;
+            bits.write_bits_fast(u64::from(seq.match_length_base), ML_BITS[usize::from(ml)])?;
+            bits.write_bits_fast(u64::from(seq.offset_base), of)?;
+        }
+        bits.write_bits_fast(u64::from(ml_s), ml_f.table_log)?;
+        bits.write_bits_fast(u64::from(of_s), of_f.table_log)?;
+        bits.write_bits_fast(u64::from(ll_s), ll_f.table_log)?;
+        return bits.finish();
+    }
+    Err(CodecError::ParameterOutOfBounds)
+}
+
+#[cold]
+#[inline(never)]
+fn encode_sequences_slow(
     dst: &mut [u8],
     sequences: &[SequenceDef],
     literal_lengths: (&EncodeTable, &[u8]),
@@ -378,9 +508,6 @@ pub(super) fn encode_sequences(
     let (ll_table, ll_codes) = literal_lengths;
     let (of_table, of_codes) = offsets;
     let (ml_table, ml_codes) = match_lengths;
-    if [ll_codes.len(), of_codes.len(), ml_codes.len()] != [sequences.len(); 3] {
-        return Err(CodecError::WrongSourceSize);
-    }
     let mut symbols = sequences
         .iter()
         .zip(ll_codes)
@@ -390,142 +517,22 @@ pub(super) fn encode_sequences(
     let Some((((last, &ll), &of), &ml)) = symbols.next() else {
         return Err(CodecError::WrongSourceSize);
     };
-    if dst.len() <= std::mem::size_of::<usize>() {
-        return Err(CodecError::DestinationTooSmall);
-    }
     let mut ml_state = ml_table.start(ml)?;
     let mut of_state = of_table.start(of)?;
     let mut ll_state = ll_table.start(ll)?;
-
-    #[inline(always)]
-    fn mask_low(val: u64, width: u8) -> u64 {
-        val & ((1u64 << u32::from(width)) - 1)
+    let &ll_bits = LL_BITS
+        .get(usize::from(ll))
+        .ok_or(CodecError::MaxSymbolValueTooLarge)?;
+    let &ml_bits = ML_BITS
+        .get(usize::from(ml))
+        .ok_or(CodecError::MaxSymbolValueTooLarge)?;
+    if of > MAX_OFFSET_SYMBOL {
+        return Err(CodecError::MaxSymbolValueTooLarge);
     }
-
-    let mut written = 0usize;
-    let mut container = 0u64;
-    let mut bit_pos = 0u32;
-    let safe_limit = dst.len().saturating_sub(24);
-
-    // Emit last sequence's extra bits first.
-    {
-        let &ll_bits = LL_BITS
-            .get(usize::from(ll))
-            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-        let &ml_bits = ML_BITS
-            .get(usize::from(ml))
-            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-        if of > MAX_OFFSET_SYMBOL {
-            return Err(CodecError::MaxSymbolValueTooLarge);
-        }
-        if written <= safe_limit {
-            container |= mask_low(u64::from(last.literal_length), ll_bits) << bit_pos;
-            bit_pos += u32::from(ll_bits);
-            container |= mask_low(u64::from(last.match_length_base), ml_bits) << bit_pos;
-            bit_pos += u32::from(ml_bits);
-            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-            let b = (bit_pos >> 3) as usize;
-            written += b;
-            container >>= b * 8;
-            bit_pos &= 7;
-            container |= mask_low(u64::from(last.offset_base), of) << bit_pos;
-            bit_pos += u32::from(of);
-            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-            let b = (bit_pos >> 3) as usize;
-            written += b;
-            container >>= b * 8;
-            bit_pos &= 7;
-        } else {
-            let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
-            bits.write_bits_fast(u64::from(last.literal_length), ll_bits)?;
-            bits.write_bits_fast(u64::from(last.match_length_base), ml_bits)?;
-            bits.write_bits_fast(u64::from(last.offset_base), of)?;
-            for (((seq, &ll), &of), &ml) in symbols {
-                of_state.encode_symbol(of, &mut bits)?;
-                ml_state.encode_symbol(ml, &mut bits)?;
-                ll_state.encode_symbol(ll, &mut bits)?;
-                let &ll_b = LL_BITS
-                    .get(usize::from(ll))
-                    .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-                let &ml_b = ML_BITS
-                    .get(usize::from(ml))
-                    .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-                if of > MAX_OFFSET_SYMBOL {
-                    return Err(CodecError::MaxSymbolValueTooLarge);
-                }
-                bits.write_bits_fast(u64::from(seq.literal_length), ll_b)?;
-                bits.write_bits_fast(u64::from(seq.match_length_base), ml_b)?;
-                bits.write_bits_fast(u64::from(seq.offset_base), of)?;
-            }
-            ml_state.flush(&mut bits)?;
-            of_state.flush(&mut bits)?;
-            ll_state.flush(&mut bits)?;
-            return bits.finish();
-        }
-    }
-
-    // Batched single-register sequence encoding while 24+ bytes remain in dst.
-    while written <= safe_limit {
-        let Some((((seq, &ll), &of), &ml)) = symbols.next() else {
-            let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
-            ml_state.flush(&mut bits)?;
-            of_state.flush(&mut bits)?;
-            ll_state.flush(&mut bits)?;
-            return bits.finish();
-        };
-        let (of_v, of_w) = of_state.step_bits(of)?;
-        let (ml_v, ml_w) = ml_state.step_bits(ml)?;
-        let (ll_v, ll_w) = ll_state.step_bits(ll)?;
-        // bit_pos <= 7 and of_w + ml_w + ll_w <= 8 + 9 + 9 = 26 -> total <= 33 < 64.
-        container |= mask_low(of_v, of_w) << bit_pos;
-        bit_pos += u32::from(of_w);
-        container |= mask_low(ml_v, ml_w) << bit_pos;
-        bit_pos += u32::from(ml_w);
-        container |= mask_low(ll_v, ll_w) << bit_pos;
-        bit_pos += u32::from(ll_w);
-
-        let &ll_b = LL_BITS
-            .get(usize::from(ll))
-            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-        let &ml_b = ML_BITS
-            .get(usize::from(ml))
-            .ok_or(CodecError::MaxSymbolValueTooLarge)?;
-        if of > MAX_OFFSET_SYMBOL {
-            return Err(CodecError::MaxSymbolValueTooLarge);
-        }
-
-        // Flush once before extra bits if needed, or pack ll_b + ml_b directly when total <= 63.
-        if bit_pos + u32::from(ll_b) + u32::from(ml_b) > 63 {
-            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-            let b = (bit_pos >> 3) as usize;
-            written += b;
-            container >>= b * 8;
-            bit_pos &= 7;
-        }
-        container |= mask_low(u64::from(seq.literal_length), ll_b) << bit_pos;
-        bit_pos += u32::from(ll_b);
-        container |= mask_low(u64::from(seq.match_length_base), ml_b) << bit_pos;
-        bit_pos += u32::from(ml_b);
-
-        if bit_pos + u32::from(of) > 63 {
-            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-            let b = (bit_pos >> 3) as usize;
-            written += b;
-            container >>= b * 8;
-            bit_pos &= 7;
-        }
-        container |= mask_low(u64::from(seq.offset_base), of) << bit_pos;
-        bit_pos += u32::from(of);
-
-        dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-        let b = (bit_pos >> 3) as usize;
-        written += b;
-        container >>= b * 8;
-        bit_pos &= 7;
-    }
-
-    // Slow tail near end of destination buffer.
-    let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
+    let mut bits = BitWriter::new(dst);
+    bits.write_bits_fast(u64::from(last.literal_length), ll_bits)?;
+    bits.write_bits_fast(u64::from(last.match_length_base), ml_bits)?;
+    bits.write_bits_fast(u64::from(last.offset_base), of)?;
     for (((seq, &ll), &of), &ml) in symbols {
         of_state.encode_symbol(of, &mut bits)?;
         ml_state.encode_symbol(ml, &mut bits)?;
@@ -547,4 +554,162 @@ pub(super) fn encode_sequences(
     of_state.flush(&mut bits)?;
     ll_state.flush(&mut bits)?;
     bits.finish()
+}
+
+pub(super) fn encode_sequences(
+    dst: &mut [u8],
+    sequences: &[SequenceDef],
+    literal_lengths: (&EncodeTable, &[u8]),
+    offsets: (&EncodeTable, &[u8]),
+    match_lengths: (&EncodeTable, &[u8]),
+) -> Result<usize> {
+    let (ll_table, ll_codes) = literal_lengths;
+    let (of_table, of_codes) = offsets;
+    let (ml_table, ml_codes) = match_lengths;
+    let n = sequences.len();
+    if n == 0 || ll_codes.len() != n || of_codes.len() != n || ml_codes.len() != n {
+        return Err(CodecError::WrongSourceSize);
+    }
+    if dst.len() <= std::mem::size_of::<usize>() {
+        return Err(CodecError::DestinationTooSmall);
+    }
+
+    let (Some(ll_flat), Some(of_flat), Some(ml_flat)) =
+        (ll_table.flat_64(), of_table.flat_64(), ml_table.flat_64())
+    else {
+        return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
+    };
+
+    let ll_valid = ll_flat.valid_mask & ((1u64 << LL_BITS.len()) - 1);
+    let of_valid = of_flat.valid_mask & ((1u64 << (usize::from(MAX_OFFSET_SYMBOL) + 1)) - 1);
+    let ml_valid = ml_flat.valid_mask & ((1u64 << ML_BITS.len()) - 1);
+
+    if dst.len() < 32
+        || !validate_sequence_codes(ll_codes, of_codes, ml_codes, ll_valid, of_valid, ml_valid)
+    {
+        return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
+    }
+
+    let last_idx = n - 1;
+    let last = sequences[last_idx];
+    let last_ll = ll_codes[last_idx];
+    let last_of = of_codes[last_idx];
+    let last_ml = ml_codes[last_idx];
+
+    let mut ml_state = ml_table.start_value(last_ml)?;
+    let mut of_state = of_table.start_value(last_of)?;
+    let mut ll_state = ll_table.start_value(last_ll)?;
+
+    let dst_len = dst.len();
+    let mut out = &mut dst[..];
+    let mut container = 0u64;
+    let mut bit_pos = 0u32;
+
+    // Emit last sequence's extra bits first (`out.len() >= 32`).
+    {
+        let ll_b = u32::from(LL_BITS_64[usize::from(last_ll & 63)]);
+        let ml_b = u32::from(ML_BITS_64[usize::from(last_ml & 63)]);
+        let of_b = u32::from(last_of & 31);
+        container |= mask_low_bits(u64::from(last.literal_length), ll_b) << bit_pos;
+        bit_pos += ll_b;
+        container |= mask_low_bits(u64::from(last.match_length_base), ml_b) << bit_pos;
+        bit_pos += ml_b;
+        out[..8].copy_from_slice(&container.to_le_bytes());
+        let b = ((bit_pos >> 3) & 7) as usize;
+        out = &mut out[b..];
+        container >>= b * 8;
+        bit_pos &= 7;
+        container |= mask_low_bits(u64::from(last.offset_base), of_b) << bit_pos;
+        bit_pos += of_b;
+        out[..8].copy_from_slice(&container.to_le_bytes());
+        let b = ((bit_pos >> 3) & 7) as usize;
+        out = &mut out[b..];
+        container >>= b * 8;
+        bit_pos &= 7;
+    }
+
+    let ll_states = ll_flat.states;
+    let of_states = of_flat.states;
+    let ml_states = ml_flat.states;
+    let ll_tr = ll_flat.transforms;
+    let of_tr = of_flat.transforms;
+    let ml_tr = ml_flat.transforms;
+
+    let mut remaining = last_idx;
+    let mut iter = sequences[..last_idx]
+        .iter()
+        .zip(&ll_codes[..last_idx])
+        .zip(&of_codes[..last_idx])
+        .zip(&ml_codes[..last_idx])
+        .rev();
+
+    while out.len() >= 32 {
+        let Some((((&seq, &ll), &of), &ml)) = iter.next() else {
+            let written = dst_len - out.len();
+            let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
+            bits.write_bits_fast(u64::from(ml_state), ml_flat.table_log)?;
+            bits.write_bits_fast(u64::from(of_state), of_flat.table_log)?;
+            bits.write_bits_fast(u64::from(ll_state), ll_flat.table_log)?;
+            return bits.finish();
+        };
+        remaining -= 1;
+
+        let (of_v, of_w) = step_flat_fse(&mut of_state, of, of_tr, of_states);
+        let (ml_v, ml_w) = step_flat_fse(&mut ml_state, ml, ml_tr, ml_states);
+        let (ll_v, ll_w) = step_flat_fse(&mut ll_state, ll, ll_tr, ll_states);
+
+        // bit_pos <= 7 and of_w + ml_w + ll_w <= 8 + 9 + 9 = 26 -> total <= 33 < 64.
+        container |= mask_low_bits(of_v, of_w) << bit_pos;
+        bit_pos += of_w;
+        container |= mask_low_bits(ml_v, ml_w) << bit_pos;
+        bit_pos += ml_w;
+        container |= mask_low_bits(ll_v, ll_w) << bit_pos;
+        bit_pos += ll_w;
+
+        let ll_b = u32::from(LL_BITS_64[usize::from(ll & 63)]);
+        let ml_b = u32::from(ML_BITS_64[usize::from(ml & 63)]);
+        let of_b = u32::from(of & 31);
+
+        if bit_pos + ll_b + ml_b + of_b <= 63 {
+            container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
+            bit_pos += ll_b;
+            container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
+            bit_pos += ml_b;
+            container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
+            bit_pos += of_b;
+        } else {
+            if bit_pos + ll_b + ml_b > 63 {
+                out[..8].copy_from_slice(&container.to_le_bytes());
+                let b = ((bit_pos >> 3) & 7) as usize;
+                out = &mut out[b..];
+                container >>= b * 8;
+                bit_pos &= 7;
+            }
+            container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
+            bit_pos += ll_b;
+            container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
+            bit_pos += ml_b;
+            if bit_pos + of_b > 63 {
+                out[..8].copy_from_slice(&container.to_le_bytes());
+                let b = ((bit_pos >> 3) & 7) as usize;
+                out = &mut out[b..];
+                container >>= b * 8;
+                bit_pos &= 7;
+            }
+            container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
+            bit_pos += of_b;
+        }
+
+        out[..8].copy_from_slice(&container.to_le_bytes());
+        let b = ((bit_pos >> 3) & 7) as usize;
+        out = &mut out[b..];
+        container >>= b * 8;
+        bit_pos &= 7;
+    }
+
+    let written = dst_len - out.len();
+    encode_sequences_tail(
+        dst, written, container, bit_pos, sequences, ll_table, of_table, ml_table, ll_codes,
+        of_codes, ml_codes, ll_state, of_state, ml_state, remaining,
+    )
 }

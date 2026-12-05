@@ -161,6 +161,84 @@ pub struct SeqFseEntry {
     pub nb_bits: u8,
 }
 
+/// Pre-validated FSE sequence decode table.
+///
+/// Guarantees:
+/// - `entries.len()` is a power of two in `1..=512` (when non-empty).
+/// - Every entry satisfies `nb_bits <= max_nb_bits <= 9`, `nb_add_bits <= max_nb_add_bits <= 31`,
+///   and `usize::from(next_state) + (1usize << nb_bits) <= entries.len()`.
+#[derive(Clone, Debug, Default)]
+pub struct SeqFseTable {
+    entries: Vec<SeqFseEntry>,
+    max_nb_bits: u8,
+    max_nb_add_bits: u8,
+}
+
+impl SeqFseTable {
+    #[inline(always)]
+    pub fn entries(&self) -> &[SeqFseEntry] {
+        &self.entries
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Rebuilds and validates the table in place, reusing existing capacity.
+    ///
+    /// Returns `Ok(true)` if the table is valid and populated, `Ok(false)` if any
+    /// entry violates table bounds or bit-width limits (clearing the table).
+    pub fn rebuild<E>(
+        &mut self,
+        len: usize,
+        max_nb_bits: u8,
+        max_nb_add_bits: u8,
+        fill: impl FnOnce(&mut [SeqFseEntry]) -> Result<usize, E>,
+    ) -> Result<bool, E> {
+        self.entries.clear();
+        self.max_nb_bits = 0;
+        self.max_nb_add_bits = 0;
+        if len == 0
+            || !len.is_power_of_two()
+            || len > 512
+            || max_nb_bits > 9
+            || max_nb_add_bits > 31
+        {
+            return Ok(false);
+        }
+        self.entries.resize(len, SeqFseEntry::default());
+        let filled = match fill(&mut self.entries) {
+            Ok(n) => n,
+            Err(e) => {
+                self.entries.clear();
+                return Err(e);
+            }
+        };
+        if filled != len {
+            self.entries.clear();
+            return Ok(false);
+        }
+        for e in &self.entries {
+            if e.nb_bits > max_nb_bits
+                || e.nb_add_bits > max_nb_add_bits
+                || usize::from(e.next_state) + (1usize << e.nb_bits) > len
+            {
+                self.entries.clear();
+                return Ok(false);
+            }
+        }
+        self.max_nb_bits = max_nb_bits;
+        self.max_nb_add_bits = max_nb_add_bits;
+        Ok(true)
+    }
+}
+
 /// Mutable cursor state shared between `zstd-codec` and [`run_fast_sequences`].
 #[derive(Clone, Copy, Debug)]
 pub struct SeqExecState {
@@ -195,78 +273,91 @@ pub enum SeqExecOutcome {
 
 /// Decodes and executes sequences in the fast interior region (`ptr >= 16`,
 /// `match_end + 16 <= dst.len()`, intra-`dst` offset) using unchecked pointer
-/// loads and 16-byte wildcopies.
-#[inline(always)]
+/// loads, pre-validated FSE tables, and 16-byte wildcopies.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_fast_sequences(
     state: &mut SeqExecState,
     src_payload: &[u8],
-    ll_entries: &[SeqFseEntry],
-    of_entries: &[SeqFseEntry],
-    ml_entries: &[SeqFseEntry],
+    ll_table: &SeqFseTable,
+    of_table: &SeqFseTable,
+    ml_table: &SeqFseTable,
     literals: &[u8],
     lit_limit: usize,
     dst: &mut [u8],
     last_idx: usize,
 ) -> SeqExecOutcome {
     if state.ptr < 16
+        || state.bits_consumed > 64
         || src_payload.len() < 8
         || state.ptr + 8 > src_payload.len()
+        || state.lit_pos > lit_limit
         || literals.len() < lit_limit + 16
-        || ll_entries.is_empty()
-        || of_entries.is_empty()
-        || ml_entries.is_empty()
-        || !ll_entries.len().is_power_of_two()
-        || !of_entries.len().is_power_of_two()
-        || !ml_entries.len().is_power_of_two()
+        || state.position > dst.len()
+        || ll_table.is_empty()
+        || of_table.is_empty()
+        || ml_table.is_empty()
+        || ll_table.max_nb_bits > 9
+        || ml_table.max_nb_bits > 9
+        || of_table.max_nb_bits > 8
+        || ll_table.max_nb_add_bits > 16
+        || ml_table.max_nb_add_bits > 16
+        || of_table.max_nb_add_bits > 31
+        || state.ll_state >= ll_table.len()
+        || state.of_state >= of_table.len()
+        || state.ml_state >= ml_table.len()
     {
         return SeqExecOutcome::Done;
     }
 
-    let ll_mask = ll_entries.len() - 1;
-    let of_mask = of_entries.len() - 1;
-    let ml_mask = ml_entries.len() - 1;
-    let ll_ptr = ll_entries.as_ptr();
-    let of_ptr = of_entries.as_ptr();
-    let ml_ptr = ml_entries.as_ptr();
+    let ll_ptr = ll_table.entries.as_ptr();
+    let of_ptr = of_table.entries.as_ptr();
+    let ml_ptr = ml_table.entries.as_ptr();
     let src_base = src_payload.as_ptr();
     let lit_base = literals.as_ptr();
     let dst_len = dst.len();
     let dst_base = dst.as_mut_ptr();
 
-    let mut ptr = state.ptr;
-    let mut container = state.container;
     let mut bits_consumed = state.bits_consumed;
     let mut ll_state = state.ll_state;
     let mut of_state = state.of_state;
     let mut ml_state = state.ml_state;
     let [mut r0, mut r1, mut r2] = state.repeat_offsets;
-    let mut pos = state.position;
-    let mut lp = state.lit_pos;
-    let mut cur = state.idx;
+    let mut remaining = last_idx.saturating_sub(state.idx);
 
     let mut outcome = SeqExecOutcome::Done;
 
     // SAFETY:
-    // - `ptr >= 16` at each loop entry and `ptr + 8 <= src_payload.len()` initially;
-    //   at most 2 refills (<= 8 + <= 6 bytes) run per sequence, keeping `ptr + 8 <= src_payload.len()`.
-    // - `ll_mask`, `of_mask`, `ml_mask` equal `len - 1` for power-of-two slices, so
-    //   masked table lookups are strictly `< len`.
-    // - `literals.len() >= lit_limit + 16` and `lp + lit_len <= lit_limit`, so 16-byte
-    //   literal reads at `lp + l` (`l < lit_len`) stay strictly within `literals`.
-    // - `match_end + 16 <= dst_len` and `1 <= offset <= literal_end` are checked before
-    //   any `dst_base` wildcopy, and `copy_nonoverlapping` only uses width <= offset.
+    // - Entry checks guarantee `16 <= state.ptr <= src_payload.len() - 8`, `state.bits_consumed <= 64`,
+    //   `state.lit_pos <= lit_limit <= literals.len() - 16`, `state.position <= dst_len`, and all
+    //   initial FSE states are strictly `< table.len()`.
+    // - `SeqFseTable::rebuild` enforces `next_state + (1 << nb_bits) <= len`, `ll/ml nb_bits <= 9`,
+    //   `of nb_bits <= 8`, `ll/ml nb_add_bits <= 16`, and `of nb_add_bits <= 31`, so by induction
+    //   all FSE table lookups stay strictly in bounds without masking and at most 8 + 6 = 14 bytes
+    //   are consumed from `src_ptr` per iteration while `src_ptr >= src_limit` (`src_base + 16`).
+    // - `lit_len <= lit_end - lit_ptr` and `literals.len() >= lit_limit + 16` guarantee every
+    //   16-byte literal read at `lit_ptr` (and `lit_ptr + 16*k` while `< lit_ptr + lit_len`) is
+    //   strictly within `literals`.
+    // - `o_match_end <= dst_wild_end` (`dst_base + dst_len - 16`) and `1 <= offset <= o_lit_end - dst_base`
+    //   guarantee every 16-byte/8-byte wildcopy stays strictly within `dst`, and overlap doubling
+    //   uses only non-negative offsets (`NET_ADD`) so `match_ptr >= dst_base` and `dst - match_ptr >= 8`.
     unsafe {
-        while cur < last_idx && ptr >= 16 {
-            let ll_e = *ll_ptr.add(ll_state & ll_mask);
-            let of_e = *of_ptr.add(of_state & of_mask);
-            let ml_e = *ml_ptr.add(ml_state & ml_mask);
+        let src_limit = src_base.add(16);
+        let mut src_ptr = src_base.add(state.ptr);
+        let mut lit_ptr = lit_base.add(state.lit_pos);
+        let lit_end = lit_base.add(lit_limit);
+        let mut op = dst_base.add(state.position);
+        let dst_wild_end = dst_base.add(dst_len.saturating_sub(16));
+
+        while remaining != 0 && src_ptr >= src_limit {
+            let ll_e = *ll_ptr.add(ll_state);
+            let of_e = *of_ptr.add(of_state);
+            let ml_e = *ml_ptr.add(ml_state);
 
             let step = (bits_consumed >> 3) as usize;
-            ptr -= step;
+            src_ptr = src_ptr.sub(step);
             bits_consumed &= 7;
-            container = read_u64_le(src_base.add(ptr));
-            let mut win = container << bits_consumed;
+            let mut win = read_u64_le(src_ptr) << bits_consumed;
 
             let of_add = u32::from(of_e.nb_add_bits);
             let ml_add = u32::from(ml_e.nb_add_bits);
@@ -325,10 +416,9 @@ pub fn run_fast_sequences(
             if total_add > 31 {
                 bits_consumed += consumed;
                 let s2 = (bits_consumed >> 3) as usize;
-                ptr -= s2;
+                src_ptr = src_ptr.sub(s2);
                 bits_consumed &= 7;
-                container = read_u64_le(src_base.add(ptr));
-                win = container << bits_consumed;
+                win = read_u64_le(src_ptr) << bits_consumed;
                 consumed = 0;
             }
             let ll_extra = top_bits(win, ll_add) as usize;
@@ -346,111 +436,164 @@ pub fn run_fast_sequences(
 
             let lit_len = ll_e.base as usize + ll_extra;
             let match_len = ml_e.base as usize + ml_extra;
-            let next_lp = lp + lit_len;
-            let literal_end = pos + lit_len;
-            let match_end = literal_end + match_len;
 
-            if next_lp > lit_limit || match_end > dst_len {
-                outcome = if match_end > dst_len {
-                    SeqExecOutcome::DestinationTooSmall
-                } else {
-                    SeqExecOutcome::CorruptionDetected
-                };
-                break;
-            }
+            let rem_lit = lit_end.offset_from(lit_ptr) as usize;
+            let rem_wild = dst_wild_end.offset_from(op);
 
-            if offset != 0 && offset <= literal_end && match_end + 16 <= dst_len {
-                std::ptr::copy_nonoverlapping(lit_base.add(lp), dst_base.add(pos), 16);
-                if lit_len > 16 {
-                    let mut l = 16usize;
-                    while l < lit_len {
-                        std::ptr::copy_nonoverlapping(
-                            lit_base.add(lp + l),
-                            dst_base.add(pos + l),
-                            16,
-                        );
-                        l += 16;
-                    }
-                }
-                lp = next_lp;
-
-                let s = literal_end - offset;
-                if offset >= 16 {
-                    std::ptr::copy_nonoverlapping(dst_base.add(s), dst_base.add(literal_end), 16);
-                    if match_len > 16 {
-                        let mut m = 16usize;
-                        while m < match_len {
-                            std::ptr::copy_nonoverlapping(
-                                dst_base.add(s + m),
-                                dst_base.add(literal_end + m),
-                                16,
-                            );
-                            m += 16;
+            if rem_wild >= 0
+                && lit_len <= rem_lit
+                && lit_len <= rem_wild as usize
+                && match_len <= rem_wild as usize - lit_len
+            {
+                let o_lit_end = op.add(lit_len);
+                let o_match_end = o_lit_end.add(match_len);
+                if offset != 0 && offset <= o_lit_end.offset_from(dst_base) as usize {
+                    std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
+                    if lit_len > 16 {
+                        let mut src = lit_ptr.add(16);
+                        let mut dst_p = op.add(16);
+                        loop {
+                            let w0 = src.cast::<u64>().read_unaligned();
+                            let w1 = src.add(8).cast::<u64>().read_unaligned();
+                            dst_p.cast::<u64>().write_unaligned(w0);
+                            dst_p.add(8).cast::<u64>().write_unaligned(w1);
+                            src = src.add(16);
+                            dst_p = dst_p.add(16);
+                            if dst_p >= o_lit_end {
+                                break;
+                            }
                         }
                     }
-                } else if offset >= 8 {
-                    let mut ms = s;
-                    let mut md = literal_end;
-                    while md < match_end {
-                        std::ptr::copy_nonoverlapping(dst_base.add(ms), dst_base.add(md), 8);
-                        ms += 8;
-                        md += 8;
+                    lit_ptr = lit_ptr.add(lit_len);
+
+                    let mut match_ptr = o_lit_end.sub(offset);
+                    if offset >= 16 {
+                        std::ptr::copy_nonoverlapping(match_ptr, o_lit_end, 16);
+                        if match_len > 16 {
+                            let mut src = match_ptr.add(16);
+                            let mut dst_p = o_lit_end.add(16);
+                            while dst_p < o_match_end {
+                                std::ptr::copy_nonoverlapping(src, dst_p, 16);
+                                src = src.add(16);
+                                dst_p = dst_p.add(16);
+                            }
+                        }
+                    } else {
+                        let mut dst_p = o_lit_end;
+                        if offset < 8 {
+                            // C zstd dec32 / combined net advance: spreads offset < 8 to >= 8
+                            // while keeping `match_ptr >= dst_base` (no negative pointer offset).
+                            const DEC32: [usize; 8] = [0, 1, 2, 1, 4, 4, 4, 4];
+                            const NET_ADD: [usize; 8] = [0, 1, 2, 2, 4, 3, 2, 1];
+                            *dst_p = *match_ptr;
+                            *dst_p.add(1) = *match_ptr.add(1);
+                            *dst_p.add(2) = *match_ptr.add(2);
+                            *dst_p.add(3) = *match_ptr.add(3);
+                            std::ptr::copy_nonoverlapping(
+                                match_ptr.add(DEC32[offset]),
+                                dst_p.add(4),
+                                4,
+                            );
+                            match_ptr = match_ptr.add(NET_ADD[offset]);
+                        } else {
+                            std::ptr::copy_nonoverlapping(match_ptr, dst_p, 8);
+                            match_ptr = match_ptr.add(8);
+                        }
+                        dst_p = dst_p.add(8);
+                        while dst_p < o_match_end {
+                            std::ptr::copy_nonoverlapping(match_ptr, dst_p, 8);
+                            match_ptr = match_ptr.add(8);
+                            dst_p = dst_p.add(8);
+                        }
                     }
-                } else if offset == 1 {
-                    let byte = *dst_base.add(s);
-                    std::ptr::write_bytes(dst_base.add(literal_end), byte, match_len);
-                } else {
-                    let mut pat = [0u8; 8];
-                    std::ptr::copy_nonoverlapping(dst_base.add(s), pat.as_mut_ptr(), offset);
-                    for i in offset..8 {
-                        pat[i] = pat[i - offset];
-                    }
-                    let word = u64::from_ne_bytes(pat);
-                    let pstep = match offset {
-                        2 | 4 => 8,
-                        3 => 6,
-                        _ => offset,
-                    };
-                    let mut md = literal_end;
-                    while md < match_end {
-                        dst_base.add(md).cast::<u64>().write_unaligned(word);
-                        md += pstep;
-                    }
+                    op = o_match_end;
+                    remaining -= 1;
+                    continue;
                 }
-                pos = match_end;
-                cur += 1;
-                continue;
             }
 
-            outcome = SeqExecOutcome::Fallback {
-                lit_len,
-                match_len,
-                offset,
+            let rem_dst = dst_base.add(dst_len).offset_from(op) as usize;
+            outcome = if lit_len > rem_dst || match_len > rem_dst - lit_len {
+                SeqExecOutcome::DestinationTooSmall
+            } else if lit_len > rem_lit {
+                SeqExecOutcome::CorruptionDetected
+            } else {
+                SeqExecOutcome::Fallback {
+                    lit_len,
+                    match_len,
+                    offset,
+                }
             };
             break;
         }
+
+        state.ptr = src_ptr.offset_from(src_base) as usize;
+        state.container = read_u64_le(src_ptr);
+        state.position = op.offset_from(dst_base) as usize;
+        state.lit_pos = lit_ptr.offset_from(lit_base) as usize;
     }
 
-    state.ptr = ptr;
-    state.container = container;
     state.bits_consumed = bits_consumed;
     state.ll_state = ll_state;
     state.of_state = of_state;
     state.ml_state = ml_state;
     state.repeat_offsets = [r0, r1, r2];
-    state.position = pos;
-    state.lit_pos = lp;
-    state.idx = cur;
+    state.idx = last_idx.saturating_sub(remaining);
     outcome
+}
+
+const MAX_BLOCK_SIZE: usize = 128 * 1024;
+const MIN_MATCH: usize = 3;
+
+/// 8-byte raw sequence matching `zstd-codec`'s `SequenceDef` layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawSeq {
+    pub offset_base: u32,
+    pub literal_length: u16,
+    pub match_length_base: u16,
+}
+
+/// Optional 17-bit length override for a block's single long literal or match.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RawLongLength {
+    #[default]
+    None,
+    Literal(usize),
+    Match(usize),
+}
+
+#[inline(always)]
+unsafe fn wildcopy_lit8(mut dst: *mut u8, mut src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    dst.cast::<u64>()
+        .write_unaligned(src.cast::<u64>().read_unaligned());
+    if len > 8 {
+        let end = dst.add(len);
+        dst = dst.add(8);
+        src = src.add(8);
+        loop {
+            dst.cast::<u64>()
+                .write_unaligned(src.cast::<u64>().read_unaligned());
+            dst = dst.add(8);
+            src = src.add(8);
+            if dst >= end {
+                break;
+            }
+        }
+    }
 }
 
 /// Unchecked pointer-based single-hash (`Strategy::Fast`) no-dictionary block match finder.
 ///
-/// Calls `emit(anchor_rel, start_rel, offbase, length)` for each match found,
-/// where offsets are relative to `prefix.as_ptr()`. Returns trailing literal count.
-#[inline]
+/// Writes emitted sequences directly into `sequences` and literals directly into `literals`
+/// (which must have spare capacity for the worst-case block plus 16 bytes of literal wildcopy
+/// slack). Returns `(trailing_literals, long_length)`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn compress_block_fast_no_dict<const MLS: u32, E>(
+pub fn compress_block_fast_no_dict<const MLS: u32>(
     prefix: &[u8],
     origin: usize,
     block_start: usize,
@@ -461,177 +604,217 @@ pub fn compress_block_fast_no_dict<const MLS: u32, E>(
     hlog: u32,
     hash_table: &mut [u32],
     offsets: &mut [u32; 2],
-    mut emit: impl FnMut(usize, usize, u32, usize) -> Result<(), E>,
-) -> Result<usize, E> {
+    sequences: &mut Vec<RawSeq>,
+    literals: &mut Vec<u8>,
+) -> (usize, RawLongLength) {
+    let block_len = block_end - block_start;
     assert!(origin <= low && low <= block_start && block_start <= block_end);
     assert!(block_end - origin <= prefix.len());
+    assert!(block_len <= MAX_BLOCK_SIZE);
     assert!((1..=32).contains(&hlog) && hash_table.len() >= (1usize << hlog));
+    let seq_start = sequences.len();
+    let lit_start = literals.len();
+    assert!(sequences.capacity() - seq_start >= block_len / 4);
+    assert!(literals.capacity() - lit_start >= block_len + 16);
 
-    let mut anchor = block_start;
-    let mut ip0 = anchor + usize::from(skip_first);
-    let limit = block_end.saturating_sub(HASH_READ_SIZE);
     let step_increment = 1usize << (SEARCH_STRENGTH - 1);
-
     let base = prefix.as_ptr();
-    // SAFETY: `block_end - origin <= prefix.len()`.
-    let end_ptr = unsafe { base.add(block_end - origin) };
     let table_ptr = hash_table.as_mut_ptr();
+    let mut long_length = RawLongLength::None;
 
     // SAFETY:
-    // - `origin <= low <= ip0` and `ip3 < limit = block_end - 8`, so every 4- and 8-byte
-    //   read at `idx - origin` for `idx in origin..=limit` is within `prefix[..block_end - origin]`.
-    // - `hash_table.len() >= 1 << hlog` was asserted above, and `hash_ptr` shifts into `0..1<<hlog`.
-    unsafe {
+    // - `origin <= low <= block_start <= block_end <= origin + prefix.len()`, so `low_ptr`,
+    //   `anchor_ptr`, `limit_ptr`, and `end_ptr` all lie within `prefix`.
+    // - Every hash/match probe satisfies `ip0_ptr < ip2_ptr < ip3_ptr < limit_ptr = end_ptr - 8`,
+    //   so 4- and 8-byte reads at `ip0_ptr`, `ip1_ptr`, `ip2_ptr`, `m_ptr`, and literal wildcopies
+    //   at `anchor_ptr..start_ptr` (where `start_ptr < end_ptr - 8`) stay strictly within `prefix`.
+    // - `hash_table.len() >= 1 << hlog` and `hash_ptr` shifts into `0..1<<hlog`.
+    // - Each sequence consumes >= 4 input bytes, so at most `block_len / 4` sequences and
+    //   `block_len` literal bytes (+ up to 7 bytes wildcopy slack, < 16) are written into the
+    //   pre-reserved spare capacity of `sequences` and `literals`.
+    let trailing = unsafe {
+        let end_ptr = base.add(block_end - origin);
+        let limit_ptr = base.add((block_end - origin).saturating_sub(HASH_READ_SIZE));
+        let low_ptr = base.add(low - origin);
+        let mut anchor_ptr = base.add(block_start - origin);
+        let mut ip0_ptr = anchor_ptr.add(usize::from(skip_first));
+
+        let seq_base = sequences.as_mut_ptr();
+        let mut seq_ptr = seq_base.add(seq_start);
+        let lit_base = literals.as_mut_ptr();
+        let mut lit_ptr = lit_base.add(lit_start);
+
+        let origin_u32 = origin as u32;
+        let low_u32 = low as u32;
+
         'search: loop {
             let mut step = stride;
-            let mut next_step = ip0 + step_increment;
-            let mut ip1 = ip0 + 1;
-            let mut ip2 = ip0 + step;
-            let mut ip3 = ip2 + 1;
-            if ip3 >= limit {
+            let mut next_step_ptr = ip0_ptr.add(step_increment);
+            let mut ip1_ptr = ip0_ptr.add(1);
+            let mut ip2_ptr = ip0_ptr.add(step);
+            let mut ip3_ptr = ip2_ptr.add(1);
+            if ip3_ptr >= limit_ptr {
                 break;
             }
-            let mut hash0 = hash_ptr::<MLS>(base.add(ip0 - origin), hlog);
-            let mut hash1 = hash_ptr::<MLS>(base.add(ip1 - origin), hlog);
-            let mut index = *table_ptr.add(hash0) as usize;
+            let mut hash0 = hash_ptr::<MLS>(ip0_ptr, hlog);
+            let mut hash1 = hash_ptr::<MLS>(ip1_ptr, hlog);
+            let mut index = *table_ptr.add(hash0);
 
-            let (start, length, offbase) = loop {
+            let (start_ptr, length, offbase) = loop {
                 let rep0 = offsets[0] as usize;
-                *table_ptr.add(hash0) = ip0 as u32;
-                if rep0 != 0 {
-                    if let Some(prev) = ip2.checked_sub(rep0) {
-                        if prev >= origin
-                            && read_u32_le(base.add(ip2 - origin))
-                                == read_u32_le(base.add(prev - origin))
+                let ip0_idx = origin_u32.wrapping_add(ip0_ptr.offset_from(base) as u32);
+                *table_ptr.add(hash0) = ip0_idx;
+                if rep0 != 0 && (ip2_ptr.offset_from(base) as usize) >= rep0 {
+                    let prev_ptr = ip2_ptr.sub(rep0);
+                    if read_u32_le(ip2_ptr) == read_u32_le(prev_ptr) {
+                        *table_ptr.add(hash1) =
+                            origin_u32.wrapping_add(ip1_ptr.offset_from(base) as u32);
+                        let back =
+                            usize::from(prev_ptr > base && *ip2_ptr.sub(1) == *prev_ptr.sub(1));
+                        let len = 4 + count_ptr(ip2_ptr.add(4), prev_ptr.add(4), end_ptr) + back;
+                        break (ip2_ptr.sub(back), len, REPCODE1_TO_OFFBASE);
+                    }
+                }
+
+                if index >= low_u32 && index < ip0_idx {
+                    let m_ptr = base.add(index.wrapping_sub(origin_u32) as usize);
+                    if read_u32_le(ip0_ptr) == read_u32_le(m_ptr) {
+                        *table_ptr.add(hash1) =
+                            origin_u32.wrapping_add(ip1_ptr.offset_from(base) as u32);
+                        let distance = ip0_idx - index;
+                        *offsets = [distance, offsets[0]];
+                        let mut s_ptr = ip0_ptr;
+                        let mut back_m = m_ptr;
+                        while s_ptr > anchor_ptr
+                            && back_m > low_ptr
+                            && *s_ptr.sub(1) == *back_m.sub(1)
                         {
-                            *table_ptr.add(hash1) = ip1 as u32;
-                            let back = usize::from(
-                                prev > origin
-                                    && *base.add(ip2 - 1 - origin) == *base.add(prev - 1 - origin),
-                            );
-                            let len =
-                                4 + count_ptr(
-                                    base.add(ip2 - origin + 4),
-                                    base.add(prev - origin + 4),
-                                    end_ptr,
-                                ) + back;
-                            break (ip2 - back, len, REPCODE1_TO_OFFBASE);
+                            s_ptr = s_ptr.sub(1);
+                            back_m = back_m.sub(1);
                         }
+                        let back = ip0_ptr.offset_from(s_ptr) as usize;
+                        let len = 4 + count_ptr(ip0_ptr.add(4), m_ptr.add(4), end_ptr) + back;
+                        break (s_ptr, len, offset_to_offbase(distance));
                     }
                 }
 
-                if index >= low
-                    && index < ip0
-                    && read_u32_le(base.add(ip0 - origin)) == read_u32_le(base.add(index - origin))
-                {
-                    *table_ptr.add(hash1) = ip1 as u32;
-                    let distance = (ip0 - index) as u32;
-                    *offsets = [distance, offsets[0]];
-                    let mut back = 0usize;
-                    while ip0 - back > anchor
-                        && index - back > low
-                        && *base.add(ip0 - back - 1 - origin)
-                            == *base.add(index - back - 1 - origin)
-                    {
-                        back += 1;
-                    }
-                    let len =
-                        4 + count_ptr(
-                            base.add(ip0 - origin + 4),
-                            base.add(index - origin + 4),
-                            end_ptr,
-                        ) + back;
-                    break (ip0 - back, len, offset_to_offbase(distance));
-                }
-
-                index = *table_ptr.add(hash1) as usize;
+                index = *table_ptr.add(hash1);
                 hash0 = hash1;
-                hash1 = hash_ptr::<MLS>(base.add(ip2 - origin), hlog);
-                (ip0, ip1, ip2) = (ip1, ip2, ip3);
-                *table_ptr.add(hash0) = ip0 as u32;
-                if index >= low
-                    && index < ip0
-                    && read_u32_le(base.add(ip0 - origin)) == read_u32_le(base.add(index - origin))
-                {
-                    if step <= 4 {
-                        *table_ptr.add(hash1) = ip1 as u32;
+                hash1 = hash_ptr::<MLS>(ip2_ptr, hlog);
+                (ip0_ptr, ip1_ptr, ip2_ptr) = (ip1_ptr, ip2_ptr, ip3_ptr);
+                let ip0_idx = origin_u32.wrapping_add(ip0_ptr.offset_from(base) as u32);
+                *table_ptr.add(hash0) = ip0_idx;
+                if index >= low_u32 && index < ip0_idx {
+                    let m_ptr = base.add(index.wrapping_sub(origin_u32) as usize);
+                    if read_u32_le(ip0_ptr) == read_u32_le(m_ptr) {
+                        if step <= 4 {
+                            *table_ptr.add(hash1) =
+                                origin_u32.wrapping_add(ip1_ptr.offset_from(base) as u32);
+                        }
+                        let distance = ip0_idx - index;
+                        *offsets = [distance, offsets[0]];
+                        let mut s_ptr = ip0_ptr;
+                        let mut back_m = m_ptr;
+                        while s_ptr > anchor_ptr
+                            && back_m > low_ptr
+                            && *s_ptr.sub(1) == *back_m.sub(1)
+                        {
+                            s_ptr = s_ptr.sub(1);
+                            back_m = back_m.sub(1);
+                        }
+                        let back = ip0_ptr.offset_from(s_ptr) as usize;
+                        let len = 4 + count_ptr(ip0_ptr.add(4), m_ptr.add(4), end_ptr) + back;
+                        break (s_ptr, len, offset_to_offbase(distance));
                     }
-                    let distance = (ip0 - index) as u32;
-                    *offsets = [distance, offsets[0]];
-                    let mut back = 0usize;
-                    while ip0 - back > anchor
-                        && index - back > low
-                        && *base.add(ip0 - back - 1 - origin)
-                            == *base.add(index - back - 1 - origin)
-                    {
-                        back += 1;
-                    }
-                    let len =
-                        4 + count_ptr(
-                            base.add(ip0 - origin + 4),
-                            base.add(index - origin + 4),
-                            end_ptr,
-                        ) + back;
-                    break (ip0 - back, len, offset_to_offbase(distance));
                 }
 
-                index = *table_ptr.add(hash1) as usize;
+                index = *table_ptr.add(hash1);
                 hash0 = hash1;
-                hash1 = hash_ptr::<MLS>(base.add(ip2 - origin), hlog);
-                (ip0, ip1) = (ip1, ip2);
-                (ip2, ip3) = (ip0 + step, ip1 + step);
-                if ip2 >= next_step {
+                hash1 = hash_ptr::<MLS>(ip2_ptr, hlog);
+                (ip0_ptr, ip1_ptr) = (ip1_ptr, ip2_ptr);
+                ip2_ptr = ip0_ptr.add(step);
+                ip3_ptr = ip1_ptr.add(step);
+                if ip2_ptr >= next_step_ptr {
                     step += 1;
-                    next_step += step_increment;
+                    next_step_ptr = next_step_ptr.add(step_increment);
                 }
-                if ip3 >= limit {
+                if ip3_ptr >= limit_ptr {
                     break 'search;
                 }
             };
 
-            emit(anchor - origin, start - origin, offbase, length)?;
-            let mut end = start + length;
-            if end <= limit {
-                *table_ptr.add(hash_ptr::<MLS>(base.add(ip0 + 2 - origin), hlog)) =
-                    (ip0 + 2) as u32;
-                *table_ptr.add(hash_ptr::<MLS>(base.add(end - 2 - origin), hlog)) =
-                    (end - 2) as u32;
-            }
-            while end <= limit {
-                let rep1 = offsets[1] as usize;
-                if rep1 == 0 {
-                    break;
-                }
-                let Some(prev) = end.checked_sub(rep1) else {
-                    break;
+            let lit_len = start_ptr.offset_from(anchor_ptr) as usize;
+            let match_base = length - MIN_MATCH;
+            wildcopy_lit8(lit_ptr, anchor_ptr, lit_len);
+            lit_ptr = lit_ptr.add(lit_len);
+            if (lit_len > u16::MAX as usize) | (match_base > u16::MAX as usize) {
+                let idx = seq_ptr.offset_from(seq_base) as usize;
+                long_length = if lit_len > u16::MAX as usize {
+                    RawLongLength::Literal(idx)
+                } else {
+                    RawLongLength::Match(idx)
                 };
-                if prev < origin
-                    || read_u32_le(base.add(end - origin)) != read_u32_le(base.add(prev - origin))
-                {
+            }
+            seq_ptr.write(RawSeq {
+                offset_base: offbase,
+                literal_length: lit_len as u16,
+                match_length_base: match_base as u16,
+            });
+            seq_ptr = seq_ptr.add(1);
+
+            let mut end_p = start_ptr.add(length);
+            if end_p <= limit_ptr {
+                let p_i2 = ip0_ptr.add(2);
+                *table_ptr.add(hash_ptr::<MLS>(p_i2, hlog)) =
+                    origin_u32.wrapping_add(p_i2.offset_from(base) as u32);
+                let p_e2 = end_p.sub(2);
+                *table_ptr.add(hash_ptr::<MLS>(p_e2, hlog)) =
+                    origin_u32.wrapping_add(p_e2.offset_from(base) as u32);
+            }
+            while end_p <= limit_ptr {
+                let rep1 = offsets[1] as usize;
+                if rep1 == 0 || (end_p.offset_from(base) as usize) < rep1 {
                     break;
                 }
-                let len = 4 + count_ptr(
-                    base.add(end - origin + 4),
-                    base.add(prev - origin + 4),
-                    end_ptr,
-                );
+                let prev_ptr = end_p.sub(rep1);
+                if read_u32_le(end_p) != read_u32_le(prev_ptr) {
+                    break;
+                }
+                let len = 4 + count_ptr(end_p.add(4), prev_ptr.add(4), end_ptr);
                 offsets.swap(0, 1);
-                *table_ptr.add(hash_ptr::<MLS>(base.add(end - origin), hlog)) = end as u32;
-                emit(0, 0, REPCODE1_TO_OFFBASE, len)?;
-                end += len;
+                *table_ptr.add(hash_ptr::<MLS>(end_p, hlog)) =
+                    origin_u32.wrapping_add(end_p.offset_from(base) as u32);
+                let match_base = len - MIN_MATCH;
+                if match_base > u16::MAX as usize {
+                    long_length = RawLongLength::Match(seq_ptr.offset_from(seq_base) as usize);
+                }
+                seq_ptr.write(RawSeq {
+                    offset_base: REPCODE1_TO_OFFBASE,
+                    literal_length: 0,
+                    match_length_base: match_base as u16,
+                });
+                seq_ptr = seq_ptr.add(1);
+                end_p = end_p.add(len);
             }
-            anchor = end;
-            ip0 = end;
+            anchor_ptr = end_p;
+            ip0_ptr = end_p;
         }
-    }
 
-    Ok(block_end - anchor)
+        sequences.set_len(seq_ptr.offset_from(seq_base) as usize);
+        literals.set_len(lit_ptr.offset_from(lit_base) as usize);
+        end_ptr.offset_from(anchor_ptr) as usize
+    };
+
+    (trailing, long_length)
 }
 
 /// Unchecked pointer-based double-hash (`Strategy::DoubleFast`) no-dictionary block match finder.
-#[inline]
+///
+/// Writes emitted sequences directly into `sequences` and literals directly into `literals`.
+/// Returns `(trailing_literals, long_length)`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn compress_block_double_fast_no_dict<const MLS: u32, E>(
+pub fn compress_block_double_fast_no_dict<const MLS: u32>(
     bytes: &[u8],
     prefix_start: usize,
     block_start: usize,
@@ -641,109 +824,126 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32, E>(
     hash_table: &mut [u32],
     chain_table: &mut [u32],
     offsets: &mut [usize; 2],
-    mut emit: impl FnMut(usize, usize, u32, usize) -> Result<(), E>,
-) -> Result<usize, E> {
+    sequences: &mut Vec<RawSeq>,
+    literals: &mut Vec<u8>,
+) -> (usize, RawLongLength) {
     let prefix_end = prefix_start + bytes.len();
+    let block_len = prefix_end - block_start;
     assert!(prefix_start <= block_start && block_start <= prefix_end);
+    assert!(block_len <= MAX_BLOCK_SIZE);
     assert!((1..=32).contains(&hlog) && hash_table.len() >= (1usize << hlog));
     assert!((1..=32).contains(&clog) && chain_table.len() >= (1usize << clog));
+    let seq_start = sequences.len();
+    let lit_start = literals.len();
+    assert!(sequences.capacity() - seq_start >= block_len / 4);
+    assert!(literals.capacity() - lit_start >= block_len + 16);
 
     let history_start = lowest.max(prefix_start);
-    let mut anchor = block_start;
-    let mut ip = anchor + usize::from(anchor == lowest);
-    let limit = prefix_end.saturating_sub(HASH_READ_SIZE);
     const STEP_INCREMENT: usize = 1 << SEARCH_STRENGTH;
 
     let base = bytes.as_ptr();
-    // SAFETY: `bytes.len()` is the exact slice extent.
-    let end_ptr = unsafe { base.add(bytes.len()) };
     let long_ptr = hash_table.as_mut_ptr();
     let short_ptr = chain_table.as_mut_ptr();
+    let mut long_length = RawLongLength::None;
 
     // SAFETY:
-    // - `prefix_start <= anchor <= ip < limit = prefix_end - 8`, so every 4- and 8-byte
-    //   read at `idx - prefix_start` for `idx in prefix_start..=limit` is within `bytes`.
+    // - `prefix_start <= history_start`, `prefix_start <= block_start <= prefix_end`, and
+    //   `ip_ptr < limit_ptr = end_ptr - 8`, `next_ptr <= limit_ptr`, so all 4- and 8-byte
+    //   reads at `ip_ptr`, `next_ptr`, `m_ptr`, and literal wildcopies at `anchor_ptr..pos_ptr`
+    //   (where `pos_ptr <= limit_ptr = end_ptr - 8`) stay strictly within `bytes`.
     // - `hash_table.len() >= 1 << hlog` and `chain_table.len() >= 1 << clog` were asserted above.
-    unsafe {
-        'search: while ip < limit {
-            let mut step = 1usize;
-            let mut next_step = ip + STEP_INCREMENT;
-            let mut next = ip + step;
-            let mut long_hash = hash_ptr::<8>(base.add(ip - prefix_start), hlog);
-            let mut long_index = *long_ptr.add(long_hash) as usize;
+    // - Each sequence consumes >= 4 input bytes, so at most `block_len / 4` sequences and
+    //   `block_len` literal bytes (+ up to 7 bytes wildcopy slack, < 16) are written into the
+    //   pre-reserved spare capacity of `sequences` and `literals`.
+    let trailing = unsafe {
+        let end_ptr = base.add(bytes.len());
+        let limit_ptr = base.add(bytes.len().saturating_sub(HASH_READ_SIZE));
+        let hist_ptr = base.add(history_start - prefix_start);
+        let mut anchor_ptr = base.add(block_start - prefix_start);
+        let mut ip_ptr = anchor_ptr.add(usize::from(block_start == lowest));
 
-            let (current, position, length, offbase) = loop {
-                let ip_ptr = base.add(ip - prefix_start);
+        let seq_base = sequences.as_mut_ptr();
+        let mut seq_ptr = seq_base.add(seq_start);
+        let lit_base = literals.as_mut_ptr();
+        let mut lit_ptr = lit_base.add(lit_start);
+
+        let prefix_u32 = prefix_start as u32;
+        let hist_u32 = history_start as u32;
+        let lowest_u32 = lowest as u32;
+
+        'search: while ip_ptr < limit_ptr {
+            let mut step = 1usize;
+            let mut next_step_ptr = ip_ptr.add(STEP_INCREMENT);
+            let mut next_ptr = ip_ptr.add(step);
+            let mut long_hash = hash_ptr::<8>(ip_ptr, hlog);
+            let mut long_index = *long_ptr.add(long_hash);
+
+            let (current_ptr, position_ptr, length, offbase) = loop {
                 let short_hash = hash_ptr::<MLS>(ip_ptr, clog);
-                let short_index = *short_ptr.add(short_hash) as usize;
-                *long_ptr.add(long_hash) = ip as u32;
-                *short_ptr.add(short_hash) = ip as u32;
+                let short_index = *short_ptr.add(short_hash);
+                let ip_idx = prefix_u32.wrapping_add(ip_ptr.offset_from(base) as u32);
+                *long_ptr.add(long_hash) = ip_idx;
+                *short_ptr.add(short_hash) = ip_idx;
 
                 let rep_off = offsets[0];
                 if rep_off != 0 {
-                    let ip1 = ip + 1;
-                    if let Some(rep_idx) = ip1.checked_sub(rep_off) {
-                        if rep_idx >= prefix_start && rep_idx < ip1 {
-                            let p1 = base.add(ip1 - prefix_start);
-                            let pr = base.add(rep_idx - prefix_start);
-                            if read_u32_le(p1) == read_u32_le(pr) {
-                                let len = 4 + count_ptr(p1.add(4), pr.add(4), end_ptr);
-                                break (ip, ip1, len, REPCODE1_TO_OFFBASE);
-                            }
+                    let p1 = ip_ptr.add(1);
+                    if (p1.offset_from(base) as usize) >= rep_off {
+                        let pr = p1.sub(rep_off);
+                        if read_u32_le(p1) == read_u32_le(pr) {
+                            let len = 4 + count_ptr(p1.add(4), pr.add(4), end_ptr);
+                            break (ip_ptr, p1, len, REPCODE1_TO_OFFBASE);
                         }
                     }
                 }
 
-                let next_ptr = base.add(next - prefix_start);
                 let next_hash = hash_ptr::<8>(next_ptr, hlog);
-                let (match_idx, match_pos, match_len) = if long_index >= history_start
-                    && long_index < ip
-                    && read_u64_le(base.add(long_index - prefix_start)) == read_u64_le(ip_ptr)
-                {
-                    let len = 8 + count_ptr(
-                        ip_ptr.add(8),
-                        base.add(long_index - prefix_start + 8),
-                        end_ptr,
-                    );
-                    (long_index, ip, len)
+                let long_hit = if long_index >= hist_u32 && long_index < ip_idx {
+                    let lm_ptr = base.add(long_index.wrapping_sub(prefix_u32) as usize);
+                    (read_u64_le(lm_ptr) == read_u64_le(ip_ptr)).then_some(lm_ptr)
                 } else {
-                    let next_index = *long_ptr.add(next_hash) as usize;
-                    if short_index >= history_start
-                        && short_index < ip
-                        && read_u32_le(base.add(short_index - prefix_start)) == read_u32_le(ip_ptr)
-                    {
-                        let slen = 4 + count_ptr(
-                            ip_ptr.add(4),
-                            base.add(short_index - prefix_start + 4),
-                            end_ptr,
-                        );
-                        if next_index > lowest
-                            && next_index >= history_start
-                            && next_index < next
-                            && read_u64_le(base.add(next_index - prefix_start))
-                                == read_u64_le(next_ptr)
+                    None
+                };
+                let (match_ptr, match_pos_ptr, match_len) = if let Some(lm_ptr) = long_hit {
+                    let len = 8 + count_ptr(ip_ptr.add(8), lm_ptr.add(8), end_ptr);
+                    (lm_ptr, ip_ptr, len)
+                } else {
+                    let next_index = *long_ptr.add(next_hash);
+                    let short_hit = if short_index >= hist_u32 && short_index < ip_idx {
+                        let sm_ptr = base.add(short_index.wrapping_sub(prefix_u32) as usize);
+                        (read_u32_le(sm_ptr) == read_u32_le(ip_ptr)).then_some(sm_ptr)
+                    } else {
+                        None
+                    };
+                    if let Some(sm_ptr) = short_hit {
+                        let slen = 4 + count_ptr(ip_ptr.add(4), sm_ptr.add(4), end_ptr);
+                        let next_idx = prefix_u32.wrapping_add(next_ptr.offset_from(base) as u32);
+                        if next_index > lowest_u32
+                            && next_index >= hist_u32
+                            && next_index < next_idx
                         {
-                            let llen = 8 + count_ptr(
-                                next_ptr.add(8),
-                                base.add(next_index - prefix_start + 8),
-                                end_ptr,
-                            );
-                            if llen > slen {
-                                (next_index, next, llen)
+                            let nm_ptr = base.add(next_index.wrapping_sub(prefix_u32) as usize);
+                            if read_u64_le(nm_ptr) == read_u64_le(next_ptr) {
+                                let llen = 8 + count_ptr(next_ptr.add(8), nm_ptr.add(8), end_ptr);
+                                if llen > slen {
+                                    (nm_ptr, next_ptr, llen)
+                                } else {
+                                    (sm_ptr, ip_ptr, slen)
+                                }
                             } else {
-                                (short_index, ip, slen)
+                                (sm_ptr, ip_ptr, slen)
                             }
                         } else {
-                            (short_index, ip, slen)
+                            (sm_ptr, ip_ptr, slen)
                         }
                     } else {
-                        if next >= next_step {
+                        if next_ptr >= next_step_ptr {
                             step += 1;
-                            next_step += STEP_INCREMENT;
+                            next_step_ptr = next_step_ptr.add(STEP_INCREMENT);
                         }
-                        ip = next;
-                        next += step;
-                        if next > limit {
+                        ip_ptr = next_ptr;
+                        next_ptr = next_ptr.add(step);
+                        if next_ptr > limit_ptr {
                             break 'search;
                         }
                         long_hash = next_hash;
@@ -752,71 +952,92 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32, E>(
                     }
                 };
 
-                let mut pos = match_pos;
-                let mut m_idx = match_idx;
+                let mut pos_ptr = match_pos_ptr;
+                let mut m_ptr = match_ptr;
                 let mut len = match_len;
-                while pos > anchor
-                    && m_idx > history_start
-                    && *base.add(pos - 1 - prefix_start) == *base.add(m_idx - 1 - prefix_start)
-                {
-                    pos -= 1;
-                    m_idx -= 1;
+                while pos_ptr > anchor_ptr && m_ptr > hist_ptr && *pos_ptr.sub(1) == *m_ptr.sub(1) {
+                    pos_ptr = pos_ptr.sub(1);
+                    m_ptr = m_ptr.sub(1);
                     len += 1;
                 }
-                let distance = match_pos - match_idx;
+                let distance = match_pos_ptr.offset_from(match_ptr) as usize;
                 *offsets = [distance, offsets[0]];
                 if step < 4 {
-                    *long_ptr.add(next_hash) = next as u32;
+                    *long_ptr.add(next_hash) =
+                        prefix_u32.wrapping_add(next_ptr.offset_from(base) as u32);
                 }
-                break (ip, pos, len, offset_to_offbase(distance as u32));
+                break (ip_ptr, pos_ptr, len, offset_to_offbase(distance as u32));
             };
 
-            emit(
-                anchor - prefix_start,
-                position - prefix_start,
-                offbase,
-                length,
-            )?;
-            ip = position + length;
-            anchor = ip;
-            if ip <= limit {
-                let p_c2 = base.add(current + 2 - prefix_start);
-                *long_ptr.add(hash_ptr::<8>(p_c2, hlog)) = (current + 2) as u32;
-                *short_ptr.add(hash_ptr::<MLS>(p_c2, clog)) = (current + 2) as u32;
-                *long_ptr.add(hash_ptr::<8>(base.add(ip - 2 - prefix_start), hlog)) =
-                    (ip - 2) as u32;
-                *short_ptr.add(hash_ptr::<MLS>(base.add(ip - 1 - prefix_start), clog)) =
-                    (ip - 1) as u32;
+            let lit_len = position_ptr.offset_from(anchor_ptr) as usize;
+            let match_base = length - MIN_MATCH;
+            wildcopy_lit8(lit_ptr, anchor_ptr, lit_len);
+            lit_ptr = lit_ptr.add(lit_len);
+            if (lit_len > u16::MAX as usize) | (match_base > u16::MAX as usize) {
+                let idx = seq_ptr.offset_from(seq_base) as usize;
+                long_length = if lit_len > u16::MAX as usize {
+                    RawLongLength::Literal(idx)
+                } else {
+                    RawLongLength::Match(idx)
+                };
+            }
+            seq_ptr.write(RawSeq {
+                offset_base: offbase,
+                literal_length: lit_len as u16,
+                match_length_base: match_base as u16,
+            });
+            seq_ptr = seq_ptr.add(1);
 
-                while ip <= limit {
+            ip_ptr = position_ptr.add(length);
+            anchor_ptr = ip_ptr;
+            if ip_ptr <= limit_ptr {
+                let p_c2 = current_ptr.add(2);
+                let c2_idx = prefix_u32.wrapping_add(p_c2.offset_from(base) as u32);
+                *long_ptr.add(hash_ptr::<8>(p_c2, hlog)) = c2_idx;
+                *short_ptr.add(hash_ptr::<MLS>(p_c2, clog)) = c2_idx;
+                let p_i2 = ip_ptr.sub(2);
+                *long_ptr.add(hash_ptr::<8>(p_i2, hlog)) =
+                    prefix_u32.wrapping_add(p_i2.offset_from(base) as u32);
+                let p_i1 = ip_ptr.sub(1);
+                *short_ptr.add(hash_ptr::<MLS>(p_i1, clog)) =
+                    prefix_u32.wrapping_add(p_i1.offset_from(base) as u32);
+
+                while ip_ptr <= limit_ptr {
                     let rep2 = offsets[1];
-                    if rep2 == 0 {
+                    if rep2 == 0 || (ip_ptr.offset_from(base) as usize) < rep2 {
                         break;
                     }
-                    let Some(rep_idx) = ip.checked_sub(rep2) else {
-                        break;
-                    };
-                    if rep_idx < prefix_start || rep_idx >= ip {
+                    let p_rep = ip_ptr.sub(rep2);
+                    if read_u32_le(ip_ptr) != read_u32_le(p_rep) {
                         break;
                     }
-                    let p_ip = base.add(ip - prefix_start);
-                    let p_rep = base.add(rep_idx - prefix_start);
-                    if read_u32_le(p_ip) != read_u32_le(p_rep) {
-                        break;
-                    }
-                    let len = 4 + count_ptr(p_ip.add(4), p_rep.add(4), end_ptr);
+                    let len = 4 + count_ptr(ip_ptr.add(4), p_rep.add(4), end_ptr);
                     offsets.swap(0, 1);
-                    *long_ptr.add(hash_ptr::<8>(p_ip, hlog)) = ip as u32;
-                    *short_ptr.add(hash_ptr::<MLS>(p_ip, clog)) = ip as u32;
-                    emit(0, 0, REPCODE1_TO_OFFBASE, len)?;
-                    ip += len;
-                    anchor = ip;
+                    let ip_idx = prefix_u32.wrapping_add(ip_ptr.offset_from(base) as u32);
+                    *long_ptr.add(hash_ptr::<8>(ip_ptr, hlog)) = ip_idx;
+                    *short_ptr.add(hash_ptr::<MLS>(ip_ptr, clog)) = ip_idx;
+                    let match_base = len - MIN_MATCH;
+                    if match_base > u16::MAX as usize {
+                        long_length = RawLongLength::Match(seq_ptr.offset_from(seq_base) as usize);
+                    }
+                    seq_ptr.write(RawSeq {
+                        offset_base: REPCODE1_TO_OFFBASE,
+                        literal_length: 0,
+                        match_length_base: match_base as u16,
+                    });
+                    seq_ptr = seq_ptr.add(1);
+                    ip_ptr = ip_ptr.add(len);
+                    anchor_ptr = ip_ptr;
                 }
             }
         }
-    }
 
-    Ok(prefix_end - anchor)
+        sequences.set_len(seq_ptr.offset_from(seq_base) as usize);
+        literals.set_len(lit_ptr.offset_from(lit_base) as usize);
+        end_ptr.offset_from(anchor_ptr) as usize
+    };
+
+    (trailing, long_length)
 }
 
 #[cfg(test)]
@@ -856,5 +1077,61 @@ mod tests {
         assert_eq!(probe_and_count_match(a, &b, 0), 37);
         assert_eq!(probe_and_count_match(a, &b, 35), 0);
         assert_eq!(probe_and_count_match(a, &b, a.len()), 0);
+    }
+
+    #[test]
+    fn seq_fse_table_rebuild_rejects_out_of_bounds_transitions() {
+        let mut table = SeqFseTable::default();
+        // Valid 4-entry table: next_state + (1 << nb_bits) <= 4.
+        let ok = table
+            .rebuild::<()>(4, 9, 16, |dst| {
+                for e in dst.iter_mut() {
+                    *e = SeqFseEntry {
+                        base: 0,
+                        next_state: 2,
+                        nb_add_bits: 16,
+                        nb_bits: 1,
+                    };
+                }
+                Ok(4)
+            })
+            .unwrap();
+        assert!(ok);
+        assert_eq!(table.len(), 4);
+
+        // Transition out of bounds: 3 + (1 << 1) = 5 > 4.
+        let ok = table
+            .rebuild::<()>(4, 9, 16, |dst| {
+                dst[0] = SeqFseEntry {
+                    base: 0,
+                    next_state: 3,
+                    nb_add_bits: 0,
+                    nb_bits: 1,
+                };
+                Ok(4)
+            })
+            .unwrap();
+        assert!(!ok);
+        assert!(table.is_empty());
+
+        // nb_add_bits exceeds max_nb_add_bits.
+        let ok = table
+            .rebuild::<()>(4, 9, 16, |dst| {
+                dst[0] = SeqFseEntry {
+                    base: 0,
+                    next_state: 0,
+                    nb_add_bits: 17,
+                    nb_bits: 0,
+                };
+                Ok(4)
+            })
+            .unwrap();
+        assert!(!ok);
+        assert!(table.is_empty());
+
+        // Non-power-of-two length rejected.
+        let ok = table.rebuild::<()>(3, 9, 16, |_| Ok(3)).unwrap();
+        assert!(!ok);
+        assert!(table.is_empty());
     }
 }

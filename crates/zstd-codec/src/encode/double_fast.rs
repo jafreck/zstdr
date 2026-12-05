@@ -296,14 +296,32 @@ fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
     source: Range<u32>,
 ) -> Result<usize> {
     let prefix = Segment::for_block(&state.window, &source)?;
+    let block_start = source.start as usize;
+    let block_len = prefix.end() - block_start;
+    let seq_avail = store.max_sequences.saturating_sub(store.sequences.len());
+    let lit_avail = store.max_literals.saturating_sub(store.literals.len());
+    if block_len > super::MAX_BLOCK_SIZE
+        || store.long_length != super::LongLength::None
+        || seq_avail < block_len / 4
+        || lit_avail < block_len
+    {
+        return compress_block_double_fast_no_dict_safe::<MLS>(state, store, reps, source);
+    }
     let parameters = state.parameters;
     let hlog = parameters.hash_log;
     let clog = parameters.chain_log;
     if state.hash_table.len() < (1usize << hlog) || state.chain_table.len() < (1usize << clog) {
         return Err(CodecError::WorkspaceTooSmall);
     }
+    let seq_need = block_len / 4;
+    if store.sequences.capacity() - store.sequences.len() < seq_need {
+        store.sequences.try_reserve(seq_need)?;
+    }
+    let lit_need = block_len + 16;
+    if store.literals.capacity() - store.literals.len() < lit_need {
+        store.literals.try_reserve(lit_need)?;
+    }
     let lowest = state.get_lowest_prefix_index(source.end, parameters.window_log) as usize;
-    let block_start = source.start as usize;
     let ip = block_start + usize::from(block_start == lowest);
     let max_rep = ip - state.get_lowest_prefix_index(ip as u32, parameters.window_log) as usize;
     let mut offsets = [reps[0] as usize, reps[1] as usize];
@@ -314,9 +332,8 @@ fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
         }
     }
 
-    let bytes = prefix.bytes;
-    let trailing = zstd_accel::compress_block_double_fast_no_dict::<MLS, CodecError>(
-        bytes,
+    let (trailing, long_length) = zstd_accel::compress_block_double_fast_no_dict::<MLS>(
+        prefix.bytes,
         prefix.start,
         block_start,
         lowest,
@@ -325,10 +342,14 @@ fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
         &mut state.hash_table,
         &mut state.chain_table,
         &mut offsets,
-        |anchor_rel, pos_rel, offbase, length| {
-            store.store_seq(&bytes[anchor_rel..pos_rel], offbase, length)
-        },
-    )?;
+        &mut store.sequences,
+        &mut store.literals,
+    );
+    store.long_length = match long_length {
+        zstd_accel::RawLongLength::None => super::LongLength::None,
+        zstd_accel::RawLongLength::Literal(idx) => super::LongLength::Literal(idx),
+        zstd_accel::RawLongLength::Match(idx) => super::LongLength::Match(idx),
+    };
 
     let saved_second = if saved[0] != 0 && offsets[0] != 0 {
         saved[0]
@@ -346,6 +367,15 @@ fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
 
 #[cfg(not(feature = "unsafe-accel"))]
 fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
+    state: &mut MatchState,
+    store: &mut SequenceStore,
+    reps: &mut Repcodes,
+    source: Range<u32>,
+) -> Result<usize> {
+    compress_block_double_fast_no_dict_safe::<MLS>(state, store, reps, source)
+}
+
+fn compress_block_double_fast_no_dict_safe<const MLS: u32>(
     state: &mut MatchState,
     store: &mut SequenceStore,
     reps: &mut Repcodes,

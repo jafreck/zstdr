@@ -462,6 +462,8 @@ enum EncodeTableStorage {
     Normalized {
         states: Vec<u16>,
         transforms: Vec<Option<SymbolTransform>>,
+        flat_transforms: Vec<FlatSymbolTransform>,
+        valid_mask_64: u64,
     },
 }
 
@@ -477,6 +479,92 @@ impl SymbolTransform {
     fn next_state(self, states: &[u16], value: u32, width: u8) -> u32 {
         let index = (value >> width) as i32 + self.delta_find_state;
         u32::from(states[index as usize])
+    }
+}
+
+/// Flat FSE symbol transform for branch-free sequence encoding.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlatSymbolTransform {
+    pub delta_find_state: i32,
+    pub delta_nb_bits: u32,
+}
+
+/// Pre-unpacked 64-symbol borrowed view of an [`EncodeTable`] covering all Zstd sequence alphabets
+/// (`LL <= 35`, `OF <= 31`, `ML <= 52`, `table_log <= 9`), unifying RLE and normalized tables
+/// with zero copying and fixed-size arrays so safe indexing has zero bounds checks.
+#[derive(Clone, Copy, Debug)]
+pub struct FlatEncodeTable<'a> {
+    pub table_log: u8,
+    pub states: &'a [u16; 512],
+    pub transforms: &'a [FlatSymbolTransform; 64],
+    pub valid_mask: u64,
+}
+
+static RLE_FLAT_STATES: [u16; 512] = [0; 512];
+static RLE_FLAT_TRANSFORMS: [FlatSymbolTransform; 64] = [FlatSymbolTransform {
+    delta_find_state: 0,
+    delta_nb_bits: 0,
+}; 64];
+
+impl EncodeTable {
+    /// Returns a zero-copy 64-symbol flat view of this table (when `table_log <= 9`).
+    #[inline(always)]
+    pub fn flat_64(&self) -> Option<FlatEncodeTable<'_>> {
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol >= 64 {
+                    return None;
+                }
+                Some(FlatEncodeTable {
+                    table_log: 0,
+                    states: &RLE_FLAT_STATES,
+                    transforms: &RLE_FLAT_TRANSFORMS,
+                    valid_mask: 1u64 << *rle_symbol,
+                })
+            }
+            EncodeTableStorage::Normalized {
+                states,
+                flat_transforms,
+                valid_mask_64,
+                ..
+            } => {
+                if self.table_log > 9 {
+                    return None;
+                }
+                let states: &[u16; 512] = states.get(..512)?.try_into().ok()?;
+                let transforms: &[FlatSymbolTransform; 64] =
+                    flat_transforms.get(..64)?.try_into().ok()?;
+                Some(FlatEncodeTable {
+                    table_log: self.table_log,
+                    states,
+                    transforms,
+                    valid_mask: *valid_mask_64,
+                })
+            }
+        }
+    }
+
+    /// Returns the initial raw state value for `last_symbol` (matching [`EncodeTable::start`]).
+    #[inline(always)]
+    pub fn start_value(&self, last_symbol: u8) -> Result<u32> {
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol != last_symbol {
+                    return Err(CodecError::ParameterOutOfBounds);
+                }
+                Ok(0)
+            }
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => {
+                let transform = transforms
+                    .get(usize::from(last_symbol))
+                    .copied()
+                    .flatten()
+                    .ok_or(CodecError::ParameterOutOfBounds)?;
+                Ok(u32::from(states[usize::from(transform.first_state_index)]))
+            }
+        }
     }
 }
 
@@ -552,16 +640,36 @@ impl EncodeTable {
         }
 
         let mut states = Vec::new();
-        states.try_reserve_exact(table_size)?;
-        states.resize(table_size, 0);
+        let states_len = table_size.max(512);
+        states.try_reserve_exact(states_len)?;
+        states.resize(states_len, 0);
         for (state, symbol) in table_symbols.into_iter().enumerate() {
             let index = &mut cumulative[usize::from(symbol)];
             states[*index] = (table_size + state) as u16;
             *index += 1;
         }
+        let mut flat_transforms = Vec::new();
+        let flat_len = transforms.len().max(64);
+        flat_transforms.try_reserve_exact(flat_len)?;
+        flat_transforms.resize(flat_len, FlatSymbolTransform::default());
+        let mut valid_mask_64 = 0u64;
+        for (sym, opt_t) in transforms.iter().enumerate().take(64) {
+            if let Some(t) = opt_t {
+                flat_transforms[sym] = FlatSymbolTransform {
+                    delta_find_state: t.delta_find_state,
+                    delta_nb_bits: t.delta_nb_bits,
+                };
+                valid_mask_64 |= 1u64 << sym;
+            }
+        }
         Ok(Self {
             table_log,
-            storage: EncodeTableStorage::Normalized { states, transforms },
+            storage: EncodeTableStorage::Normalized {
+                states,
+                transforms,
+                flat_transforms,
+                valid_mask_64,
+            },
         })
     }
 
@@ -582,7 +690,9 @@ impl EncodeTable {
                 },
                 &[0, 0],
             )),
-            EncodeTableStorage::Normalized { states, transforms } => transforms
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => transforms
                 .get(usize::from(symbol))
                 .copied()
                 .flatten()
@@ -630,7 +740,9 @@ impl EncodeTable {
                     value: 0,
                 })
             }
-            EncodeTableStorage::Normalized { states, transforms } => {
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => {
                 let transform = transforms
                     .get(usize::from(last_symbol))
                     .copied()
@@ -658,7 +770,9 @@ impl EncodeTable {
                 table_log: 0,
                 value: 1,
             },
-            EncodeTableStorage::Normalized { states, transforms } => EncodeState {
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => EncodeState {
                 states: states.as_slice(),
                 transforms: transforms.as_slice(),
                 rle_symbol: None,
@@ -1497,6 +1611,8 @@ mod tests {
                         first_state_index: 31,
                     }),
                 ],
+                flat_transforms: Vec::new(),
+                valid_mask_64: 0,
             },
         };
         assert_eq!(encode_table.max_bits(1), Some(5));

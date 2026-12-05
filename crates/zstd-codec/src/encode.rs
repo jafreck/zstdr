@@ -153,6 +153,10 @@ impl Default for CompressionEntropyTables {
     }
 }
 
+#[cfg(feature = "unsafe-accel")]
+use zstd_accel::RawSeq as SequenceDef;
+
+#[cfg(not(feature = "unsafe-accel"))]
 #[derive(Clone, Copy, Debug)]
 struct SequenceDef {
     /// An offset plus the repeat-offset count, or the repeat code 1, 2, or 3.

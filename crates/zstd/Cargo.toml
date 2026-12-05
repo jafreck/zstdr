@@ -14,4 +14,4 @@ path = "src/main.rs"
 [dependencies]
 zstd-codec = { path = "../zstd-codec", default-features = false }
 zstd-core = { path = "../zstd-core" }
-zstd-train = { path = "../zstd-train" }
+zstd-train = { path = "../zstd-train", default-features = false }
