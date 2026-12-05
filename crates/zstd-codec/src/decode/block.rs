@@ -28,6 +28,10 @@ pub(super) struct BlockOutput<'a> {
     pub(super) write_offset: usize,
 }
 
+#[cfg(feature = "unsafe-accel")]
+pub(super) use zstd_accel::SeqFseEntry;
+
+#[cfg(not(feature = "unsafe-accel"))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SeqFseEntry {
@@ -1134,7 +1138,7 @@ fn execute_sequence(
 
 #[cfg(feature = "unsafe-accel")]
 #[inline(always)]
-fn run_fast_sequences_unsafe(
+fn run_fast_sequences_accel(
     state: &mut SequenceState<'_, '_>,
     output: &mut BlockOutput<'_>,
     literals: &[u8],
@@ -1144,262 +1148,107 @@ fn run_fast_sequences_unsafe(
     idx: &mut usize,
     last_idx: usize,
 ) -> Result<()> {
-    let (mut ptr, mut container, mut bits_consumed, overflowed) = state.bits.raw_state();
+    let (ptr, container, bits_consumed, overflowed) = state.bits.raw_state();
     if overflowed || ptr < 16 || literals.len() < lit_limit + LITERALS_PADDING {
         return Ok(());
     }
-    let src_payload = state.bits.payload();
-    if src_payload.len() < 8 || ptr + 8 > src_payload.len() {
-        return Ok(());
-    }
-
-    let ll_mask = state.ll_mask;
-    let of_mask = state.of_mask;
-    let ml_mask = state.ml_mask;
-    debug_assert!(ll_mask < state.ll_entries.len());
-    debug_assert!(of_mask < state.of_entries.len());
-    debug_assert!(ml_mask < state.ml_entries.len());
-
-    let ll_ptr = state.ll_entries.as_ptr();
-    let of_ptr = state.of_entries.as_ptr();
-    let ml_ptr = state.ml_entries.as_ptr();
-    let src_base = src_payload.as_ptr();
-    let lit_base = literals.as_ptr();
-    let dst_len = output.destination.len();
-    let dst_base = output.destination.as_mut_ptr();
-
-    let mut ll_state = state.ll_state;
-    let mut of_state = state.of_state;
-    let mut ml_state = state.ml_state;
-    let [mut r0, mut r1, mut r2] = state.repeat_offsets;
-    let mut pos = *position;
-    let mut lp = *lit_pos;
-    let mut cur = *idx;
-
-    // SAFETY:
-    // - `ptr >= 16` at loop entry and `ptr + 8 <= src_payload.len()` initially.
-    //   Each refill decreases `ptr` by at most 8 (first) and 4 (second/third),
-    //   so every `src_base.add(ptr).cast::<u64>().read_unaligned()` stays within `src_payload`.
-    // - `ll_mask`, `of_mask`, `ml_mask` are `len - 1` for power-of-two slices, so
-    //   all table pointer offsets are strictly `< len`.
-    // - `literals.len() >= lit_limit + 16` and `lp <= lit_limit`, so 16-byte literal
-    //   reads starting at `lp + l` (`l < lit_len`, `lp + lit_len <= lit_limit`) stay in bounds.
-    // - All `dst_base` writes verify `match_end <= dst_len` (and `+ 16` or `+ 32` headroom
-    //   for wildcopy) and `offset >= copy_width` before `copy_nonoverlapping`.
-    let res: Result<()> = unsafe {
-        while cur < last_idx && ptr >= 16 {
-            let ll_e = *ll_ptr.add(ll_state & ll_mask);
-            let of_e = *of_ptr.add(of_state & of_mask);
-            let ml_e = *ml_ptr.add(ml_state & ml_mask);
-
-            let step = (bits_consumed >> 3) as usize;
-            ptr -= step;
-            bits_consumed &= 7;
-            container = u64::from_le(src_base.add(ptr).cast::<u64>().read_unaligned());
-            let mut win = container << bits_consumed;
-
-            let of_add = u32::from(of_e.nb_add_bits);
-            let ml_add = u32::from(ml_e.nb_add_bits);
-            let ll_add = u32::from(ll_e.nb_add_bits);
-            let total_add = of_add + ml_add + ll_add;
-
-            let offset = if of_add > 1 {
-                let ov = of_e.base + (win >> (64 - of_add)) as u32;
-                win <<= of_add;
-                r2 = r1;
-                r1 = r0;
-                r0 = ov;
-                ov as usize
-            } else {
-                let ll0 = usize::from(ll_e.base == 0);
-                if of_add == 0 {
-                    let o = if ll0 == 0 {
-                        r0
-                    } else {
-                        let t = r1;
-                        r1 = r0;
-                        r0 = t;
-                        t
-                    };
-                    o as usize
-                } else {
-                    let bit = (win >> 63) as u32;
-                    win <<= 1;
-                    let index = (of_e.base + bit) as usize + ll0;
-                    let o = match index {
-                        0 => r0,
-                        1 => {
-                            let t = r1;
-                            r1 = r0;
-                            r0 = t;
-                            t
-                        }
-                        2 => {
-                            let t = r2;
-                            r2 = r1;
-                            r1 = r0;
-                            r0 = t;
-                            t
-                        }
-                        _ => {
-                            let t = r0.saturating_sub(1);
-                            r2 = r1;
-                            r1 = r0;
-                            r0 = t;
-                            t
-                        }
-                    };
-                    o as usize
-                }
-            };
-
-            let ml_extra = top_bits(win, ml_add) as usize;
-            win <<= ml_add;
-            let mut consumed = of_add + ml_add;
-            // Single reload guard when total_add > 31 (57 - 26 = 31): ensures ll_add + all 3 FSE
-            // updates (<= 16 + 26 = 42 <= 57) fit in one register after at most one reload.
-            if total_add > 31 {
-                bits_consumed += consumed;
-                let s2 = (bits_consumed >> 3) as usize;
-                ptr -= s2;
-                bits_consumed &= 7;
-                container = u64::from_le(src_base.add(ptr).cast::<u64>().read_unaligned());
-                win = container << bits_consumed;
-                consumed = 0;
-            }
-            let ll_extra = top_bits(win, ll_add) as usize;
-            win <<= ll_add;
-
-            let ll_nb = u32::from(ll_e.nb_bits);
-            let ml_nb = u32::from(ml_e.nb_bits);
-            let of_nb = u32::from(of_e.nb_bits);
-            ll_state = usize::from(ll_e.next_state) + top_bits(win, ll_nb) as usize;
-            win <<= ll_nb;
-            ml_state = usize::from(ml_e.next_state) + top_bits(win, ml_nb) as usize;
-            win <<= ml_nb;
-            of_state = usize::from(of_e.next_state) + top_bits(win, of_nb) as usize;
-            bits_consumed += consumed + ll_add + ll_nb + ml_nb + of_nb;
-
-            let lit_len = ll_e.base as usize + ll_extra;
-            let match_len = ml_e.base as usize + ml_extra;
-            let next_lp = lp + lit_len;
-            let literal_end = pos + lit_len;
-            let match_end = literal_end + match_len;
-
-            if next_lp > lit_limit || match_end > dst_len {
-                let err = if match_end > dst_len {
-                    CodecError::DestinationTooSmall
-                } else {
-                    CodecError::CorruptionDetected
-                };
-                state.bits.set_raw_state(ptr, container, bits_consumed);
-                state.ll_state = ll_state;
-                state.of_state = of_state;
-                state.ml_state = ml_state;
-                state.repeat_offsets = [r0, r1, r2];
-                *position = pos;
-                *lit_pos = lp;
-                *idx = cur;
-                return Err(err);
-            }
-
-            // Main intra-destination wildcopy path (matches C ZSTD_execSequence):
-            // 16-byte literal copy + 16-byte match copy unconditionally when headroom >= 16.
-            if offset != 0 && offset <= literal_end && match_end + 16 <= dst_len {
-                // Copy literals (unconditional 16B copy; rare >16B tail loop).
-                std::ptr::copy_nonoverlapping(lit_base.add(lp), dst_base.add(pos), 16);
-                if lit_len > 16 {
-                    let mut l = 16usize;
-                    while l < lit_len {
-                        std::ptr::copy_nonoverlapping(
-                            lit_base.add(lp + l),
-                            dst_base.add(pos + l),
-                            16,
-                        );
-                        l += 16;
-                    }
-                }
-                lp = next_lp;
-
-                let s = literal_end - offset;
-                if offset >= 16 {
-                    std::ptr::copy_nonoverlapping(dst_base.add(s), dst_base.add(literal_end), 16);
-                    if match_len > 16 {
-                        let mut m = 16usize;
-                        while m < match_len {
-                            std::ptr::copy_nonoverlapping(
-                                dst_base.add(s + m),
-                                dst_base.add(literal_end + m),
-                                16,
-                            );
-                            m += 16;
-                        }
-                    }
-                } else if offset >= 8 {
-                    let mut ms = s;
-                    let mut md = literal_end;
-                    while md < match_end {
-                        std::ptr::copy_nonoverlapping(dst_base.add(ms), dst_base.add(md), 8);
-                        ms += 8;
-                        md += 8;
-                    }
-                } else if offset == 1 {
-                    let byte = *dst_base.add(s);
-                    std::ptr::write_bytes(dst_base.add(literal_end), byte, match_len);
-                } else {
-                    let mut pat = [0u8; 8];
-                    std::ptr::copy_nonoverlapping(dst_base.add(s), pat.as_mut_ptr(), offset);
-                    for i in offset..8 {
-                        pat[i] = pat[i - offset];
-                    }
-                    let word = u64::from_ne_bytes(pat);
-                    let pstep = match offset {
-                        2 | 4 => 8,
-                        3 => 6,
-                        _ => offset,
-                    };
-                    let mut md = literal_end;
-                    while md < match_end {
-                        dst_base.add(md).cast::<u64>().write_unaligned(word);
-                        md += pstep;
-                    }
-                }
-                pos = match_end;
-                cur += 1;
-                continue;
-            }
-
-            // Rare cross-boundary (external dict/prefix) or final-16-byte fallback:
-            let seq = DecodedSequence {
-                literal_length: lit_len,
-                match_length: match_len,
-                offset,
-            };
-            if let Err(e) = execute_sequence(output, &mut pos, literals, &mut lp, lit_limit, seq) {
-                state.bits.set_raw_state(ptr, container, bits_consumed);
-                state.ll_state = ll_state;
-                state.of_state = of_state;
-                state.ml_state = ml_state;
-                state.repeat_offsets = [r0, r1, r2];
-                *position = pos;
-                *lit_pos = lp;
-                *idx = cur;
-                return Err(e);
-            }
-            cur += 1;
-        }
-        Ok(())
+    let mut exec = zstd_accel::SeqExecState {
+        ptr,
+        container,
+        bits_consumed,
+        ll_state: state.ll_state,
+        of_state: state.of_state,
+        ml_state: state.ml_state,
+        repeat_offsets: state.repeat_offsets,
+        position: *position,
+        lit_pos: *lit_pos,
+        idx: *idx,
     };
-
-    state.bits.set_raw_state(ptr, container, bits_consumed);
-    state.ll_state = ll_state;
-    state.of_state = of_state;
-    state.ml_state = ml_state;
-    state.repeat_offsets = [r0, r1, r2];
-    *position = pos;
-    *lit_pos = lp;
-    *idx = cur;
-    res
+    let src_payload = state.bits.payload();
+    loop {
+        match zstd_accel::run_fast_sequences(
+            &mut exec,
+            src_payload,
+            state.ll_entries,
+            state.of_entries,
+            state.ml_entries,
+            literals,
+            lit_limit,
+            output.destination,
+            last_idx,
+        ) {
+            zstd_accel::SeqExecOutcome::Done => break,
+            zstd_accel::SeqExecOutcome::DestinationTooSmall => {
+                state
+                    .bits
+                    .set_raw_state(exec.ptr, exec.container, exec.bits_consumed);
+                state.ll_state = exec.ll_state;
+                state.of_state = exec.of_state;
+                state.ml_state = exec.ml_state;
+                state.repeat_offsets = exec.repeat_offsets;
+                *position = exec.position;
+                *lit_pos = exec.lit_pos;
+                *idx = exec.idx;
+                return Err(CodecError::DestinationTooSmall);
+            }
+            zstd_accel::SeqExecOutcome::CorruptionDetected => {
+                state
+                    .bits
+                    .set_raw_state(exec.ptr, exec.container, exec.bits_consumed);
+                state.ll_state = exec.ll_state;
+                state.of_state = exec.of_state;
+                state.ml_state = exec.ml_state;
+                state.repeat_offsets = exec.repeat_offsets;
+                *position = exec.position;
+                *lit_pos = exec.lit_pos;
+                *idx = exec.idx;
+                return Err(CodecError::CorruptionDetected);
+            }
+            zstd_accel::SeqExecOutcome::Fallback {
+                lit_len,
+                match_len,
+                offset,
+            } => {
+                let seq = DecodedSequence {
+                    literal_length: lit_len,
+                    match_length: match_len,
+                    offset,
+                };
+                if let Err(e) = execute_sequence(
+                    output,
+                    &mut exec.position,
+                    literals,
+                    &mut exec.lit_pos,
+                    lit_limit,
+                    seq,
+                ) {
+                    state
+                        .bits
+                        .set_raw_state(exec.ptr, exec.container, exec.bits_consumed);
+                    state.ll_state = exec.ll_state;
+                    state.of_state = exec.of_state;
+                    state.ml_state = exec.ml_state;
+                    state.repeat_offsets = exec.repeat_offsets;
+                    *position = exec.position;
+                    *lit_pos = exec.lit_pos;
+                    *idx = exec.idx;
+                    return Err(e);
+                }
+                exec.idx += 1;
+            }
+        }
+    }
+    state
+        .bits
+        .set_raw_state(exec.ptr, exec.container, exec.bits_consumed);
+    state.ll_state = exec.ll_state;
+    state.of_state = exec.of_state;
+    state.ml_state = exec.ml_state;
+    state.repeat_offsets = exec.repeat_offsets;
+    *position = exec.position;
+    *lit_pos = exec.lit_pos;
+    *idx = exec.idx;
+    Ok(())
 }
 
 fn decompress_sequences_impl<const QUEUED: bool>(
@@ -1463,7 +1312,7 @@ fn decompress_sequences_impl<const QUEUED: bool>(
             let mut idx = 0usize;
             let last_idx = count - 1;
             #[cfg(feature = "unsafe-accel")]
-            run_fast_sequences_unsafe(
+            run_fast_sequences_accel(
                 &mut state,
                 &mut output,
                 literals,

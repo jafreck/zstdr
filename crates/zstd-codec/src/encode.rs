@@ -4851,53 +4851,6 @@ fn hash_bytes_salted(input: &[u8], bits: u32, match_length: u32, salt: u64) -> u
     }
 }
 
-#[cfg(feature = "unsafe-accel")]
-#[inline(always)]
-unsafe fn read_u32_le(ptr: *const u8) -> u32 {
-    u32::from_le(ptr.cast::<u32>().read_unaligned())
-}
-
-#[cfg(feature = "unsafe-accel")]
-#[inline(always)]
-unsafe fn read_u64_le(ptr: *const u8) -> u64 {
-    u64::from_le(ptr.cast::<u64>().read_unaligned())
-}
-
-#[cfg(feature = "unsafe-accel")]
-#[inline(always)]
-unsafe fn hash_ptr<const MLS: u32>(ptr: *const u8, bits: u32) -> usize {
-    match MLS {
-        5 => hash5(read_u64_le(ptr), bits, 0),
-        6 => hash6(read_u64_le(ptr), bits, 0),
-        7 => hash7(read_u64_le(ptr), bits, 0),
-        8 => hash8(read_u64_le(ptr), bits, 0),
-        _ => hash4(read_u32_le(ptr), bits, 0),
-    }
-}
-
-#[cfg(feature = "unsafe-accel")]
-#[inline(always)]
-unsafe fn count_ptr(mut p_in: *const u8, mut p_match: *const u8, p_in_limit: *const u8) -> usize {
-    let start = p_in;
-    while p_in_limit.offset_from(p_in) >= 8 {
-        let diff = read_u64_le(p_in) ^ read_u64_le(p_match);
-        if diff != 0 {
-            return (p_in.offset_from(start) as usize) + (diff.trailing_zeros() as usize >> 3);
-        }
-        p_in = p_in.add(8);
-        p_match = p_match.add(8);
-    }
-    if p_in_limit.offset_from(p_in) >= 4 && read_u32_le(p_in) == read_u32_le(p_match) {
-        p_in = p_in.add(4);
-        p_match = p_match.add(4);
-    }
-    while p_in < p_in_limit && *p_in == *p_match {
-        p_in = p_in.add(1);
-        p_match = p_match.add(1);
-    }
-    p_in.offset_from(start) as usize
-}
-
 fn ipow(mut base: u64, mut exponent: u64) -> u64 {
     let mut power = 1u64;
     while exponent != 0 {

@@ -5,8 +5,9 @@ edition.workspace = true
 
 [features]
 default = ["unsafe-accel"]
-unsafe-accel = []
+unsafe-accel = ["dep:zstd-accel"]
 
 [dependencies]
+zstd-accel = { path = "../zstd-accel", optional = true }
 zstd-core = { path = "../zstd-core" }
 zstd-legacy = { path = "../zstd-legacy" }

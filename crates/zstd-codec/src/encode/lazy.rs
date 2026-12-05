@@ -200,21 +200,7 @@ fn chain_match_length(window: &Window, input: &[u8], index: u32, best: usize) ->
         let probe = best - 3;
         #[cfg(feature = "unsafe-accel")]
         {
-            if probe + 4 <= input.len() && probe + 4 <= candidate.len() {
-                // SAFETY: bounds checked immediately above; `count_ptr` stops at `end`.
-                unsafe {
-                    let in_ptr = input.as_ptr();
-                    let cand_ptr = candidate.as_ptr();
-                    if super::read_u32_le(in_ptr.add(probe))
-                        == super::read_u32_le(cand_ptr.add(probe))
-                    {
-                        let len = input.len().min(candidate.len());
-                        return super::count_ptr(in_ptr, cand_ptr, in_ptr.add(len));
-                    }
-                    return 0;
-                }
-            }
-            return 0;
+            zstd_accel::probe_and_count_match(input, candidate, probe)
         }
         #[cfg(not(feature = "unsafe-accel"))]
         if same_four(&input[probe..], &candidate[probe..]) {
@@ -860,41 +846,6 @@ pub(super) fn row_update(state: &mut MatchState, target: u32) {
     );
 }
 
-#[cfg(all(feature = "unsafe-accel", target_arch = "aarch64"))]
-#[inline(always)]
-fn simd_eq16(chunk: &[u8], tag: u8) -> u16 {
-    use std::arch::aarch64::*;
-    // SAFETY: caller guarantees `chunk.len() >= 16`; NEON is mandatory on aarch64.
-    unsafe {
-        const BIT_MASK: [u8; 16] = [
-            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
-            0x40, 0x80,
-        ];
-        let v_tags = vld1q_u8(chunk.as_ptr());
-        let v_cmp = vceqq_u8(v_tags, vdupq_n_u8(tag));
-        let v_bits = vandq_u8(v_cmp, vld1q_u8(BIT_MASK.as_ptr()));
-        let lo = vaddv_u8(vget_low_u8(v_bits));
-        let hi = vaddv_u8(vget_high_u8(v_bits));
-        u16::from(lo) | (u16::from(hi) << 8)
-    }
-}
-
-#[cfg(all(feature = "unsafe-accel", target_arch = "x86_64"))]
-#[inline(always)]
-fn simd_eq16(chunk: &[u8], tag: u8) -> u16 {
-    use std::arch::x86_64::*;
-    // SAFETY: caller guarantees `chunk.len() >= 16`; SSE2 is mandatory on x86_64.
-    unsafe {
-        let v_tags = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
-        let v_cmp = _mm_cmpeq_epi8(v_tags, _mm_set1_epi8(tag as i8));
-        _mm_movemask_epi8(v_cmp) as u16
-    }
-}
-
-#[cfg(not(all(
-    feature = "unsafe-accel",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-)))]
 #[inline(always)]
 fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
     const MULT: u64 = 0x0102_0408_1020_4080;
@@ -906,54 +857,32 @@ fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
 
 #[inline(always)]
 fn row_match_mask(tags: &[u8], tag: u8, head: usize) -> MatchMask {
-    #[cfg(all(
-        feature = "unsafe-accel",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
+    #[cfg(feature = "unsafe-accel")]
+    if let Some(mask) = zstd_accel::row_match_mask_simd(tags, tag, head) {
+        return mask;
+    }
+
+    let splat = u64::from_ne_bytes([tag; 8]);
+    let (chunks, _) = tags.as_chunks::<8>();
+    let mut raw = 0u64;
+    for (i, chunk) in chunks.iter().enumerate() {
+        raw |= swar_eq8(chunk, splat) << (i * 8);
+    }
     match tags.len() {
-        16 => return u64::from(simd_eq16(tags, tag).rotate_right(head as u32)),
-        32 => {
-            let m0 = u32::from(simd_eq16(&tags[0..16], tag));
-            let m1 = u32::from(simd_eq16(&tags[16..32], tag)) << 16;
-            return u64::from((m0 | m1).rotate_right(head as u32));
-        }
-        64 => {
-            let m0 = u64::from(simd_eq16(&tags[0..16], tag));
-            let m1 = u64::from(simd_eq16(&tags[16..32], tag)) << 16;
-            let m2 = u64::from(simd_eq16(&tags[32..48], tag)) << 32;
-            let m3 = u64::from(simd_eq16(&tags[48..64], tag)) << 48;
-            return (m0 | m1 | m2 | m3).rotate_right(head as u32);
-        }
-        _ => {}
-    }
-
-    #[cfg(not(all(
-        feature = "unsafe-accel",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    )))]
-    {
-        let splat = u64::from_ne_bytes([tag; 8]);
-        let (chunks, _) = tags.as_chunks::<8>();
-        let mut raw = 0u64;
-        for (i, chunk) in chunks.iter().enumerate() {
-            raw |= swar_eq8(chunk, splat) << (i * 8);
-        }
-        match tags.len() {
-            16 => return u64::from((raw as u16).rotate_right(head as u32)),
-            32 => return u64::from((raw as u32).rotate_right(head as u32)),
-            64 => return raw.rotate_right(head as u32),
-            _ => {}
+        16 => u64::from((raw as u16).rotate_right(head as u32)),
+        32 => u64::from((raw as u32).rotate_right(head as u32)),
+        64 => raw.rotate_right(head as u32),
+        _ => {
+            let (before_head, after_head) = tags.split_at(head);
+            after_head
+                .iter()
+                .chain(before_head)
+                .enumerate()
+                .fold(0, |mask, (bit, &value)| {
+                    mask | (u64::from(value == tag) << bit)
+                })
         }
     }
-
-    let (before_head, after_head) = tags.split_at(head);
-    after_head
-        .iter()
-        .chain(before_head)
-        .enumerate()
-        .fold(0, |mask, (bit, &value)| {
-            mask | (u64::from(value == tag) << bit)
-        })
 }
 
 #[inline(always)]

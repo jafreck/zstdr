@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/zstd-accel",
   "crates/zstd-core",
   "crates/zstd-legacy",
   "crates/zstd-codec",

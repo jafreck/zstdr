@@ -105,14 +105,11 @@ def run_policy_check() -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     total_loc = 0
 
-    # Audited hot-path files allowed to contain feature-gated `#[cfg(feature = "unsafe-accel")]`
-    # pointer/SIMD kernels. All other crates/files remain strictly `#![forbid(unsafe_code)]`.
+    # All unsafe code is strictly quarantined inside the minimal leaf crate `crates/zstd-accel`.
+    # All 5 main crates (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) enforce
+    # `#![forbid(unsafe_code)]` unconditionally and must have 0 unsafe / 0 raw pointers.
     audited_unsafe_files = {
-        "crates/zstd-codec/src/decode/block.rs",
-        "crates/zstd-codec/src/encode.rs",
-        "crates/zstd-codec/src/encode/fast.rs",
-        "crates/zstd-codec/src/encode/double_fast.rs",
-        "crates/zstd-codec/src/encode/lazy.rs",
+        "crates/zstd-accel/src/lib.rs",
     }
 
     banned_crates = {"zstd-sys", "zstd-safe", "libc", "bindgen", "cc", "cxx"}

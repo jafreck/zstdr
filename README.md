@@ -8,7 +8,7 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 ## Highlights
 
-- **Zero FFI & optional 100% safe-Rust build:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest — 0 `extern "C"`, 0 C-wrapper/FFI crates (`zstd-sys`, `libc`, `bindgen`, `cc`), and 4 of 5 crates (`zstd-core`, `zstd-legacy`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`. `zstd-codec` isolates 12 audited pointer/SIMD hot-path blocks behind the default `unsafe-accel` feature (`cargo build --release --no-default-features` compiles all 5 crates with `#![forbid(unsafe_code)]`).
+- **Zero FFI & quarantined `unsafe`:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest — 0 `extern "C"`, 0 C-wrapper/FFI crates (`zstd-sys`, `libc`, `bindgen`, `cc`), and **all 5 main crates** (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`. All pointer/SIMD hot paths are quarantined in the minimal zero-dependency [`crates/zstd-accel`](./crates/zstd-accel) leaf crate (`cargo build --release --no-default-features` omits it for 0 `unsafe` across the entire dependency graph).
 - **Full Zstandard 1.5.7 codec & CLI:**
   - All match-finding strategies (fast, double-fast, lazy, lazy2, binary-tree lazy2, optimal / ultra parsers)
   - FSE and Huffman entropy coding (including 4-stream and 1-stream layouts) and XXH64 checksums
@@ -23,6 +23,7 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 | Crate | Path | Responsibility |
 |-------|------|----------------|
+| `zstd-accel` | [`crates/zstd-accel`](./crates/zstd-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
 | `zstd-core` | [`crates/zstd-core`](./crates/zstd-core) | Shared wire types, error codes, bitstreams, xxHash64, scalar FSE & Huffman codecs, and worker job queues |
 | `zstd-legacy` | [`crates/zstd-legacy`](./crates/zstd-legacy) | Historical Zstandard frame dispatcher and `v0.5`–`v0.7` decoders |
 | `zstd-codec` | [`crates/zstd-codec`](./crates/zstd-codec) | Modern frame encoder/decoder, match finders, prepared dictionaries, multithreaded worker coordinator, and ZBUFF adapters |
