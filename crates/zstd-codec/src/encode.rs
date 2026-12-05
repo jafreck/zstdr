@@ -10562,6 +10562,19 @@ impl Encoder {
         self.compress_using_cdict_internal(src, dst, dictionary, frame)
     }
 
+    /// Starts a fresh one-shot frame with a prepared dictionary and library frame defaults.
+    pub fn compress_using_prepared_dictionary(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &CompressionDictionary,
+    ) -> Result<usize> {
+        self.reset(ResetDirective::Session)?;
+        self.stable_input_not_consumed = 0;
+        self.expected_input = None;
+        self.compress_using_cdict(src, dst, &dictionary.prepared)
+    }
+
     pub(crate) fn compress_using_cdict(
         &mut self,
         src: &[u8],

@@ -560,13 +560,9 @@ fn check_total_compressed_size(
         DictionaryContentType::Auto,
         compression_level,
     )?;
-    let mut encoder = Encoder::new(EncoderOptions {
-        level: compression_level,
-        ..EncoderOptions::default()
-    })?;
-    encoder.set_dictionary(Some(Arc::new(prepared)))?;
+    let mut encoder = Encoder::new(EncoderOptions::default())?;
     samples.iter().try_fold(dictionary.len(), |total, sample| {
-        let size = encoder.compress(sample, &mut dst)?;
+        let size = encoder.compress_using_prepared_dictionary(sample, &mut dst, &prepared)?;
         total.checked_add(size).ok_or(CodecError::WrongSourceSize)
     })
 }
@@ -916,6 +912,49 @@ mod tests {
             optimize(samples, 256, search, DictionaryOptions::default()),
             Err(CodecError::WrongSourceSize)
         );
+    }
+
+    #[test]
+    fn candidate_score_uses_prepared_dictionary_frame_sizes() -> Result<()> {
+        use zstd_codec::{
+            decode::probe_header,
+            wire::{FrameFormat, FrameHeader, HeaderProbe},
+        };
+
+        let content = vec![b'a'; 128 * 1024];
+        let large_sample = vec![b'b'; 600 * 1024];
+        let small_sample = b"small held-out sample";
+        let options = DictionaryOptions::default();
+        let candidate = select_dict(
+            &content,
+            content.len(),
+            &[],
+            &[&large_sample, small_sample],
+            None,
+            options,
+        )?;
+        let prepared = CompressionDictionary::new(
+            Arc::from(candidate.dictionary.as_slice()),
+            DictionaryContentType::Auto,
+            options.compression_level,
+        )?;
+        let mut encoder = Encoder::new(EncoderOptions::default())?;
+        let mut dst = vec![0; compress_bound(large_sample.len())?];
+        let large_size =
+            encoder.compress_using_prepared_dictionary(&large_sample, &mut dst, &prepared)?;
+        let HeaderProbe::Complete(FrameHeader::Standard { window_size, .. }) =
+            probe_header(&dst[..large_size], FrameFormat::Standard)?
+        else {
+            panic!("expected a standard frame");
+        };
+        assert_eq!(window_size, 512 * 1024);
+        let small_size =
+            encoder.compress_using_prepared_dictionary(small_sample, &mut dst, &prepared)?;
+        assert_eq!(
+            candidate.total_compressed_size,
+            candidate.dictionary.len() + large_size + small_size
+        );
+        Ok(())
     }
 
     #[test]
