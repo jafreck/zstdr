@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05 (UTC) · **Migration version:** `0.1.0` (Zstandard reference `1.5.7`)
 
-Use `zstd_codec` for frames and `zstd_train` for in-memory dictionary construction. Public module and method inventories are available through `cargo doc --workspace --no-deps`; this guide covers the main integration contracts.
+Use `zstdr` for frames, dictionary training (`zstdr::train`), and historical decoding (`zstdr::legacy`). Public module and method inventories are available through `cargo doc --workspace --no-deps`; this guide covers the main integration contracts.
 
 ## Whole-buffer operations
 
@@ -14,7 +14,7 @@ Use `zstd_codec` for frames and `zstd_train` for in-memory dictionary constructi
 | `Encoder::new(options: EncoderOptions) -> Result<Encoder>` / `Decoder::new(options: DecoderOptions) -> Result<Decoder>` | Construct reusable contexts for configured one-shot calls or incremental processing. Their `compress` and `decompress` methods take source and destination slices without a level argument. |
 
 ```rust
-use zstd_codec::{compress, compress_bound, decompress, Result};
+use zstdr::{compress, compress_bound, decompress, Result};
 
 fn round_trip(input: &[u8]) -> Result<Vec<u8>> {
     let mut compressed = vec![0; compress_bound(input.len())?];
@@ -41,7 +41,7 @@ On success, advance input by `progress.consumed` and take only `dst[..progress.p
 For example, finish an already-fed encoder and collect its remaining output:
 
 ```rust
-use zstd_codec::{EncodeStatus, Encoder, EndDirective, Result};
+use zstdr::{EncodeStatus, Encoder, EndDirective, Result};
 
 fn finish(encoder: &mut Encoder, frame: &mut Vec<u8>) -> Result<()> {
     let mut dst = [0; 4096];
@@ -62,7 +62,7 @@ fn finish(encoder: &mut Encoder, frame: &mut Vec<u8>) -> Result<()> {
 | API | Contract |
 | --- | --- |
 | `decode::probe_header(src: &[u8], format: wire::FrameFormat) -> Result<wire::HeaderProbe>` | On a partial valid prefix, `NeedMore { required }` gives the total prefix length needed, not additional bytes. `Complete` returns standard or skippable header metadata. |
-| `decode::frame_content_size(src: &[u8]) -> Result<Option<u64>>` | First-frame plaintext size, when known; for modern frames `Some(0)` distinguishes empty output from unknown size. A skippable frame returns `Some(0)`. Historical size queries can normalize zero or invalid/incomplete historical headers to unknown; use `zstd_legacy::frame_content_size` for the stricter historical query. |
+| `decode::frame_content_size(src: &[u8]) -> Result<Option<u64>>` | First-frame plaintext size, when known; for modern frames `Some(0)` distinguishes empty output from unknown size. A skippable frame returns `Some(0)`. Historical size queries can normalize zero or invalid/incomplete historical headers to unknown; use `zstdr::legacy::frame_content_size` for the stricter historical query. |
 | `decode::frame_compressed_size(src: &[u8]) -> Result<usize>` | Compressed extent of the first complete frame; later input is allowed. Size scanning is not full decompression or integrity validation. `decode::decompressed_size(src: &[u8]) -> Result<Option<u64>>` sums declared sizes, stopping at the first unknown size without scanning the rest of the input. |
 | `CompressionDictionary::new(bytes: Arc<[u8]>, kind: DictionaryContentType, level: i32) -> Result<Self>` / `DecompressionDictionary::new(bytes: Arc<[u8]>, kind: DictionaryContentType) -> Result<Self>` | Prepare immutable encoding or decoding state from shared bytes. Attach with the respective context's `set_dictionary(Some(Arc::new(prepared)))`; `None` detaches. |
 | `dictionary::id(bytes: &[u8]) -> u32` / `dictionary::header_size(bytes: &[u8]) -> Result<usize>` | `id` peeks at magic and ID without validating tables. `header_size` validates a formatted dictionary header and returns the history offset. |
@@ -71,9 +71,9 @@ Both contexts can load bytes directly with `load_dictionary` (shared `Arc<[u8]>`
 
 ## Training and historical decoding
 
-- `zstd_train::train(samples: &[&[u8]], max_size: usize) -> Result<Vec<u8>>` runs the default single-threaded fastCover search. Pass representative samples as separate slices in order. The result is formatted dictionary bytes, not an attached context. The modern minimum capacity is `MIN_DICTIONARY_SIZE` (256 bytes).
-- `zstd_train::finalize_dictionary(content: &[u8], samples: &[&[u8]], max_size: usize, options: DictionaryOptions<'_>) -> Result<Vec<u8>>` builds the formatted header for caller-selected history. Options set the compression level for statistics, an optional nonzero ID, and an optional notification sink. `cover::optimize` and `fast_cover::optimize` return `OptimizedDictionary<Parameters>` for their algorithm, including winning settings and the effective split. `train_legacy` returns `Ok(None)` for a corpus smaller than 512 bytes.
-- `zstd_legacy::detect_version(src: &[u8]) -> Option<LegacyVersion>` peeks at the first four bytes. `zstd_legacy::decompress_frame(src: &[u8], dst: &mut [u8], dictionary: Option<&[u8]>) -> Result<usize>` decodes exactly one historical frame and accepts dictionary bytes, not modern prepared tables. Use `LegacyDecoder` for buffered version-specific decoding, or `zstd_codec::Decoder` for automatic dispatch in a standard stream.
+- `zstdr::train::train(samples: &[&[u8]], max_size: usize) -> Result<Vec<u8>>` runs the default single-threaded fastCover search. Pass representative samples as separate slices in order. The result is formatted dictionary bytes, not an attached context. The modern minimum capacity is `MIN_DICTIONARY_SIZE` (256 bytes).
+- `zstdr::train::finalize_dictionary(content: &[u8], samples: &[&[u8]], max_size: usize, options: DictionaryOptions<'_>) -> Result<Vec<u8>>` builds the formatted header for caller-selected history. Options set the compression level for statistics, an optional nonzero ID, and an optional notification sink. `cover::optimize` and `fast_cover::optimize` return `OptimizedDictionary<Parameters>` for their algorithm, including winning settings and the effective split. `train_legacy` returns `Ok(None)` for a corpus smaller than 512 bytes.
+- `zstdr::legacy::detect_version(src: &[u8]) -> Option<LegacyVersion>` peeks at the first four bytes. `zstdr::legacy::decompress_frame(src: &[u8], dst: &mut [u8], dictionary: Option<&[u8]>) -> Result<usize>` decodes exactly one historical frame and accepts dictionary bytes, not modern prepared tables. Use `LegacyDecoder` for buffered version-specific decoding, or `zstdr::Decoder` for automatic dispatch in a standard stream.
 
 ## Errors and recovery
 

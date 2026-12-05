@@ -1,0 +1,17 @@
+[package]
+name = "zstdr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Pure native Rust Zstandard compression, decompression, and dictionary training with zero FFI"
+publish = ["crates-io"]
+
+[features]
+default = ["unsafe-accel"]
+unsafe-accel = ["dep:zstdr-accel"]
+
+[dependencies]
+zstdr-accel = { version = "0.2.0", path = "../zstdr-accel", optional = true }
