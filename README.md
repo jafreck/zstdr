@@ -2,20 +2,20 @@
 
 Pure, **100% safe-Rust** native port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) compression library and CLI (`v1.5.7`), with **zero `unsafe` code**, zero raw pointers, zero FFI, and zero C wrapper crates.
 
-Across all tested compression levels (`-1`, `-3`, `-9`, `-15`, `-19`), multithreaded compression (`-T4`), long-distance matching (`--long`), and dictionary workflows (`--train` / `-D`), `zstdr` produces **bit-for-bit identical compressed output** to the reference C `zstd` 1.5.7 binary and passes full bidirectional C ↔ Rust decompression interoperability.
+Across all positive compression levels (`1..=22`), negative fast levels (`--fast`), multithreaded compression (`-T4`), long-distance matching (`--long`), and dictionary workflows (`--train` / `-D`), `zstdr` produces **bit-for-bit identical compressed output** to the reference C `zstd` 1.5.7 binary and passes full bidirectional C ↔ Rust decompression interoperability.
 
 ---
 
 ## Highlights
 
-- **Zero `unsafe` code:** Verified deterministically across all **91 `.rs` files** (~75.5k lines) and **6 `Cargo.toml` manifests** — 0 `unsafe` blocks, 0 `unsafe fn`, 0 raw pointers (`*const`/`*mut`), 0 `extern "C"`, and 0 C-wrapper or FFI dependencies (`zstd-sys`, `libc`, `bindgen`, `cc`).
+- **Zero `unsafe` code:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest in the workspace — 0 `unsafe` blocks, 0 `unsafe fn`, 0 raw pointers (`*const`/`*mut`), 0 `extern "C"`, and 0 C-wrapper or FFI dependencies (`zstd-sys`, `libc`, `bindgen`, `cc`).
 - **Full Zstandard 1.5.7 codec & CLI:**
   - All match-finding strategies (fast, double-fast, lazy, lazy2, binary-tree lazy2, optimal / ultra parsers)
   - FSE and Huffman entropy coding (including 4-stream and 1-stream layouts) and XXH64 checksums
   - Streaming compression & decompression, multithreaded compression (`-T`), and long-distance matching (`--long`)
   - Dictionary training (`COVER`, `fastCover`, `divsufsort` via `--train`) and prepared dictionary compression/decompression (`-D`)
   - Legacy frame decoding (`v0.5`–`v0.7`)
-- **734 automated Rust tests** across unit, integration, and end-to-end suites, plus bidirectional C ↔ Rust differential oracle verification.
+- **Comprehensive C ↔ Rust parity & benchmark suite:** 740+ automated Rust tests (including library and CLI differential suites), an exhaustive sharded `131,095`-level sweep (`-131072..=22`), pairwise configuration & seeded randomized differential testing, and release-build in-memory & CLI throughput benchmarks against pinned C `zstd` 1.5.7.
 
 ---
 
@@ -49,7 +49,18 @@ cargo test
 
 ## Benchmarks & Compatibility
 
-See [`docs/benchmarks.md`](./docs/benchmarks.md) for verified C `zstd` 1.5.7 vs. `zstdr` compression ratios, bit-for-bit compressed output comparisons, bidirectional interoperability results, and throughput benchmarks *(performance numbers to be added)*.
+See [`docs/benchmarks.md`](./docs/benchmarks.md) (generated from [`docs/benchmark-results.json`](./docs/benchmark-results.json)) for verified C `zstd` 1.5.7 (optimized and scalar builds) vs. `zstdr` compression ratios, bit-for-bit compressed output comparisons across all positive levels (`1..=22`) and fast levels, bidirectional C ↔ Rust interoperability results, and release-build in-memory library & end-to-end CLI throughput benchmarks.
+
+```bash
+# Build the pinned C zstd 1.5.7 reference (outside Cargo, zero FFI)
+tools/parity/build_reference.sh --from-source --build-scalar
+
+# Run the full parity suite (policy + workspace tests + 131,095-level sweep + pairwise/random)
+python3 tools/parity/run_parity_suite.py --mode full
+
+# Re-run release benchmarks and regenerate docs/benchmarks.md
+python3 tools/parity/run_parity_suite.py --mode bench
+```
 
 Additional generated documentation lives in [`docs/`](./docs):
 - [Architecture Guide](./docs/architecture-guide.md)

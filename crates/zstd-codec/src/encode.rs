@@ -1525,7 +1525,11 @@ fn sizeof_match_state(
     } else {
         0
     };
-    let hash3_entries = if hash_log3 == 0 { 0 } else { 1usize << hash_log3 };
+    let hash3_entries = if hash_log3 == 0 {
+        0
+    } else {
+        1usize << hash_log3
+    };
 
     // The match tables are already multiples of the workspace alignment.
     let overflow = CodecError::AllocationFailed;
@@ -3067,10 +3071,8 @@ impl Encoder {
             .map_or(0, std::mem::size_of_val);
 
         if let Some(dictionary) = &self.local_dictionary {
-            bytes += dictionary.bytes.len()
-                + dictionary
-                    .prepared()
-                    .map_or(0, std::mem::size_of_val);
+            bytes +=
+                dictionary.bytes.len() + dictionary.prepared().map_or(0, std::mem::size_of_val);
         }
         if let Some(dictionary) = &self.copied_local_dictionary {
             bytes += dictionary.bytes.capacity()
@@ -4509,10 +4511,10 @@ impl Drop for Encoder {
     }
 }
 
+pub mod lazy;
 pub mod ldm_geartab;
 pub mod mt;
 pub mod presplit;
-pub mod lazy;
 pub mod sequences;
 
 fn c_param_within_bounds(parameter: EncoderParameter, value: i32) -> bool {
@@ -6599,7 +6601,12 @@ mod compression_internal_tests {
         });
 
         assert!(encoder.in_buffer_for_end_flush().is_none());
-        encoder.applied_parameters.as_mut().unwrap().tuning.input_buffer_mode = BufferMode::Stable;
+        encoder
+            .applied_parameters
+            .as_mut()
+            .unwrap()
+            .tuning
+            .input_buffer_mode = BufferMode::Stable;
         let input = encoder.in_buffer_for_end_flush().unwrap();
         assert!(input.source.same_buffer(&source));
         assert_eq!(input.positions, 2..6);
@@ -7229,7 +7236,10 @@ mod context_parameter_tests {
             sizeof_match_state(&params, Enable, true, PreparedDictionary),
             Ok(9_344)
         );
-        assert_eq!(sizeof_match_state(&params, Enable, true, Context), Ok(9_344));
+        assert_eq!(
+            sizeof_match_state(&params, Enable, true, Context),
+            Ok(9_344)
+        );
 
         params.strategy = Strategy::BtOpt;
         params.window_log = 18;
@@ -7285,7 +7295,8 @@ mod context_parameter_tests {
     fn level_presets_account_for_prepared_dictionary_mode() {
         let attached = get_c_params_internal(3, None, 100, CompressionParameterMode::Attach);
         let external = get_c_params_internal(3, None, 100, CompressionParameterMode::NoAttach);
-        let prepared = get_c_params_internal(3, None, 100, CompressionParameterMode::CreateDictionary);
+        let prepared =
+            get_c_params_internal(3, None, 100, CompressionParameterMode::CreateDictionary);
         assert_eq!(attached.window_log, 21);
         assert_eq!(external.window_log, 14);
         assert_eq!(prepared.window_log, 10);
@@ -8382,9 +8393,9 @@ mod sequence_store_tests {
 }
 pub mod double_fast;
 pub mod fast;
+pub mod ldm;
 pub mod literals;
 pub mod opt;
-pub mod ldm;
 
 impl Encoder {
     /// Builds the sequence store for a block already registered in the match window.
@@ -9525,6 +9536,7 @@ impl Encoder {
                 Some(&mut state.dictionary_match_state),
             );
             state.next_to_update = state.next_to_update.max(state.window.low_limit);
+            let prev_next_index = state.window.next_index;
 
             let block_size = if use_target {
                 self.compress_block_target_c_block_size(out, block_src, block_start, last)?
@@ -9544,10 +9556,21 @@ impl Encoder {
                     None => no_compress_block(out, block_src, last)?,
                 }
             };
+            let next_index_shift = self
+                .block_state
+                .as_ref()
+                .ok_or(CodecError::WrongStage)?
+                .match_state
+                .window
+                .next_index
+                .saturating_sub(prev_next_index);
             written += block_size;
             savings += size as i128 - block_size as i128;
             src = rest;
-            block_start += size as u32;
+            block_start = block_start
+                .checked_add(size as u32)
+                .and_then(|start| start.checked_add(next_index_shift as u32))
+                .ok_or(CodecError::FrameIndexTooLarge)?;
             self.first_block = false;
         }
 
@@ -11688,8 +11711,12 @@ mod frame_chunk_tests {
         );
 
         let mut encoder = initialized_encoder()?;
-        encoder.applied_parameters.as_mut().unwrap().tuning.post_block_splitter =
-            ParameterSwitch::Disable;
+        encoder
+            .applied_parameters
+            .as_mut()
+            .unwrap()
+            .tuning
+            .post_block_splitter = ParameterSwitch::Disable;
         encoder.set_pledged_size(Some(2))?;
         encoder.compress_continue(b"ab", &mut dst)?;
         assert_eq!(
