@@ -20,6 +20,10 @@ target/
 *.dll
 *.exe
 
+# Cargo lockfiles
+Cargo.lock
+**/Cargo.lock
+
 # ── OS-level temp / metadata files ──────────────────────────────────
 .DS_Store
 ._*
