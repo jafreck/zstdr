@@ -42,6 +42,7 @@ pub(super) const ML_BASE: [u32; SequenceAlphabet::MatchLength.max_symbol() as us
 const HUFFMAN_TABLE_CAPACITY_LOG: u8 = 12;
 
 /// Resolves an FSE symbol to its sequence base and additional bit count.
+#[cfg(test)]
 pub(crate) fn sequence_value(alphabet: SequenceAlphabet, symbol: u8) -> Result<(u32, u8)> {
     let bits = alphabet.extra_bits(symbol)?;
     let bases: &[u32] = match alphabet {
@@ -169,7 +170,7 @@ pub(crate) fn load_decompression_entropy(dict: &[u8]) -> Result<(DictionaryEntro
     let (encoded, history) = remaining
         .split_at_checked(offset_bytes)
         .ok_or(CodecError::CorruptedDictionary)?;
-    for (distance, bytes) in repeat_offsets.iter_mut().zip(encoded.chunks_exact(4)) {
+    for (distance, bytes) in repeat_offsets.iter_mut().zip(encoded.as_chunks::<4>().0) {
         *distance = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if *distance == 0 || u64::from(*distance) > history.len() as u64 {
             return Err(CodecError::CorruptedDictionary);
@@ -322,7 +323,8 @@ enum DictionaryUse {
     None,
     Persistent(Arc<DecompressionDictionary>),
     Once(Arc<DecompressionDictionary>),
-    Consumed(Arc<DecompressionDictionary>),
+    // The consumed registration retains its dictionary until the next reset.
+    Consumed(#[allow(dead_code)] Arc<DecompressionDictionary>),
 }
 
 enum FrameDictionary {
@@ -1136,6 +1138,10 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    #[allow(
+        dead_code,
+        reason = "Retain the upstream capability query; the scalar path never uses BMI2"
+    )]
     const fn uses_bmi2(&self) -> bool {
         false
     }
@@ -2767,7 +2773,7 @@ mod decompress_internal_tests {
     fn streaming_retains_match_history_after_its_buffer_wraps() {
         let mut frame = b"\x28\xb5\x2f\xfd\0\0".to_vec();
         let mut expected = Vec::new();
-        for byte in [b'a', b'b', b'c'] {
+        for byte in *b"abc" {
             frame.extend_from_slice(&[0, 0x20, 0]);
             frame.extend(std::iter::repeat_n(byte, 1024));
             expected.extend(std::iter::repeat_n(byte, 1024));

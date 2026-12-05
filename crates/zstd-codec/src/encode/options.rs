@@ -285,6 +285,10 @@ impl Default for EncoderOptions {
 }
 
 /// Selects concrete search settings and default frame flags; `None` is unknown size.
+#[allow(
+    dead_code,
+    reason = "Private migration scaffold; the live implementation is in encode.rs"
+)]
 pub fn parameters_for_level(
     _level: i32,
     _source_size: Option<u64>,
@@ -294,11 +298,19 @@ pub fn parameters_for_level(
 }
 
 /// Rejects invalid concrete settings rather than clamping them.
+#[allow(
+    dead_code,
+    reason = "Private migration scaffold; the live implementation is in encode.rs"
+)]
 pub fn validate_parameters(_parameters: CompressionParameters) -> Result<()> {
     todo!()
 }
 
 /// Clamps first, then downsizes for the supplied source and dictionary sizes.
+#[allow(
+    dead_code,
+    reason = "Private migration scaffold; the live implementation is in encode.rs"
+)]
 pub fn adjust_parameters(
     _parameters: CompressionParameters,
     _source_size: Option<u64>,
@@ -320,14 +332,20 @@ mod tests {
         let max = max_compression_level() as usize;
         for (row, window_log, chain_log) in [(0, 21, 16), (1, 18, 16), (2, 17, 15), (3, 14, 14)] {
             let preset = DEFAULT_COMPRESSION_PARAMETERS[row][default];
-            assert_eq!((preset.window_log, preset.chain_log), (window_log, chain_log));
+            assert_eq!(
+                (preset.window_log, preset.chain_log),
+                (window_log, chain_log)
+            );
             assert_eq!(preset.strategy, Strategy::DoubleFast);
             assert_eq!(
                 DEFAULT_COMPRESSION_PARAMETERS[row][0].strategy,
                 Strategy::Fast
             );
             let high = DEFAULT_COMPRESSION_PARAMETERS[row][max];
-            assert_eq!((high.strategy, high.target_length), (Strategy::BtUltra2, 999));
+            assert_eq!(
+                (high.strategy, high.target_length),
+                (Strategy::BtUltra2, 999)
+            );
         }
     }
 

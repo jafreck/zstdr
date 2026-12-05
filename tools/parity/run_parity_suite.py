@@ -170,7 +170,7 @@ def run_policy_check() -> dict[str, Any]:
 
 
 def ensure_rust_release_binaries() -> tuple[Path, Path]:
-    run_cmd(["cargo", "build", "--release", "-p", "zstd", "--bin", "zstd", "--example", "parity_driver"])
+    run_cmd(["cargo", "build", "--release", "-p", "zstdr", "--bin", "zstd", "--example", "parity_driver"])
     rust_cli = REPO_ROOT / "target" / "release" / "zstd"
     rust_drv = REPO_ROOT / "target" / "release" / "examples" / "parity_driver"
     if not rust_cli.is_file() or not rust_drv.is_file():
@@ -823,8 +823,8 @@ def main() -> int:
 
     if args.mode in ("smoke", "full"):
         print("[parity] Running Rust workspace parity tests (parity_lib + parity_cli)...")
-        run_cmd(["cargo", "test", "--release", "-p", "zstd-codec", "--test", "parity_lib"], env=test_env)
-        run_cmd(["cargo", "test", "--release", "-p", "zstd", "--test", "parity_cli"], env=test_env)
+        run_cmd(["cargo", "test", "--release", "-p", "zstdr-codec", "--test", "parity_lib"], env=test_env)
+        run_cmd(["cargo", "test", "--release", "-p", "zstdr", "--test", "parity_cli"], env=test_env)
         print("[parity] parity_lib and parity_cli PASS.")
 
     if args.mode == "smoke":

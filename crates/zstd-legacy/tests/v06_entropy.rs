@@ -136,7 +136,7 @@ mod v06 {
             CodecError::WrongSourceSize
         );
         assert_eq!(BitStream::new(&[0x01, 0]).unwrap_err(), CodecError::Generic);
-        let mut bits = BitStream::new(&[0b1_101_01]).unwrap();
+        let mut bits = BitStream::new(&[0b11_0101]).unwrap();
         assert_eq!(bits.reload(), BitStreamStatus::EndOfBuffer);
         assert_eq!(bits.look_bits(3), 0b101);
         assert_eq!(bits.read_bits(3), 0b101);
@@ -322,10 +322,12 @@ mod v06 {
         }
         let mut dst = vec![0xff; 16_384];
         assert_eq!(huf_decompress(&mut dst, &src), Ok(dst.len()));
-        for (segment, first) in dst.chunks_exact(4096).zip([0, 1, 1, 0]) {
+        for (segment, first) in dst.as_chunks::<4096>().0.iter().zip([0, 1, 1, 0]) {
             assert!(segment
-                .chunks_exact(2)
-                .all(|pair| pair == [first, 1 - first]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair == &[first, 1 - first]));
         }
     }
 }

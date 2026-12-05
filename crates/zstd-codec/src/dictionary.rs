@@ -458,8 +458,8 @@ mod tests {
     #[test]
     fn copied_dictionary_keeps_the_original_content_after_the_input_changes() {
         let mut input = *b"raw\0history";
-        let dictionary = DecompressionDictionary::from_slice(&input, DictionaryContentType::Raw)
-            .unwrap();
+        let dictionary =
+            DecompressionDictionary::from_slice(&input, DictionaryContentType::Raw).unwrap();
         input.fill(0xff);
 
         assert_eq!(dictionary.content(), b"raw\0history");

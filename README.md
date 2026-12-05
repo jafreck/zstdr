@@ -23,16 +23,29 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 | Crate | Path | Responsibility |
 |-------|------|----------------|
-| `zstd-accel` | [`crates/zstd-accel`](./crates/zstd-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
-| `zstd-core` | [`crates/zstd-core`](./crates/zstd-core) | Shared wire types, error codes, bitstreams, xxHash64, scalar FSE & Huffman codecs, and worker job queues |
-| `zstd-legacy` | [`crates/zstd-legacy`](./crates/zstd-legacy) | Historical Zstandard frame dispatcher and `v0.5`–`v0.7` decoders |
-| `zstd-codec` | [`crates/zstd-codec`](./crates/zstd-codec) | Modern frame encoder/decoder, match finders, prepared dictionaries, multithreaded worker coordinator, and ZBUFF adapters |
-| `zstd-train` | [`crates/zstd-train`](./crates/zstd-train) | In-memory dictionary training (`COVER`, `fastCover`, and `divsufsort`) |
-| `zstd` | [`crates/zstd`](./crates/zstd) | `zstd` CLI binary, file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
+| `zstdr-accel` | [`crates/zstd-accel`](./crates/zstd-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
+| `zstdr-core` | [`crates/zstd-core`](./crates/zstd-core) | Shared wire types, error codes, bitstreams, xxHash64, scalar FSE & Huffman codecs, and worker job queues |
+| `zstdr-legacy` | [`crates/zstd-legacy`](./crates/zstd-legacy) | Historical Zstandard frame dispatcher and `v0.5`–`v0.7` decoders |
+| `zstdr-codec` | [`crates/zstd-codec`](./crates/zstd-codec) | Modern frame encoder/decoder, match finders, prepared dictionaries, multithreaded worker coordinator, and ZBUFF adapters |
+| `zstdr-train` | [`crates/zstd-train`](./crates/zstd-train) | In-memory dictionary training (`COVER`, `fastCover`, and `divsufsort`) |
+| `zstdr` | [`crates/zstd`](./crates/zstd) | `zstd` CLI binary, file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
 
 ---
 
 ## Quick Start
+
+After the first crates.io release, install the CLI with `cargo install zstdr --locked`
+(the executable remains `zstd`). For the codec library, run
+`cargo add zstdr-codec --rename zstd-codec` in a consuming project, or add this
+dependency to its manifest:
+
+```toml
+[dependencies]
+zstd-codec = { package = "zstdr-codec", version = "0.1.0" }
+```
+
+This preserves `use zstd_codec::...`. The `zstdr` package contains CLI/file policy;
+compression APIs live in `zstdr-codec`, not in the unrelated crates.io `zstd` crate.
 
 ```bash
 # Build all crates and the `zstd` CLI binary
@@ -70,6 +83,66 @@ Additional generated documentation lives in [`docs/`](./docs):
 - [Migration Summary](./docs/migration-summary.md)
 - [Decision Log](./docs/decision-log.md)
 - [Known Issues](./docs/known-issues.md)
+
+---
+
+## Publishing & GitHub Releases
+
+`main` requires pull requests, passing **Policy, Workspace Tests & Differential
+Smoke** with an up-to-date branch, and resolved review conversations. No approval
+is required for solo maintenance. Administrators are subject to these rules;
+force pushes and branch deletion are disabled.
+
+The [release workflow](./.github/workflows/release.yml) is manually dispatched
+from `main` and deploys through the main-only `crates-io` environment. It verifies
+workspace tests and registry-ready packages, publishes missing versions in
+dependency order, then creates a GitHub release `v<workspace version>` with
+generated release notes and all six `.crate` source archives. No long-lived
+publishing token is stored in GitHub.
+
+### One-time bootstrap
+
+crates.io trusted publishing requires existing crates, so the initial upload
+must use the maintainer's authenticated Cargo account:
+
+1. Merge the release setup through a passing pull request and check out clean,
+   current `main`. Use current stable Cargo with workspace publishing support.
+2. Run `cargo login` locally (never paste the token into an issue or chat), then
+   `python3 tools/release.py publish`. Cargo verifies the packaged builds and
+   waits for each dependency to appear in the registry index. The helper skips
+   versions already published, so interrupted uploads can be resumed.
+3. In crates.io settings for **each** of `zstdr-accel`, `zstdr-core`,
+   `zstdr-legacy`, `zstdr-codec`, `zstdr-train`, and `zstdr`, add a GitHub trusted
+   publisher with owner **jafreck**, repository **zstdr**, workflow
+   **release.yml**, and environment **crates-io**.
+4. Run `gh workflow run release.yml --repo jafreck/zstdr --ref main`. This skips
+   the bootstrapped crate versions and creates the `v0.1.0` GitHub release.
+
+See the [crates.io trusted publishing documentation](https://crates.io/docs/trusted-publishing).
+The workflow fails explicitly if authentication, packaging, or publishing fails;
+it does not create a success release after a failed publish.
+
+### Subsequent releases
+
+Update `[workspace.package].version` and every internal dependency's `version`
+requirement, regenerate `Cargo.lock` with `cargo generate-lockfile`, and merge a
+passing pull request. Validate locally with:
+
+```sh
+python3 -m unittest discover -s tools -p test_release.py
+python3 tools/release.py check
+cargo publish --workspace --locked --dry-run
+```
+
+Dispatch the workflow from `main` to publish using short-lived OIDC credentials
+and create the matching GitHub release. A failed partial publish can be retried;
+already-published versions are not re-uploaded. Do not move release tags or reuse
+published versions for changed code.
+
+## License
+
+BSD-3-Clause; see [LICENSE](./LICENSE). The upstream Meta/Facebook Zstandard
+copyright and license notices are retained in every published crate.
 
 ---
 

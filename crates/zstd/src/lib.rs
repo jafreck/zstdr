@@ -77,5 +77,5 @@ pub mod datagen;
 pub mod lorem;
 pub mod platform;
 pub mod timefn;
-pub mod verrsrc;
 pub mod util;
+pub mod verrsrc;

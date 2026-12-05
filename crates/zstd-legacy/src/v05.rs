@@ -681,7 +681,7 @@ impl HufTableX2 {
         }
         let mut payload = &src[6..];
         let mut streams = [payload; 4];
-        for (field, stream) in src[..6].chunks_exact(2).zip(&mut streams[..3]) {
+        for (field, stream) in src[..6].as_chunks::<2>().0.iter().zip(&mut streams[..3]) {
             let length = usize::from(u16::from_le_bytes([field[0], field[1]]));
             let (head, tail) = payload
                 .split_at_checked(length)
@@ -859,7 +859,7 @@ impl HufTableX4 {
         }
         let mut payload = &src[6..];
         let mut streams = [payload; 4];
-        for (field, stream) in src[..6].chunks_exact(2).zip(&mut streams[..3]) {
+        for (field, stream) in src[..6].as_chunks::<2>().0.iter().zip(&mut streams[..3]) {
             let length = usize::from(u16::from_le_bytes([field[0], field[1]]));
             let (head, tail) = payload
                 .split_at_checked(length)

@@ -1069,10 +1069,12 @@ fn construct_sa(text: &[u8], sa: &mut [i32], a: &mut [i32], b: &mut [i32], stars
     construct::<false>(text, sa, a, b, stars, |_, _| {});
 }
 
+#[cfg(test)]
 fn construct_bwt(text: &[u8], sa: &mut [i32], a: &mut [i32], b: &mut [i32], stars: usize) -> usize {
     construct::<true>(text, sa, a, b, stars, |_, _| {})
 }
 
+#[cfg(test)]
 fn construct_bwt_indexes(
     text: &[u8],
     sa: &mut [i32],
@@ -1121,6 +1123,7 @@ pub(crate) fn divsufsort(text: &[u8], suffixes: &mut [i32]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) enum BwtBuffer<'a> {
     Separate {
         input: &'a [u8],
@@ -1131,6 +1134,7 @@ pub(crate) enum BwtBuffer<'a> {
 
 /// Writes the BWT and returns its one-based primary row and number of secondary
 /// rows written. An empty input has primary row zero.
+#[cfg(test)]
 pub(crate) fn divbwt(
     mut bytes: BwtBuffer<'_>,
     workspace: Option<&mut [i32]>,

@@ -243,13 +243,18 @@ fn train_legacy_impl(
 /// Legacy writer: the last `content_size` bytes of `buffer` hold the input
 /// history. The returned length identifies the formatted prefix of `buffer`.
 #[deprecated(note = "use finalize_dictionary for separate content and output")]
-pub fn add_entropy_tables(buffer: &mut [u8], content_size: usize, samples: &[&[u8]]) -> Result<usize> {
+pub fn add_entropy_tables(
+    buffer: &mut [u8],
+    content_size: usize,
+    samples: &[&[u8]],
+) -> Result<usize> {
     add_entropy_tables_advanced(buffer, content_size, samples, DictionaryOptions::default())
 }
 pub mod divsufsort;
 
 const KB: usize = 1 << 10;
 const MB: usize = 1024 * KB;
+#[cfg(test)]
 const GB: usize = 1024 * MB;
 const MIN_RATIO: u32 = 4;
 const MAX_SAMPLES_SIZE: usize = 2000 * MB;
@@ -296,8 +301,10 @@ fn count_common_bytes(left: &[u8], right: &[u8]) -> usize {
     const WORD: usize = 8;
     let matched = WORD
         * left
-            .chunks_exact(WORD)
-            .zip(right.chunks_exact(WORD))
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<WORD>().0)
             .take_while(|(a, b)| a == b)
             .count();
     matched
@@ -710,7 +717,9 @@ impl DictionaryEntropy {
             return Err(CodecError::DestinationTooSmall);
         };
         for (out, offset) in repeats
-            .chunks_exact_mut(size_of::<u32>())
+            .as_chunks_mut::<{ size_of::<u32>() }>()
+            .0
+            .iter_mut()
             .zip(INITIAL_REPEAT_OFFSETS)
         {
             out.copy_from_slice(&offset.to_le_bytes());

@@ -380,6 +380,10 @@ fn size_block_sequences(
     sequences.len()
 }
 
+#[allow(
+    clippy::manual_checked_ops,
+    reason = "Empty sequence blocks have a separate estimation path"
+)]
 fn compress_sub_block_multi(
     dst: &mut [u8],
     src: &[u8],
@@ -399,11 +403,9 @@ fn compress_sub_block_multi(
         if size.block > src.len() {
             return Ok(None);
         }
-        let literal_cost = if store.literals.is_empty() {
-            BYTE_SCALE
-        } else {
-            size.literals * BYTE_SCALE / store.literals.len()
-        };
+        let literal_cost = (size.literals * BYTE_SCALE)
+            .checked_div(store.literals.len())
+            .unwrap_or(BYTE_SCALE);
         let sequence_cost = (size.block - size.literals) * BYTE_SCALE / count;
         let sub_blocks = ((size.block + target_size / 2) / target_size).max(1);
         (

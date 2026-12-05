@@ -8,7 +8,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use zstd_core::common::debug::{debuglog, rawlog, DEBUG_LEVEL};
+#[cfg(test)]
+use zstd_core::common::debug::rawlog;
+use zstd_core::common::debug::{debuglog, DEBUG_LEVEL};
 use zstd_core::pool::{Admission, PreparedJob};
 use zstd_core::xxhash::Xxh64;
 
@@ -48,6 +50,11 @@ fn lock_mt<'a, T>(mutex: &'a Mutex<T>, name: &str) -> LockResult<MutexGuard<'a, 
     guard
 }
 
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retain the upstream hexadecimal diagnostic helper"
+)]
 fn debug_print_hex(level: i32, bytes: &[u8]) {
     if DEBUG_LEVEL >= 2 {
         for byte in bytes {
@@ -741,6 +748,7 @@ pub(super) struct MtContext {
 }
 
 impl MtContext {
+    #[cfg(test)]
     pub(super) fn new(workers: usize, factory: Option<Arc<JobPool>>) -> Result<Self> {
         Self::new_with_allocation_policy(workers, factory, AllocationPolicy::Standard)
     }
@@ -845,6 +853,7 @@ impl MtContext {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn init_stream(
         &mut self,
         options: EncoderOptions,
@@ -1529,7 +1538,10 @@ mod tests {
         pool.release(second);
         for expected in [b"second grown worker".as_slice(), b"first grown worker"] {
             let encoder = pool.get()?;
-            assert_eq!(&*encoder.prefix_dictionary.as_ref().unwrap().bytes, expected);
+            assert_eq!(
+                &*encoder.prefix_dictionary.as_ref().unwrap().bytes,
+                expected
+            );
         }
         Ok(())
     }

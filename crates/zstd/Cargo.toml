@@ -1,7 +1,16 @@
 [package]
-name = "zstd"
-version = "0.1.0"
+name = "zstdr"
+version.workspace = true
 edition.workspace = true
+license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Native Rust Zstandard CLI and file streaming with zero FFI"
+publish = ["crates-io"]
+
+[lib]
+name = "zstd"
 
 [features]
 default = ["unsafe-accel"]
@@ -12,6 +21,6 @@ name = "zstd"
 path = "src/main.rs"
 
 [dependencies]
-zstd-codec = { path = "../zstd-codec", default-features = false }
-zstd-core = { path = "../zstd-core" }
-zstd-train = { path = "../zstd-train", default-features = false }
+zstd-codec = { package = "zstdr-codec", version = "0.1.0", path = "../zstd-codec", default-features = false }
+zstd-core = { package = "zstdr-core", version = "0.1.0", path = "../zstd-core" }
+zstd-train = { package = "zstdr-train", version = "0.1.0", path = "../zstd-train", default-features = false }

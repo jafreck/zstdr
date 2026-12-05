@@ -29,6 +29,12 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Test release tooling and validate crate packaging
+        run: |
+          python3 -m unittest discover -s tools -p test_release.py
+          python3 tools/release.py check
+          cargo publish --workspace --locked --dry-run
+
       - name: Verify zero-unsafe / zero-FFI policy
         run: python3 tools/parity/run_parity_suite.py --mode policy
 

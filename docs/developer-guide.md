@@ -17,8 +17,8 @@ cargo test --workspace
 Build with `cargo build --release` for performance work; that binary is `target/release/zstd`. Use `cargo doc --workspace --no-deps` for Rust API docs. To focus on library streaming and then CLI frame tests:
 
 ```sh
-cargo test -p zstd-codec --test e2e_public_streams
-cargo test -p zstd --test e2e_cli_files --test e2e_modern_frames \
+cargo test -p zstdr-codec --test e2e_public_streams
+cargo test -p zstdr --test e2e_cli_files --test e2e_modern_frames \
   --test e2e_legacy_frames --test e2e_dictionaries --test e2e_worker_frames
 ```
 
@@ -48,6 +48,18 @@ printf '%s\n' 'example' | ./target/debug/zstd -1 -c | ./target/debug/zstd -dc
 Use `--help` for more options, with the exceptions listed in [known issues](known-issues.md). For scripts, distinguish binary stdout from diagnostics and inspect the exit status; partial output from a failed decode is not a validated result.
 
 ## Development workflow
+
+Registry package names are `zstdr` and `zstdr-*`; source directories, Rust
+library names (`zstd`, `zstd_codec`, etc.), and the `zstd` executable are
+unchanged. See the [release instructions](../README.md#publishing--github-releases)
+for publishing and version updates.
+
+Before committing, run `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets -- -D warnings`. Private helpers used
+only by parity tests are gated with `#[cfg(test)]`. Intentionally retained
+upstream compatibility scaffolding has scoped, reasoned lint allowances;
+allocation-sensitive public results and CLI resources are not boxed just to
+satisfy size/style lints.
 
 Keep wire and entropy changes in `zstd-core`, frame behavior in `zstd-codec` or `zstd-legacy`, and filesystem policy in `zstd`. For new frame behavior, use focused tests in the owning crate and include fragmented input, short output, or checked error cases where relevant. Use standard Rust types, checked offsets, and explicit endian conversions. Keep the local path dependency graph acyclic and do not add FFI, C wrappers, external codec dependencies, or unsafe code.
 

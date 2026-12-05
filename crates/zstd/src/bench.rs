@@ -59,6 +59,7 @@ macro_rules! return_quiet_error {
     }};
 }
 
+#[cfg(test)]
 macro_rules! control {
     ($value:expr, $pattern:pat => $result:expr) => {
         match $value {
@@ -79,14 +80,17 @@ struct RunTime {
 
 type RunOutcome = Result<RunTime, usize>;
 
+#[cfg(test)]
 fn is_successful_run_outcome(outcome: &RunOutcome) -> bool {
     outcome.is_ok()
 }
 
+#[cfg(test)]
 fn extract_run_time(outcome: RunOutcome) -> RunTime {
     control!(outcome, Ok(run_time) => run_time)
 }
 
+#[cfg(test)]
 fn extract_error_result(outcome: RunOutcome) -> usize {
     control!(outcome, Err(error) => error)
 }
@@ -166,6 +170,7 @@ struct TimedFnState {
     run_budget_ns: u64,
     fastest_run: RunTime,
     loops: u32,
+    #[allow(dead_code, reason = "Retain the upstream benchmark cooling timestamp")]
     cool_time: Instant,
 }
 
@@ -187,6 +192,7 @@ impl TimedFnState {
         }
     }
 
+    #[cfg(test)]
     fn init_static(
         storage: &mut std::mem::MaybeUninit<Self>,
         total_ms: u32,
@@ -196,6 +202,7 @@ impl TimedFnState {
         storage.write(Self::new(total_ms, run_ms))
     }
 
+    #[cfg(test)]
     fn reset(&mut self, total_ms: u32, run_ms: u32) {
         *self = Self::new(total_ms, run_ms);
     }

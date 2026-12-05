@@ -3,6 +3,10 @@
 //! Rust modules need no C include guard (`ZSTD_PORTABILITY_MACROS_H`).
 //! There are no assembly symbols or entry points, so
 //! `ZSTD_HIDE_ASM_FUNCTION` and `ZSTD_CET_ENDBRANCH` have no Rust equivalent.
+#![allow(
+    dead_code,
+    reason = "Retain the upstream build-capability constants for the scalar port"
+)]
 
 // The configured build does not use sanitizer instrumentation.
 pub(crate) const ZSTD_MEMORY_SANITIZER: bool = false;

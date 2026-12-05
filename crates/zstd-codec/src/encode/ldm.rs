@@ -303,15 +303,15 @@ fn generate_sequences_internal(
                 }
 
                 let forward;
-                let backward;
-                if entry.offset < dictionary_limit {
+
+                let backward = if entry.offset < dictionary_limit {
                     let index = (entry.offset - lowest_index) as usize;
                     let dictionary = &window.external_dictionary;
                     forward = count_2segments(input_after, &dictionary[index..], &window.prefix);
                     if forward < min_match {
                         continue;
                     }
-                    backward = count_backwards_match(input_before, &dictionary[..index]);
+                    count_backwards_match(input_before, &dictionary[..index])
                 } else {
                     let index = (entry.offset - dictionary_limit) as usize;
                     let prefix = &window.prefix;
@@ -319,7 +319,7 @@ fn generate_sequences_internal(
                     if forward < min_match {
                         continue;
                     }
-                    backward = if ext_dict {
+                    if ext_dict {
                         count_backwards_match_2segments(
                             input_before,
                             &prefix[..index],
@@ -327,8 +327,8 @@ fn generate_sequences_internal(
                         )
                     } else {
                         count_backwards_match(input_before, &prefix[..index])
-                    };
-                }
+                    }
+                };
 
                 let total = forward + backward;
                 if total > best_len {

@@ -35,8 +35,9 @@ fn logging_checks_the_runtime_threshold_before_evaluating_arguments() {
         evaluated.set(evaluated.get() + 1);
         "debug test"
     };
-    rawlog!(threshold + 1, "{}", argument());
-    debuglog!(threshold + 1, "{}", argument());
+    let above_threshold = threshold + 1;
+    rawlog!(above_threshold, "{}", argument());
+    debuglog!(above_threshold, "{}", argument());
     assert_eq!(evaluated.get(), 0);
 
     rawlog!(threshold, "{}\n", argument());
