@@ -216,6 +216,7 @@ impl LegacyDecoder {
     }
 }
 
+// The v0.1-v0.4 reader files are inventory only under ZSTD_LEGACY_SUPPORT=5.
 pub mod v05;
 pub mod v06;
 pub mod v07;
