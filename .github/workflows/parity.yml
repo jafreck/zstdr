@@ -1,0 +1,85 @@
+name: Parity & Benchmarks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Nightly full sharded level sweep + pairwise/random differential matrix
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Suite mode to run (smoke, full, bench)"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - smoke
+          - full
+          - bench
+
+jobs:
+  pr-parity:
+    name: Policy, Workspace Tests & Differential Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero-unsafe / zero-FFI policy
+        run: python3 tools/parity/run_parity_suite.py --mode policy
+
+      - name: Build pinned C zstd 1.5.7 reference (outside Cargo)
+        run: tools/parity/build_reference.sh --from-source
+
+      - name: Run full Rust workspace test suite (with live C reference)
+        run: |
+          source target/parity-ref/reference.env
+          export ZSTD_REF_BIN ZSTD_REF_DRIVER
+          cargo test --workspace
+
+      - name: Run differential smoke suite (release)
+        run: python3 tools/parity/run_parity_suite.py --mode smoke
+
+  full-matrix:
+    name: Exhaustive Level Sweep & Differential Matrix
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'full')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pinned C zstd 1.5.7 reference (opt + scalar)
+        run: tools/parity/build_reference.sh --from-source --build-scalar
+
+      - name: Run full sharded parity suite (-131072..=22 + pairwise + random)
+        run: python3 tools/parity/run_parity_suite.py --mode full
+
+  benchmarks:
+    name: Release Throughput & Compression Ratio Benchmarks
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'bench'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pinned C zstd 1.5.7 reference (opt + scalar)
+        run: tools/parity/build_reference.sh --from-source --build-scalar
+
+      - name: Run release benchmarks and render report
+        run: python3 tools/parity/run_parity_suite.py --mode bench --iters 5 --min-ms 150
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zstdr-benchmark-results
+          path: |
+            docs/benchmark-results.json
+            docs/benchmarks.md
