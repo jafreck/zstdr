@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zstd_codec::{
-    dictionary::CompressionDictionary,
+    dictionary::BorrowedCompressionDictionary,
     encode::{compress_bound, Encoder, EncoderOptions},
 };
 use zstd_core::DictionaryContentType;
@@ -555,14 +555,14 @@ fn check_total_compressed_size(
     dst.try_reserve_exact(capacity)?;
     dst.resize(capacity, 0);
 
-    let prepared = CompressionDictionary::new(
-        Arc::from(dictionary),
+    let prepared = BorrowedCompressionDictionary::new(
+        dictionary,
         DictionaryContentType::Auto,
         compression_level,
     )?;
     let mut encoder = Encoder::new(EncoderOptions::default())?;
     samples.iter().try_fold(dictionary.len(), |total, sample| {
-        let size = encoder.compress_using_prepared_dictionary(sample, &mut dst, &prepared)?;
+        let size = encoder.compress_using_borrowed_dictionary(sample, &mut dst, &prepared)?;
         total.checked_add(size).ok_or(CodecError::WrongSourceSize)
     })
 }
@@ -918,6 +918,7 @@ mod tests {
     fn candidate_score_uses_prepared_dictionary_frame_sizes() -> Result<()> {
         use zstd_codec::{
             decode::probe_header,
+            dictionary::CompressionDictionary,
             wire::{FrameFormat, FrameHeader, HeaderProbe},
         };
 

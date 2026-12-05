@@ -12,11 +12,10 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zstd_codec::{
-    dictionary::CompressionDictionary,
+    dictionary::BorrowedCompressionDictionary,
     encode::{parameters_for_level, Encoder, EncoderOptions},
 };
 use zstd_core::{
@@ -573,8 +572,8 @@ const OFFCODE_MAX: usize = 30;
 const HBUFFSIZE: usize = 256;
 const DICTIONARY_PREFIX_SIZE: usize = 8;
 
-struct EntropyResources {
-    dictionary: CompressionDictionary,
+struct EntropyResources<'a> {
+    dictionary: BorrowedCompressionDictionary<'a>,
     encoder: Encoder,
     sample_limit: usize,
 }
@@ -588,7 +587,7 @@ struct EntropyStats {
 }
 
 fn count_e_stats(
-    resources: &mut EntropyResources,
+    resources: &mut EntropyResources<'_>,
     counts: &mut EntropyStats,
     sample: &[u8],
     notify: Option<NotificationSink<'_>>,
@@ -596,7 +595,7 @@ fn count_e_stats(
     let sample = &sample[..sample.len().min(resources.sample_limit)];
     let stats = match resources
         .encoder
-        .sample_statistics(sample, &resources.dictionary)
+        .sample_statistics_with_borrowed_dictionary(sample, &resources.dictionary)
     {
         Ok(Some(stats)) => stats,
         Ok(None) => return,
@@ -766,8 +765,8 @@ fn analyze_entropy(
                 );
             }
         };
-        let dictionary = CompressionDictionary::with_parameters(
-            Arc::from(content),
+        let dictionary = BorrowedCompressionDictionary::with_parameters(
+            content,
             DictionaryContentType::Raw,
             params,
         )

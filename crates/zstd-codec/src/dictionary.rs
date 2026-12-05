@@ -7,7 +7,10 @@ use std::{mem::size_of, sync::Arc};
 use zstd_core::{fse, huffman};
 
 use crate::decode::{load_decompression_entropy, DictionaryEntropy};
-use crate::encode::{create_cdict_advanced, create_cdict_at_level, PreparedCompressionDictionary};
+use crate::encode::{
+    create_cdict_advanced, create_cdict_at_level, prepare_cdict_advanced, prepare_cdict_at_level,
+    PreparedCompressionDictionary,
+};
 use crate::wire::{SequenceAlphabet, DICTIONARY_MAGIC};
 use crate::{CodecError, CompressionParameters, DictionaryContentType, Result};
 
@@ -55,6 +58,31 @@ impl CompressionDictionary {
 
     pub fn id(&self) -> u32 {
         self.prepared.id
+    }
+}
+
+/// Prepared state with borrowed backing for one-shot compression and sample statistics.
+#[derive(Debug)]
+pub struct BorrowedCompressionDictionary<'a> {
+    pub(crate) prepared: PreparedCompressionDictionary,
+    pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> BorrowedCompressionDictionary<'a> {
+    pub fn new(bytes: &'a [u8], kind: DictionaryContentType, level: i32) -> Result<Self> {
+        let prepared = prepare_cdict_at_level(bytes, false, kind, level)?;
+        Ok(Self { prepared, bytes })
+    }
+
+    /// Prepares with concrete search parameters instead of a stored level.
+    pub fn with_parameters(
+        bytes: &'a [u8],
+        kind: DictionaryContentType,
+        parameters: CompressionParameters,
+    ) -> Result<Self> {
+        parameters.validate()?;
+        let prepared = prepare_cdict_advanced(bytes, false, kind, parameters, None)?;
+        Ok(Self { prepared, bytes })
     }
 }
 
@@ -350,6 +378,27 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_compression_dictionary_matches_shared_frames_on_reload() -> Result<()> {
+        let mut bytes = formatted_dictionary(&[128, 0x10], [5; 3]);
+        bytes[4..8].copy_from_slice(&123u32.to_le_bytes());
+        let history = history(4096);
+        bytes.extend_from_slice(&history);
+        let bytes: Arc<[u8]> = bytes.into();
+        let shared = CompressionDictionary::new(bytes.clone(), DictionaryContentType::Auto, 1)?;
+        let borrowed = BorrowedCompressionDictionary::new(&bytes, DictionaryContentType::Auto, 1)?;
+
+        // A large pledge relative to the dictionary forces the codec to reload its backing.
+        let sample = history.repeat(32);
+        let mut encoder = Encoder::new(Default::default())?;
+        let mut expected = vec![0; compress_bound(sample.len())?];
+        let size = encoder.compress_using_prepared_dictionary(&sample, &mut expected, &shared)?;
+        let mut frame = vec![0; expected.len()];
+        let written = encoder.compress_using_borrowed_dictionary(&sample, &mut frame, &borrowed)?;
+        assert_eq!(&frame[..written], &expected[..size]);
+        Ok(())
+    }
+
+    #[test]
     fn prepared_compression_dictionary_statistics_measure_only_the_first_block() -> Result<()> {
         let history = history(512);
         let mut parameters = parameters_for_level(1, Some(1024), history.len()).compression;
@@ -359,8 +408,13 @@ mod tests {
         sample.push(0xff);
         sample.extend_from_slice(&history[256..384]);
         sample.resize(1024, 0xfd);
+        let borrowed = BorrowedCompressionDictionary::with_parameters(
+            &history,
+            DictionaryContentType::Raw,
+            parameters,
+        )?;
         let dictionary = CompressionDictionary::with_parameters(
-            history.into(),
+            Arc::from(history.as_slice()),
             DictionaryContentType::Raw,
             parameters,
         )?;
@@ -379,7 +433,7 @@ mod tests {
 
         sample.extend([0xab; 512]);
         assert_eq!(
-            encoder.sample_statistics(&sample, &dictionary)?,
+            encoder.sample_statistics_with_borrowed_dictionary(&sample, &borrowed)?,
             Some(expected)
         );
         assert_eq!(encoder.frame_progression().consumed, 1024);

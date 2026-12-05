@@ -15,6 +15,7 @@ pub use zstd_core::pool::JobPool;
 
 use zstd_core::{fse, huffman, xxhash::Xxh64, CodecError, DictionaryAttachPolicy, RepeatTable};
 
+use crate::dictionary::BorrowedCompressionDictionary;
 use crate::wire::{
     BufferMode, FrameFormat, SequenceAlphabet, SymbolEncoding, BLOCK_HEADER_SIZE,
     FRAME_CHECKSUM_SIZE, INITIAL_REPEAT_OFFSETS, MAX_BLOCK_SIZE, MAX_FSE_HEADERS_SIZE,
@@ -104,6 +105,13 @@ pub(crate) struct PreparedCompressionDictionary {
     // Absent when the caller supplied concrete parameters rather than a level.
     compression_level: Option<std::num::NonZeroI32>,
     row_match_finder: ParameterSwitch,
+}
+
+impl PreparedCompressionDictionary {
+    fn with_backing(mut self, bytes: Arc<[u8]>) -> Self {
+        self.retained_bytes.get_or_insert(bytes);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1457,7 +1465,7 @@ enum DictionaryTableLoad {
 
 enum FrameDictionary<'a> {
     Bytes(&'a [u8], DictionaryContentType),
-    // Local preparations do not retain their own bytes for reloads.
+    // Borrowed and local preparations supply external backing for reloads.
     Prepared(&'a PreparedCompressionDictionary, &'a [u8]),
 }
 
@@ -4094,10 +4102,28 @@ impl Encoder {
         sample: &[u8],
         dictionary: &CompressionDictionary,
     ) -> Result<Option<BlockStatistics>> {
+        self.sample_statistics_internal(sample, &dictionary.prepared, &[])
+    }
+
+    /// Like [`Self::sample_statistics`], with a dictionary prepared from borrowed bytes.
+    pub fn sample_statistics_with_borrowed_dictionary(
+        &mut self,
+        sample: &[u8],
+        dictionary: &BorrowedCompressionDictionary<'_>,
+    ) -> Result<Option<BlockStatistics>> {
+        self.sample_statistics_internal(sample, &dictionary.prepared, dictionary.bytes)
+    }
+
+    fn sample_statistics_internal(
+        &mut self,
+        sample: &[u8],
+        dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
+    ) -> Result<Option<BlockStatistics>> {
         self.reset(ResetDirective::Session)?;
         self.stable_input_not_consumed = 0;
         self.expected_input = None;
-        self.compress_begin_using_cdict(&dictionary.prepared)?;
+        self.compress_begin_using_cdict(dictionary, backing)?;
 
         let sample = &sample[..sample.len().min(self.get_block_size()?)];
         let capacity = MAX_BLOCK_SIZE.min(compress_bound(sample.len())?);
@@ -10259,6 +10285,20 @@ pub(crate) fn create_cdict_advanced2(
     tuning: ContextTuning,
     allocator: Option<Arc<dyn EncoderAllocator>>,
 ) -> Result<PreparedCompressionDictionary> {
+    let dictionary = prepare_cdict_with_options(
+        &bytes,
+        content_type,
+        copy_content,
+        options,
+        tuning,
+        cdict_allocation_policy(allocator),
+    )?;
+    Ok(dictionary.with_backing(bytes))
+}
+
+fn cdict_allocation_policy(
+    allocator: Option<Arc<dyn EncoderAllocator>>,
+) -> workspace::AllocationPolicy {
     struct DictionaryAllocator(Arc<dyn EncoderAllocator>);
 
     impl workspace::WorkspaceAllocator for DictionaryAllocator {
@@ -10271,21 +10311,9 @@ pub(crate) fn create_cdict_advanced2(
         }
     }
 
-    let allocation_policy = allocator.map_or(workspace::AllocationPolicy::Standard, |allocator| {
+    allocator.map_or(workspace::AllocationPolicy::Standard, |allocator| {
         workspace::AllocationPolicy::Custom(Arc::new(DictionaryAllocator(allocator)))
-    });
-    let mut dictionary = prepare_cdict_with_options(
-        &bytes,
-        content_type,
-        copy_content,
-        options,
-        tuning,
-        allocation_policy,
-    )?;
-    if dictionary.retained_bytes.is_none() {
-        dictionary.retained_bytes = Some(bytes);
-    }
-    Ok(dictionary)
+    })
 }
 
 fn prepare_cdict_with_options(
@@ -10370,22 +10398,43 @@ pub(crate) fn create_cdict_advanced(
     params: CompressionParameters,
     allocator: Option<Arc<dyn EncoderAllocator>>,
 ) -> Result<PreparedCompressionDictionary> {
+    let dictionary = prepare_cdict_advanced(&bytes, copy_content, kind, params, allocator)?;
+    Ok(dictionary.with_backing(bytes))
+}
+
+pub(crate) fn prepare_cdict_advanced(
+    bytes: &[u8],
+    copy_content: bool,
+    kind: DictionaryContentType,
+    params: CompressionParameters,
+    allocator: Option<Arc<dyn EncoderAllocator>>,
+) -> Result<PreparedCompressionDictionary> {
     let options = normalize_encoder_options(EncoderOptions {
         search: params.into(),
         ..EncoderOptions::default()
     })?;
-    create_cdict_advanced2(
+    prepare_cdict_with_options(
         bytes,
         kind,
         copy_content,
         options,
         ContextTuning::default(),
-        allocator,
+        cdict_allocation_policy(allocator),
     )
 }
 
 pub(crate) fn create_cdict_at_level(
     bytes: Arc<[u8]>,
+    copy_content: bool,
+    kind: DictionaryContentType,
+    level: i32,
+) -> Result<PreparedCompressionDictionary> {
+    let dictionary = prepare_cdict_at_level(&bytes, copy_content, kind, level)?;
+    Ok(dictionary.with_backing(bytes))
+}
+
+pub(crate) fn prepare_cdict_at_level(
+    bytes: &[u8],
     copy_content: bool,
     kind: DictionaryContentType,
     level: i32,
@@ -10396,7 +10445,7 @@ pub(crate) fn create_cdict_at_level(
         bytes.len(),
         CompressionParameterMode::CreateDictionary,
     );
-    let mut dictionary = create_cdict_advanced(bytes, copy_content, kind, params, None)?;
+    let mut dictionary = prepare_cdict_advanced(bytes, copy_content, kind, params, None)?;
     dictionary.compression_level = std::num::NonZeroI32::new(normalize_legacy_level(level));
     Ok(dictionary)
 }
@@ -10483,6 +10532,7 @@ impl Encoder {
     fn compress_begin_using_cdict_internal(
         &mut self,
         dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
         frame: FrameParameters,
         pledged_size: Option<u64>,
     ) -> Result<()> {
@@ -10503,7 +10553,7 @@ impl Encoder {
             params.compression.window_log = params.compression.window_log.max(required_log);
         }
         self.compress_begin_internal(
-            Some(FrameDictionary::Prepared(dictionary, &[])),
+            Some(FrameDictionary::Prepared(dictionary, backing)),
             DictionaryTableLoad::Fast,
             params,
             pledged_size,
@@ -10514,18 +10564,21 @@ impl Encoder {
     fn compress_begin_using_cdict_advanced(
         &mut self,
         dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
         frame: FrameParameters,
         pledged_size: Option<u64>,
     ) -> Result<()> {
-        self.compress_begin_using_cdict_internal(dictionary, frame, pledged_size)
+        self.compress_begin_using_cdict_internal(dictionary, backing, frame, pledged_size)
     }
 
-    fn compress_begin_using_cdict_deprecated(
+    pub(crate) fn compress_begin_using_cdict(
         &mut self,
         dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
     ) -> Result<()> {
         self.compress_begin_using_cdict_internal(
             dictionary,
+            backing,
             FrameParameters {
                 write_content_size: false,
                 ..FrameParameters::default()
@@ -10534,21 +10587,20 @@ impl Encoder {
         )
     }
 
-    pub(crate) fn compress_begin_using_cdict(
-        &mut self,
-        dictionary: &PreparedCompressionDictionary,
-    ) -> Result<()> {
-        self.compress_begin_using_cdict_deprecated(dictionary)
-    }
-
     fn compress_using_cdict_internal(
         &mut self,
         src: &[u8],
         dst: &mut [u8],
         dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
         frame: FrameParameters,
     ) -> Result<usize> {
-        self.compress_begin_using_cdict_advanced(dictionary, frame, Some(src.len() as u64))?;
+        self.compress_begin_using_cdict_advanced(
+            dictionary,
+            backing,
+            frame,
+            Some(src.len() as u64),
+        )?;
         self.compress_end_public(dst, src)
     }
 
@@ -10559,7 +10611,7 @@ impl Encoder {
         dictionary: &PreparedCompressionDictionary,
         frame: FrameParameters,
     ) -> Result<usize> {
-        self.compress_using_cdict_internal(src, dst, dictionary, frame)
+        self.compress_using_cdict_internal(src, dst, dictionary, &[], frame)
     }
 
     /// Starts a fresh one-shot frame with a prepared dictionary and library frame defaults.
@@ -10569,10 +10621,35 @@ impl Encoder {
         dst: &mut [u8],
         dictionary: &CompressionDictionary,
     ) -> Result<usize> {
+        self.compress_using_prepared_dictionary_internal(src, dst, &dictionary.prepared, &[])
+    }
+
+    /// Like [`Self::compress_using_prepared_dictionary`], with borrowed dictionary backing.
+    pub fn compress_using_borrowed_dictionary(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &BorrowedCompressionDictionary<'_>,
+    ) -> Result<usize> {
+        self.compress_using_prepared_dictionary_internal(
+            src,
+            dst,
+            &dictionary.prepared,
+            dictionary.bytes,
+        )
+    }
+
+    fn compress_using_prepared_dictionary_internal(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
+    ) -> Result<usize> {
         self.reset(ResetDirective::Session)?;
         self.stable_input_not_consumed = 0;
         self.expected_input = None;
-        self.compress_using_cdict(src, dst, &dictionary.prepared)
+        self.compress_using_cdict(src, dst, dictionary, backing)
     }
 
     pub(crate) fn compress_using_cdict(
@@ -10580,8 +10657,15 @@ impl Encoder {
         src: &[u8],
         dst: &mut [u8],
         dictionary: &PreparedCompressionDictionary,
+        backing: &[u8],
     ) -> Result<usize> {
-        self.compress_using_cdict_internal(src, dst, dictionary, FrameParameters::default())
+        self.compress_using_cdict_internal(
+            src,
+            dst,
+            dictionary,
+            backing,
+            FrameParameters::default(),
+        )
     }
 }
 
@@ -11388,7 +11472,7 @@ mod compression_session_tests {
         assert!(fixed.compression_level.is_none());
 
         let mut encoder = Encoder::create_cstream()?;
-        encoder.compress_begin_using_cdict(&shared)?;
+        encoder.compress_begin_using_cdict(&shared, &[])?;
         let state = &encoder.block_state.as_ref().unwrap().match_state;
         assert!(state.dictionary_match_state.is_some());
         let mut params = ContextParameters::from_compression(compression);
@@ -11406,7 +11490,7 @@ mod compression_session_tests {
 
         let src = &bytes[20..300];
         let mut frame = vec![0; compress_bound(src.len())?];
-        let size = encoder.compress_using_cdict(src, &mut frame, &fixed)?;
+        let size = encoder.compress_using_cdict(src, &mut frame, &fixed, &[])?;
         assert_eq!(frame_content_size(&frame[..size])?, Some(src.len() as u64));
         assert!(size < src.len());
         Ok(())
