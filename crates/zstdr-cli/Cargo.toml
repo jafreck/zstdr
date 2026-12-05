@@ -1,0 +1,21 @@
+[package]
+name = "zstdr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Native Rust Zstandard CLI and file streaming utility with zero FFI"
+publish = ["crates-io"]
+
+[features]
+default = ["unsafe-accel"]
+unsafe-accel = ["zstdr/unsafe-accel"]
+
+[[bin]]
+name = "zstd"
+path = "src/main.rs"
+
+[dependencies]
+zstdr = { version = "0.2.0", path = "../zstdr", default-features = false }

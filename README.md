@@ -8,7 +8,7 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 ## Highlights
 
-- **Zero FFI & quarantined `unsafe`:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest — 0 `extern "C"`, 0 C-wrapper/FFI crates (`zstd-sys`, `libc`, `bindgen`, `cc`), and **all 5 main crates** (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`. All pointer/SIMD hot paths are quarantined in the minimal zero-dependency [`crates/zstd-accel`](./crates/zstd-accel) leaf crate (`cargo build --release --no-default-features` omits it for 0 `unsafe` across the entire dependency graph).
+- **Zero FFI & quarantined `unsafe`:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest — 0 `extern "C"`, 0 C-wrapper/FFI crates (`zstd-sys`, `libc`, `bindgen`, `cc`), and **both main crates** (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`. All pointer/SIMD hot paths are quarantined in the minimal zero-dependency [`crates/zstdr-accel`](./crates/zstdr-accel) leaf crate (`cargo build --release --no-default-features` omits it for 0 `unsafe` across the entire dependency graph).
 - **Full Zstandard 1.5.7 codec & CLI:**
   - All match-finding strategies (fast, double-fast, lazy, lazy2, binary-tree lazy2, optimal / ultra parsers)
   - FSE and Huffman entropy coding (including 4-stream and 1-stream layouts) and XXH64 checksums
@@ -23,36 +23,60 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 | Crate | Path | Responsibility |
 |-------|------|----------------|
-| `zstdr-accel` | [`crates/zstd-accel`](./crates/zstd-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
-| `zstdr-core` | [`crates/zstd-core`](./crates/zstd-core) | Shared wire types, error codes, bitstreams, xxHash64, scalar FSE & Huffman codecs, and worker job queues |
-| `zstdr-legacy` | [`crates/zstd-legacy`](./crates/zstd-legacy) | Historical Zstandard frame dispatcher and `v0.5`–`v0.7` decoders |
-| `zstdr-codec` | [`crates/zstd-codec`](./crates/zstd-codec) | Modern frame encoder/decoder, match finders, prepared dictionaries, multithreaded worker coordinator, and ZBUFF adapters |
-| `zstdr-train` | [`crates/zstd-train`](./crates/zstd-train) | In-memory dictionary training (`COVER`, `fastCover`, and `divsufsort`) |
-| `zstdr` | [`crates/zstd`](./crates/zstd) | `zstd` CLI binary, file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
+| `zstdr-accel` | [`crates/zstdr-accel`](./crates/zstdr-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
+| `zstdr` | [`crates/zstdr`](./crates/zstdr) | Unified `#![forbid(unsafe_code)]` Rust library: modern encoder/decoder, streaming, multithreaded compression, prepared dictionaries, legacy (`v0.5`–`v0.7`) readers, dictionary training (`COVER`, `fastCover`, `divsufsort`), and wire/entropy primitives |
+| `zstdr-cli` | [`crates/zstdr-cli`](./crates/zstdr-cli) | `zstd` CLI binary (`#![forbid(unsafe_code)]`), file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
 
 ---
 
 ## Quick Start
 
-After the first crates.io release, install the CLI with `cargo install zstdr --locked`
-(the executable remains `zstd`). For the codec library, run
-`cargo add zstdr-codec --rename zstd-codec` in a consuming project, or add this
-dependency to its manifest:
+### As a Rust library
+
+Add `zstdr` to your project:
+
+```bash
+cargo add zstdr
+```
+
+Or in `Cargo.toml` (add `default-features = false` for 0 `unsafe` across the entire dependency graph):
 
 ```toml
 [dependencies]
-zstd-codec = { package = "zstdr-codec", version = "0.1.0" }
+zstdr = "0.2.0"
 ```
 
-This preserves `use zstd_codec::...`. The `zstdr` package contains CLI/file policy;
-compression APIs live in `zstdr-codec`, not in the unrelated crates.io `zstd` crate.
+```rust
+use zstdr::{compress, compress_bound, decompress, Result};
+
+fn round_trip(input: &[u8]) -> Result<Vec<u8>> {
+    let mut compressed = vec![0; compress_bound(input.len())?];
+    let written = compress(input, &mut compressed, 3)?;
+    let mut restored = vec![0; input.len()];
+    let produced = decompress(&compressed[..written], &mut restored)?;
+    restored.truncate(produced);
+    Ok(restored)
+}
+```
+
+### As a CLI (`zstd`)
+
+Install from crates.io (the executable is named `zstd`):
+
+```bash
+cargo install zstdr-cli --locked
+```
+
+Or download a prebuilt Unix/macOS binary archive from [GitHub Releases](https://github.com/jafreck/zstdr/releases).
+
+### Building from source
 
 ```bash
 # Build all crates and the `zstd` CLI binary
 cargo build --release
 
-# Run the full workspace test suite (734 tests)
-cargo test
+# Run the full workspace test suite
+cargo test --workspace
 
 # Compress and decompress with the native Rust CLI
 ./target/release/zstd -3 input.txt -o input.txt.zst
@@ -95,15 +119,18 @@ force pushes and branch deletion are disabled.
 
 The [release workflow](./.github/workflows/release.yml) is manually dispatched
 from `main` and deploys through the main-only `crates-io` environment. It verifies
-workspace tests and registry-ready packages, publishes missing versions in
-dependency order, then creates a GitHub release `v<workspace version>` with
-generated release notes and all six `.crate` source archives. No long-lived
-publishing token is stored in GitHub.
+workspace tests and registry-ready packages, builds prebuilt Unix/macOS `zstd`
+CLI binaries (`x86_64`/`aarch64` Linux and macOS), publishes missing crate
+versions in dependency order (`zstdr-accel` -> `zstdr` -> `zstdr-cli`), and
+creates a GitHub release `v<workspace version>` with generated release notes,
+`.crate` source archives, prebuilt CLI tarballs, and `SHA256SUMS.txt`. No
+long-lived publishing token is stored in GitHub.
 
-### One-time bootstrap
+### One-time bootstrap (per new crate)
 
-crates.io trusted publishing requires existing crates, so the initial upload
-must use the maintainer's authenticated Cargo account:
+crates.io trusted publishing requires existing crates, so any newly introduced
+crate (such as `zstdr-cli` in `0.2.0`) needs an initial authenticated upload
+from the maintainer's Cargo account:
 
 1. Merge the release setup through a passing pull request and check out clean,
    current `main`. Use current stable Cargo with workspace publishing support.
@@ -111,12 +138,17 @@ must use the maintainer's authenticated Cargo account:
    `python3 tools/release.py publish`. Cargo verifies the packaged builds and
    waits for each dependency to appear in the registry index. The helper skips
    versions already published, so interrupted uploads can be resumed.
-3. In crates.io settings for **each** of `zstdr-accel`, `zstdr-core`,
-   `zstdr-legacy`, `zstdr-codec`, `zstdr-train`, and `zstdr`, add a GitHub trusted
-   publisher with owner **jafreck**, repository **zstdr**, workflow
-   **release.yml**, and environment **crates-io**.
+3. In crates.io settings for **each** of `zstdr-accel`, `zstdr`, and
+   `zstdr-cli`, add a GitHub trusted publisher with owner **jafreck**,
+   repository **zstdr**, workflow **release.yml**, and environment
+   **crates-io**.
 4. Run `gh workflow run release.yml --repo jafreck/zstdr --ref main`. This skips
-   the bootstrapped crate versions and creates the `v0.1.0` GitHub release.
+   already-published crate versions and creates the GitHub release with crate
+   archives and prebuilt CLI binaries.
+
+> *Note:* The `0.1.0` internal crates (`zstdr-core`, `zstdr-legacy`,
+> `zstdr-codec`, `zstdr-train`) were consolidated into `zstdr` starting in
+> `0.2.0` and are no longer published separately.
 
 See the [crates.io trusted publishing documentation](https://crates.io/docs/trusted-publishing).
 The workflow fails explicitly if authentication, packaging, or publishing fails;

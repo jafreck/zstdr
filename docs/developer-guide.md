@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05 (UTC) · **Migration version:** `0.1.0` (Zstandard reference `1.5.7`)
 
-Use a current stable Rust toolchain with Cargo on Unix/macOS. The workspace uses Rust 2021 and does not declare a minimum supported Rust version. There are five local workspace members, no registry runtime dependencies, and no C compiler, native Zstandard library, or build-time configuration required. The `safe-rust-scalar-default` profile describes built-in behavior, not a Cargo feature to enable.
+Use a current stable Rust toolchain with Cargo on Unix/macOS (the `zstdr` library itself is platform-independent; `zstdr-cli` targets Unix/macOS). The workspace uses Rust 2021 and does not declare a minimum supported Rust version. There are three workspace members (`zstdr-accel`, `zstdr`, `zstdr-cli`), no external registry runtime dependencies, and no C compiler, native Zstandard library, or build-time configuration required.
 
 ## Build and test
 
@@ -17,8 +17,8 @@ cargo test --workspace
 Build with `cargo build --release` for performance work; that binary is `target/release/zstd`. Use `cargo doc --workspace --no-deps` for Rust API docs. To focus on library streaming and then CLI frame tests:
 
 ```sh
-cargo test -p zstdr-codec --test e2e_public_streams
-cargo test -p zstdr --test e2e_cli_files --test e2e_modern_frames \
+cargo test -p zstdr --test e2e_public_streams
+cargo test -p zstdr-cli --test e2e_cli_files --test e2e_modern_frames \
   --test e2e_legacy_frames --test e2e_dictionaries --test e2e_worker_frames
 ```
 
@@ -49,10 +49,11 @@ Use `--help` for more options, with the exceptions listed in [known issues](know
 
 ## Development workflow
 
-Registry package names are `zstdr` and `zstdr-*`; source directories, Rust
-library names (`zstd`, `zstd_codec`, etc.), and the `zstd` executable are
-unchanged. See the [release instructions](../README.md#publishing--github-releases)
-for publishing and version updates.
+The workspace consists of three crates: `zstdr-accel` (optional audited unsafe
+hot-path kernels), `zstdr` (the unified `#![forbid(unsafe_code)]` Rust library),
+and `zstdr-cli` (which builds the `zstd` executable). See the
+[release instructions](../README.md#publishing--github-releases) for publishing
+and version updates.
 
 Before committing, run `cargo fmt --all -- --check` and
 `cargo clippy --workspace --all-targets -- -D warnings`. Private helpers used
@@ -61,6 +62,12 @@ upstream compatibility scaffolding has scoped, reasoned lint allowances;
 allocation-sensitive public results and CLI resources are not boxed just to
 satisfy size/style lints.
 
-Keep wire and entropy changes in `zstd-core`, frame behavior in `zstd-codec` or `zstd-legacy`, and filesystem policy in `zstd`. For new frame behavior, use focused tests in the owning crate and include fragmented input, short output, or checked error cases where relevant. Use standard Rust types, checked offsets, and explicit endian conversions. Keep the local path dependency graph acyclic and do not add FFI, C wrappers, external codec dependencies, or unsafe code.
+Keep wire, entropy, frame, legacy, and training changes in `zstdr` (and audited
+hot-path kernels in `zstdr-accel`), and filesystem/CLI policy in `zstdr-cli`.
+For new frame behavior, use focused tests in the owning crate and include
+fragmented input, short output, or checked error cases where relevant. Use
+standard Rust types, checked offsets, and explicit endian conversions. Keep the
+local path dependency graph acyclic and do not add FFI, C wrappers, or external
+codec dependencies.
 
 When comparing wire behavior, use a separately built C reference outside the target build. Verify both C encode → Rust decode and Rust encode → C decode, comparing plaintext and required frame metadata. Keep the reference executable distinct from `target/debug/zstd`; the port never invokes it as a fallback. See the [architecture guide](architecture-guide.md) for module ownership and the [API reference](api-reference.md) for buffer and recovery contracts.

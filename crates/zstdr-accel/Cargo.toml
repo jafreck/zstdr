@@ -1,0 +1,12 @@
+[package]
+name = "zstdr-accel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Minimal audited pointer and SIMD hot-path kernels for zstdr"
+publish = ["crates-io"]
+
+[dependencies]

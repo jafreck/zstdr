@@ -51,8 +51,8 @@ def render(data: dict[str, Any]) -> str:
     audited_files = pol.get("audited_unsafe_files", {})
     audited_kw = pol.get("audited_unsafe_total_keywords", 0)
     safety_desc = (
-        f"native Rust, 0 FFI — all 5 main crates unconditionally `#![forbid(unsafe_code)]`; "
-        f"pointer/SIMD hot paths quarantined in minimal `zstd-accel` leaf crate "
+        f"native Rust, 0 FFI — `zstdr` and `zstdr-cli` unconditionally `#![forbid(unsafe_code)]`; "
+        f"pointer/SIMD hot paths quarantined in minimal `zstdr-accel` leaf crate "
         f"({audited_kw} `unsafe` blocks/fns; omit with `--no-default-features`)"
         if audited_kw
         else "100% safe Rust, **0 `unsafe`**, 0 FFI"
@@ -109,8 +109,8 @@ def render(data: dict[str, Any]) -> str:
     lines.append("|-------------------|-------|:------:|")
     lines.append(
         f"| **Safety & Zero-FFI Policy** | {pol['rs_files_scanned']} `.rs` files ({pol['total_loc']:,} LOC), "
-        f"{pol['manifests_scanned']} `Cargo.toml` manifests · 0 FFI · all 5 main crates `#![forbid(unsafe_code)]` · "
-        f"`unsafe` quarantined in `zstd-accel` | **PASS** (0 violations) |"
+        f"{pol['manifests_scanned']} `Cargo.toml` manifests · 0 FFI · `zstdr` & `zstdr-cli` `#![forbid(unsafe_code)]` · "
+        f"`unsafe` quarantined in `zstdr-accel` | **PASS** (0 violations) |"
     )
     lines.append(
         f"| **`ZSTD_getCParams` Table Parity** | Exact 7-field match across all **{sweep['cparams_exact_matches']:,}** levels (`-131072..=22`) | **PASS** |"
@@ -329,7 +329,7 @@ def render(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("Tracked explicitly per [`docs/known-issues.md`](./known-issues.md):")
     lines.append("")
-    lines.append("- **Pure Native Rust (Zero FFI):** `zstdr` has zero C/FFI dependencies. All five main crates (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`; pointer/SIMD hot-path kernels are quarantined in the minimal zero-dependency `zstd-accel` leaf crate (optional via `default = [\"unsafe-accel\"]`; build with `--no-default-features` for 0 `unsafe` across the entire dependency graph).")
+    lines.append("- **Pure Native Rust (Zero FFI):** `zstdr` has zero C/FFI dependencies. Both main crates (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`; pointer/SIMD hot-path kernels are quarantined in the minimal zero-dependency `zstdr-accel` leaf crate (optional via `default = [\"unsafe-accel\"]`; build with `--no-default-features` for 0 `unsafe` across the entire dependency graph).")
     lines.append("- **External Formats:** Optional gzip/zlib, xz/lzma, and lz4 format wrappers are excluded; only native Zstandard frames (modern + legacy `v0.5`–`v0.7` read-only) are tested.")
     lines.append("- **Accepted-but-No-Op CLI Flags:** `--mmap-dict` / `--no-mmap-dict` are accepted for CLI compatibility; dictionaries are loaded into safe owned Rust buffers.")
     lines.append("- **Default Thread Count:** Absent `-T#` or `ZSTD_NBTHREADS`, `zstdr` uses `clamp(logical_cores / 4, 1, 4)` (use explicit `--single-thread` or `-T#` for reproducible thread counts).")
