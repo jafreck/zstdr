@@ -1,10 +1,11 @@
+use std::sync::OnceLock;
 use zstd_core::{bitstream::ReverseBitReader, bytes::ByteReader, fse, huffman};
 
-use super::{sequence_value, FrameState, SequenceTables};
+use super::{FrameState, SequenceTables, LL_BASE, ML_BASE, OF_BASE};
 use crate::wire::{
-    BlockHeader, BlockType, SequenceAlphabet, SymbolEncoding, LONG_SEQUENCE_COUNT_BASE,
-    MAX_BLOCK_SIZE, MIN_COMPRESSED_BLOCK_SIZE, MIN_LITERALS_FOR_4_STREAMS, REPEAT_OFFSET_COUNT,
-    WILDCOPY_OVERLENGTH,
+    BlockHeader, BlockType, SequenceAlphabet, SymbolEncoding, LL_BITS, LONG_SEQUENCE_COUNT_BASE,
+    MAX_BLOCK_SIZE, MIN_COMPRESSED_BLOCK_SIZE, MIN_LITERALS_FOR_4_STREAMS, ML_BITS,
+    REPEAT_OFFSET_COUNT, WILDCOPY_OVERLENGTH,
 };
 use crate::{CodecError, Result};
 
@@ -323,10 +324,20 @@ fn symbol_encoding(bits: u8) -> SymbolEncoding {
     }
 }
 
-fn allocate_literals_buffer(literals: &mut Vec<u8>, size: usize) -> Result<&mut [u8]> {
-    literals.try_reserve_exact(size.saturating_sub(literals.len()))?;
-    literals.resize(size, 0);
-    Ok(literals)
+const LITERALS_PADDING: usize = 16;
+
+fn allocate_literals_buffer<'a>(
+    literals: &'a mut Vec<u8>,
+    literals_len: &mut usize,
+    size: usize,
+) -> Result<&'a mut [u8]> {
+    let needed = size + LITERALS_PADDING;
+    if literals.len() < needed {
+        literals.try_reserve(needed - literals.len())?;
+        literals.resize(needed, 0);
+    }
+    *literals_len = size;
+    Ok(&mut literals[..size])
 }
 
 fn entropy_error(error: CodecError) -> CodecError {
@@ -374,10 +385,12 @@ pub(super) fn decode_literals_block(
                 return Err(CodecError::DestinationTooSmall);
             }
             if let Some(byte) = repeated {
-                allocate_literals_buffer(&mut frame.literals, size)?.fill(byte);
+                allocate_literals_buffer(&mut frame.literals, &mut frame.literals_len, size)?
+                    .fill(byte);
             } else {
                 let bytes = reader.take(size).map_err(entropy_error)?;
-                allocate_literals_buffer(&mut frame.literals, size)?.copy_from_slice(bytes);
+                allocate_literals_buffer(&mut frame.literals, &mut frame.literals_len, size)?
+                    .copy_from_slice(bytes);
             }
         }
         SymbolEncoding::Compressed | SymbolEncoding::Repeat => {
@@ -433,7 +446,8 @@ pub(super) fn decode_literals_block(
                 return Err(CodecError::DestinationTooSmall);
             }
             // Owned scratch keeps unread literals separate from output in both modes.
-            let literals = allocate_literals_buffer(&mut frame.literals, size)?;
+            let literals =
+                allocate_literals_buffer(&mut frame.literals, &mut frame.literals_len, size)?;
             if let Some(table) = repeated {
                 table
                     .decode_payload(streams, payload, literals)
@@ -455,7 +469,7 @@ pub(super) fn decode_literals_block(
     let staged_start = block_size_max + WILDCOPY_OVERLENGTH;
     let output_limit = (matches!(streaming, StreamingOperation::NotStreaming)
         && !references_input
-        && destination_capacity > staged_start + frame.literals.len() + WILDCOPY_OVERLENGTH)
+        && destination_capacity > staged_start + frame.literals_len + WILDCOPY_OVERLENGTH)
         .then_some(staged_start);
     Ok(LiteralSection {
         consumed,
@@ -477,7 +491,27 @@ impl BlockDecoder {
             MAX_BLOCK_SIZE,
             StreamingOperation::NotStreaming,
         )?;
-        Ok((literals.consumed, &self.frame.literals))
+        Ok((
+            literals.consumed,
+            &self.frame.literals[..self.frame.literals_len],
+        ))
+    }
+}
+
+fn predefined_sequence_table(alphabet: SequenceAlphabet) -> &'static fse::DecodeTable {
+    static LL: OnceLock<fse::DecodeTable> = OnceLock::new();
+    static OF: OnceLock<fse::DecodeTable> = OnceLock::new();
+    static ML: OnceLock<fse::DecodeTable> = OnceLock::new();
+    match alphabet {
+        SequenceAlphabet::LiteralLength => LL.get_or_init(|| {
+            build_fse_table(alphabet, &alphabet.predefined()).expect("predefined LL table")
+        }),
+        SequenceAlphabet::Offset => OF.get_or_init(|| {
+            build_fse_table(alphabet, &alphabet.predefined()).expect("predefined OF table")
+        }),
+        SequenceAlphabet::MatchLength => ML.get_or_init(|| {
+            build_fse_table(alphabet, &alphabet.predefined()).expect("predefined ML table")
+        }),
     }
 }
 
@@ -488,7 +522,7 @@ fn build_sequence_table(
     can_repeat: bool,
 ) -> Result<Option<fse::DecodeTable>> {
     let table = match encoding {
-        SymbolEncoding::Basic => build_fse_table(alphabet, &alphabet.try_predefined()?)?,
+        SymbolEncoding::Basic => predefined_sequence_table(alphabet).clone(),
         SymbolEncoding::Rle => {
             let [symbol] = reader.read_array()?;
             if symbol > alphabet.max_symbol() {
@@ -559,6 +593,20 @@ pub(super) fn decode_sequence_headers(
     Ok((reader.position(), count))
 }
 
+#[inline(always)]
+fn top_bits(win: u64, bits: u32) -> u64 {
+    debug_assert!(bits < 64);
+    (win >> 1) >> (63 - bits)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SeqFseEntry {
+    base: u32,
+    next_state: u16,
+    nb_add_bits: u8,
+    nb_bits: u8,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DecodedSequence {
     literal_length: usize,
@@ -566,74 +614,211 @@ struct DecodedSequence {
     offset: usize,
 }
 
-struct SequenceState<'table, 'src> {
+const LL_TABLE_MAX: usize = 1 << SequenceAlphabet::LiteralLength.max_table_log();
+const OF_TABLE_MAX: usize = 1 << SequenceAlphabet::Offset.max_table_log();
+const ML_TABLE_MAX: usize = 1 << SequenceAlphabet::MatchLength.max_table_log();
+
+struct SequenceState<'src> {
     bits: ReverseBitReader<'src>,
-    literal_length: fse::DecodeState<'table>,
-    offset: fse::DecodeState<'table>,
-    match_length: fse::DecodeState<'table>,
+    ll_entries: [SeqFseEntry; LL_TABLE_MAX],
+    of_entries: [SeqFseEntry; OF_TABLE_MAX],
+    ml_entries: [SeqFseEntry; ML_TABLE_MAX],
+    ll_mask: usize,
+    of_mask: usize,
+    ml_mask: usize,
+    ll_state: usize,
+    of_state: usize,
+    ml_state: usize,
     repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
 }
 
-impl<'table, 'src> SequenceState<'table, 'src> {
+impl<'src> SequenceState<'src> {
     fn new(
-        tables: SequenceTables<&'table fse::DecodeTable>,
+        tables: SequenceTables<&fse::DecodeTable>,
         payload: &'src [u8],
         repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
     ) -> Result<Self> {
         let mut bits = ReverseBitReader::new(payload).map_err(entropy_error)?;
-        let literal_length = tables.literal_length.start(&mut bits)?;
-        let offset = tables.offset.start(&mut bits)?;
-        let match_length = tables.match_length.start(&mut bits)?;
+        let mut ll_entries = [SeqFseEntry::default(); LL_TABLE_MAX];
+        let ll_len =
+            tables
+                .literal_length
+                .fill_mapped(&mut ll_entries, |sym, next_state, nb_bits| {
+                    let idx = usize::from(sym);
+                    let &base = LL_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
+                    let &nb_add_bits = LL_BITS.get(idx).ok_or(CodecError::CorruptionDetected)?;
+                    Ok(SeqFseEntry {
+                        base,
+                        next_state,
+                        nb_add_bits,
+                        nb_bits,
+                    })
+                })?;
+        let mut of_entries = [SeqFseEntry::default(); OF_TABLE_MAX];
+        let of_len = tables
+            .offset
+            .fill_mapped(&mut of_entries, |sym, next_state, nb_bits| {
+                let idx = usize::from(sym);
+                let &base = OF_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
+                Ok(SeqFseEntry {
+                    base,
+                    next_state,
+                    nb_add_bits: sym,
+                    nb_bits,
+                })
+            })?;
+        let mut ml_entries = [SeqFseEntry::default(); ML_TABLE_MAX];
+        let ml_len =
+            tables
+                .match_length
+                .fill_mapped(&mut ml_entries, |sym, next_state, nb_bits| {
+                    let idx = usize::from(sym);
+                    let &base = ML_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
+                    let &nb_add_bits = ML_BITS.get(idx).ok_or(CodecError::CorruptionDetected)?;
+                    Ok(SeqFseEntry {
+                        base,
+                        next_state,
+                        nb_add_bits,
+                        nb_bits,
+                    })
+                })?;
+        let ll_state = bits.read_bits(tables.literal_length.table_log())? as usize;
+        let of_state = bits.read_bits(tables.offset.table_log())? as usize;
+        let ml_state = bits.read_bits(tables.match_length.table_log())? as usize;
+        let ll_mask = (ll_len - 1) & (LL_TABLE_MAX - 1);
+        let of_mask = (of_len - 1) & (OF_TABLE_MAX - 1);
+        let ml_mask = (ml_len - 1) & (ML_TABLE_MAX - 1);
         Ok(Self {
             bits,
-            literal_length,
-            offset,
-            match_length,
+            ll_entries,
+            of_entries,
+            ml_entries,
+            ll_mask,
+            of_mask,
+            ml_mask,
+            ll_state,
+            of_state,
+            ml_state,
             repeat_offsets,
         })
     }
 
-    fn decode(&mut self, last: bool) -> Result<DecodedSequence> {
-        let (ll_base, ll_bits) = sequence_value(
-            SequenceAlphabet::LiteralLength,
-            self.literal_length.symbol(),
-        )?;
-        let (of_base, of_bits) = sequence_value(SequenceAlphabet::Offset, self.offset.symbol())?;
-        let (ml_base, ml_bits) =
-            sequence_value(SequenceAlphabet::MatchLength, self.match_length.symbol())?;
-        // The scalar reader handles the full offset width on both 32- and 64-bit targets.
-        let offset_value = of_base + self.bits.read_bits(of_bits)? as u32;
+    #[inline(always)]
+    fn resolve_offset(&mut self, of_base: u32, of_bits: u8, of_extra: u32, ll_zero: bool) -> usize {
+        let offset_value = of_base + of_extra;
+        let [r0, r1, r2] = self.repeat_offsets;
         let offset = if of_bits > 1 {
-            self.repeat_offsets.rotate_right(1);
-            self.repeat_offsets[0] = offset_value;
+            self.repeat_offsets = [offset_value, r0, r1];
             offset_value
         } else {
-            let index = offset_value as usize + usize::from(ll_base == 0);
-            let offset = if index == REPEAT_OFFSET_COUNT {
-                self.repeat_offsets[0].saturating_sub(1)
-            } else {
-                self.repeat_offsets[index]
-            };
-            self.repeat_offsets[..=index.min(REPEAT_OFFSET_COUNT - 1)].rotate_right(1);
-            self.repeat_offsets[0] = offset;
-            offset
+            let index = offset_value as usize + usize::from(ll_zero);
+            match index {
+                0 => r0,
+                1 => {
+                    self.repeat_offsets = [r1, r0, r2];
+                    r1
+                }
+                2 => {
+                    self.repeat_offsets = [r2, r0, r1];
+                    r2
+                }
+                _ => {
+                    let o = r0.saturating_sub(1);
+                    self.repeat_offsets = [o, r0, r1];
+                    o
+                }
+            }
         };
-        let match_length = ml_base as usize + self.bits.read_bits(ml_bits)? as usize;
-        let literal_length = ll_base as usize + self.bits.read_bits(ll_bits)? as usize;
+        offset as usize
+    }
 
-        if !last {
-            self.literal_length.advance(&mut self.bits)?;
-            self.match_length.advance(&mut self.bits)?;
-            self.offset.advance(&mut self.bits)?;
+    #[inline(always)]
+    fn decode_fast(&mut self) -> DecodedSequence {
+        let ll_e = self.ll_entries[self.ll_state & (LL_TABLE_MAX - 1) & self.ll_mask];
+        let of_e = self.of_entries[self.of_state & (OF_TABLE_MAX - 1) & self.of_mask];
+        let ml_e = self.ml_entries[self.ml_state & (ML_TABLE_MAX - 1) & self.ml_mask];
+
+        let mut win = self.bits.fast_window();
+        let of_add = u32::from(of_e.nb_add_bits);
+        let ml_add = u32::from(ml_e.nb_add_bits);
+        let ll_add = u32::from(ll_e.nb_add_bits);
+
+        let of_extra = top_bits(win, of_add) as u32;
+        win <<= of_add;
+        let mut consumed = of_add;
+        if of_add > 24 {
+            self.bits.advance_consumed(consumed);
+            win = self.bits.fast_window();
+            consumed = 0;
+        }
+        let ml_extra = top_bits(win, ml_add) as usize;
+        win <<= ml_add;
+        let ll_extra = top_bits(win, ll_add) as usize;
+        win <<= ll_add;
+        consumed += ml_add + ll_add;
+
+        let ll_nb = u32::from(ll_e.nb_bits);
+        let ml_nb = u32::from(ml_e.nb_bits);
+        let of_nb = u32::from(of_e.nb_bits);
+        if consumed + ll_nb + ml_nb + of_nb > 57 {
+            self.bits.advance_consumed(consumed);
+            win = self.bits.fast_window();
+            consumed = 0;
+        }
+        self.ll_state = usize::from(ll_e.next_state) + top_bits(win, ll_nb) as usize;
+        win <<= ll_nb;
+        self.ml_state = usize::from(ml_e.next_state) + top_bits(win, ml_nb) as usize;
+        win <<= ml_nb;
+        self.of_state = usize::from(of_e.next_state) + top_bits(win, of_nb) as usize;
+        consumed += ll_nb + ml_nb + of_nb;
+        self.bits.advance_consumed(consumed);
+
+        let offset = self.resolve_offset(of_e.base, of_e.nb_add_bits, of_extra, ll_e.base == 0);
+        DecodedSequence {
+            literal_length: ll_e.base as usize + ll_extra,
+            match_length: ml_e.base as usize + ml_extra,
+            offset,
+        }
+    }
+
+    #[inline(always)]
+    fn decode<const LAST: bool>(&mut self) -> Result<DecodedSequence> {
+        if !LAST && self.bits.can_fast_refill_wide() {
+            return Ok(self.decode_fast());
+        }
+        let ll_e = self.ll_entries[self.ll_state & (LL_TABLE_MAX - 1) & self.ll_mask];
+        let of_e = self.of_entries[self.of_state & (OF_TABLE_MAX - 1) & self.of_mask];
+        let ml_e = self.ml_entries[self.ml_state & (ML_TABLE_MAX - 1) & self.ml_mask];
+
+        self.bits.refill();
+        let of_extra = self.bits.read_bits_fast(of_e.nb_add_bits)? as u32;
+        if of_e.nb_add_bits > 24 {
+            self.bits.refill();
+        }
+        let match_length =
+            ml_e.base as usize + self.bits.read_bits_fast(ml_e.nb_add_bits)? as usize;
+        let literal_length =
+            ll_e.base as usize + self.bits.read_bits_fast(ll_e.nb_add_bits)? as usize;
+        let offset = self.resolve_offset(of_e.base, of_e.nb_add_bits, of_extra, ll_e.base == 0);
+
+        if !LAST {
+            self.bits.refill();
+            self.ll_state =
+                usize::from(ll_e.next_state) + self.bits.read_bits_fast(ll_e.nb_bits)? as usize;
+            self.ml_state =
+                usize::from(ml_e.next_state) + self.bits.read_bits_fast(ml_e.nb_bits)? as usize;
+            self.of_state =
+                usize::from(of_e.next_state) + self.bits.read_bits_fast(of_e.nb_bits)? as usize;
         }
 
         Ok(DecodedSequence {
             literal_length,
             match_length,
-            offset: offset as usize,
+            offset,
         })
     }
 
+    #[inline(always)]
     fn check_end(&self) -> Result<()> {
         if self.bits.remaining_bits() != 0 {
             return Err(CodecError::CorruptionDetected);
@@ -642,7 +827,7 @@ impl<'table, 'src> SequenceState<'table, 'src> {
     }
 }
 
-fn copy_match(
+fn copy_match_cross_boundary(
     output: &mut BlockOutput<'_>,
     mut start: usize,
     end: usize,
@@ -650,6 +835,28 @@ fn copy_match(
 ) -> Result<()> {
     if offset == 0 {
         return Err(CodecError::CorruptionDetected);
+    }
+
+    // Fast path for cross-block matches wholly inside `output.prefix` (common in multi-block frames).
+    let match_len = end - start;
+    if offset <= start + output.prefix.len() {
+        let prefix_distance = offset - start;
+        if prefix_distance >= match_len {
+            let from = output.prefix.len() - prefix_distance;
+            let dst = &mut *output.destination;
+            if match_len <= 8 && start + 8 <= dst.len() && from + 8 <= output.prefix.len() {
+                let word: [u8; 8] = output.prefix[from..from + 8].try_into().unwrap();
+                dst[start..start + 8].copy_from_slice(&word);
+                return Ok(());
+            }
+            if match_len <= 16 && start + 16 <= dst.len() && from + 16 <= output.prefix.len() {
+                let chunk: [u8; 16] = output.prefix[from..from + 16].try_into().unwrap();
+                dst[start..start + 16].copy_from_slice(&chunk);
+                return Ok(());
+            }
+            dst[start..end].copy_from_slice(&output.prefix[from..from + match_len]);
+            return Ok(());
+        }
     }
 
     // History is logically external | prefix | bytes already written to destination.
@@ -687,26 +894,182 @@ fn copy_match(
     Ok(())
 }
 
+#[inline(always)]
+fn copy_match_fast(
+    output: &mut BlockOutput<'_>,
+    start: usize,
+    end: usize,
+    offset: usize,
+) -> Result<()> {
+    if offset == 0 || offset > start {
+        return copy_match_cross_boundary(output, start, end, offset);
+    }
+    let dst = &mut *output.destination;
+    let dst_len = dst.len();
+    let match_len = end - start;
+    let from = start - offset;
+
+    if offset >= 8 {
+        if match_len <= 8 && start + 8 <= dst_len {
+            let word: [u8; 8] = dst[from..from + 8].try_into().unwrap();
+            dst[start..start + 8].copy_from_slice(&word);
+            return Ok(());
+        }
+        if offset >= 16 && match_len <= 16 && start + 16 <= dst_len {
+            let chunk: [u8; 16] = dst[from..from + 16].try_into().unwrap();
+            dst[start..start + 16].copy_from_slice(&chunk);
+            return Ok(());
+        }
+        if end + 8 <= dst_len {
+            let mut s = from;
+            let mut d = start;
+            while d < end {
+                let word: [u8; 8] = dst[s..s + 8].try_into().unwrap();
+                dst[d..d + 8].copy_from_slice(&word);
+                s += 8;
+                d += 8;
+            }
+            return Ok(());
+        }
+        if offset >= match_len {
+            dst.copy_within(from..from + match_len, start);
+        } else {
+            dst.copy_within(from..from + offset, start);
+            let mut written = start + offset;
+            while written < end {
+                let chunk = (written - start).min(end - written);
+                dst.copy_within(start..start + chunk, written);
+                written += chunk;
+            }
+        }
+        return Ok(());
+    }
+
+    if offset == 1 {
+        let byte = dst[from];
+        if match_len <= 8 && start + 8 <= dst_len {
+            dst[start..start + 8].copy_from_slice(&[byte; 8]);
+        } else {
+            dst[start..end].fill(byte);
+        }
+        return Ok(());
+    }
+
+    // 2 <= offset < 8: build an 8-byte repeating pattern and stamp it.
+    if end + 8 <= dst_len {
+        let mut pat = [0u8; 8];
+        pat[..offset].copy_from_slice(&dst[from..from + offset]);
+        for i in offset..8 {
+            pat[i] = pat[i - offset];
+        }
+        let step = match offset {
+            2 | 4 => 8,
+            3 => 6,
+            _ => offset,
+        };
+        let mut d = start;
+        while d < end {
+            dst[d..d + 8].copy_from_slice(&pat);
+            d += step;
+        }
+        return Ok(());
+    }
+
+    let len = offset.min(match_len);
+    dst.copy_within(from..from + len, start);
+    let mut written = start + len;
+    while written < end {
+        let chunk = (written - start).min(end - written);
+        dst.copy_within(start..start + chunk, written);
+        written += chunk;
+    }
+    Ok(())
+}
+
+#[inline(always)]
 fn execute_sequence(
     output: &mut BlockOutput<'_>,
     position: &mut usize,
-    literals: &mut &[u8],
+    literals: &[u8],
+    lit_pos: &mut usize,
+    lit_limit: usize,
     sequence: DecodedSequence,
 ) -> Result<()> {
     let start = *position;
+    let lit_len = sequence.literal_length;
+    let match_len = sequence.match_length;
+    let lp = *lit_pos;
+    let dst = &mut *output.destination;
+    let dst_len = dst.len();
+
+    // Super-fast branch-light path (~85%+ of sequences): small literals (<=16) and
+    // match_len <= 16, well away from buffer end.
+    if (lit_len <= 16) & (match_len <= 16) & (start + 32 <= dst_len) & (lp + lit_len <= lit_limit) {
+        let literal_end = start + lit_len;
+        let match_end = literal_end + match_len;
+        if lp + 16 <= literals.len() {
+            let chunk: [u8; 16] = literals[lp..lp + 16].try_into().unwrap();
+            dst[start..start + 16].copy_from_slice(&chunk);
+        } else {
+            dst[start..literal_end].copy_from_slice(&literals[lp..lp + lit_len]);
+        }
+        *lit_pos = lp + lit_len;
+        let offset = sequence.offset;
+        if (offset >= 16) & (offset <= literal_end) {
+            let from = literal_end - offset;
+            let chunk: [u8; 16] = dst[from..from + 16].try_into().unwrap();
+            dst[literal_end..literal_end + 16].copy_from_slice(&chunk);
+            *position = match_end;
+            return Ok(());
+        }
+        if offset > literal_end {
+            let prefix_distance = offset - literal_end;
+            let prefix = output.prefix;
+            if prefix_distance <= prefix.len() && prefix_distance >= 16 {
+                let from = prefix.len() - prefix_distance;
+                let chunk: [u8; 16] = prefix[from..from + 16].try_into().unwrap();
+                dst[literal_end..literal_end + 16].copy_from_slice(&chunk);
+                *position = match_end;
+                return Ok(());
+            }
+        } else if offset >= 8 {
+            let from = literal_end - offset;
+            let w0: [u8; 8] = dst[from..from + 8].try_into().unwrap();
+            dst[literal_end..literal_end + 8].copy_from_slice(&w0);
+            if match_len > 8 {
+                let w1: [u8; 8] = dst[from + 8..from + 16].try_into().unwrap();
+                dst[literal_end + 8..literal_end + 16].copy_from_slice(&w1);
+            }
+            *position = match_end;
+            return Ok(());
+        }
+        copy_match_fast(output, literal_end, match_end, offset)?;
+        *position = match_end;
+        return Ok(());
+    }
+
     let literal_end = start
-        .checked_add(sequence.literal_length)
+        .checked_add(lit_len)
         .ok_or(CodecError::DestinationTooSmall)?;
     let match_end = literal_end
-        .checked_add(sequence.match_length)
-        .filter(|&end| end <= output.destination.len())
+        .checked_add(match_len)
+        .filter(|&end| end <= dst_len)
         .ok_or(CodecError::DestinationTooSmall)?;
-    let (to_copy, remaining) = literals
-        .split_at_checked(sequence.literal_length)
+    let next_lit = lp
+        .checked_add(lit_len)
+        .filter(|&end| end <= lit_limit)
         .ok_or(CodecError::CorruptionDetected)?;
-    output.destination[start..literal_end].copy_from_slice(to_copy);
-    *literals = remaining;
-    copy_match(output, literal_end, match_end, sequence.offset)?;
+
+    if lit_len != 0 {
+        if lit_len <= 16 && start + 16 <= dst_len && lp + 16 <= literals.len() {
+            let chunk: [u8; 16] = literals[lp..lp + 16].try_into().unwrap();
+            dst[start..start + 16].copy_from_slice(&chunk);
+        } else {
+            dst[start..literal_end].copy_from_slice(&literals[lp..next_lit]);
+        }
+        *lit_pos = next_lit;
+    }
+    copy_match_fast(output, literal_end, match_end, sequence.offset)?;
     *position = match_end;
     Ok(())
 }
@@ -717,50 +1080,106 @@ fn decompress_sequences_impl<const QUEUED: bool>(
     src: &[u8],
     count: usize,
 ) -> Result<usize> {
-    let mut literals = frame.literals.as_slice();
-    let mut position = 0;
+    let literals = frame.literals.as_slice();
+    let lit_limit = frame.literals_len;
+    let mut lit_pos = 0usize;
+    let mut position = 0usize;
     if count != 0 {
         let tables = frame
             .entropy
             .sequence_tables()
             .ok_or(CodecError::CorruptionDetected)?;
         let mut state = SequenceState::new(tables, src, frame.entropy.repeat_offsets)?;
-        let mut emit =
-            |sequence| execute_sequence(&mut output, &mut position, &mut literals, sequence);
         if QUEUED {
             // The long loop retains the reference's decode-ahead ordering without CPU prefetches.
             let mut queue = [DecodedSequence::default(); STORED_SEQS];
             let ahead = count.min(ADVANCED_SEQS);
             for (index, slot) in queue[..ahead].iter_mut().enumerate() {
-                *slot = state.decode(index + 1 == count)?;
+                *slot = if index + 1 == count {
+                    state.decode::<true>()?
+                } else {
+                    state.decode::<false>()?
+                };
             }
             for index in ahead..count {
-                let next = state.decode(index + 1 == count)?;
+                let next = if index + 1 == count {
+                    state.decode::<true>()?
+                } else {
+                    state.decode::<false>()?
+                };
                 let slot = &mut queue[index & STORED_SEQS_MASK];
-                emit(*slot)?;
+                execute_sequence(
+                    &mut output,
+                    &mut position,
+                    literals,
+                    &mut lit_pos,
+                    lit_limit,
+                    *slot,
+                )?;
                 *slot = next;
             }
             state.check_end()?;
             for index in count - ahead..count {
-                emit(queue[index & STORED_SEQS_MASK])?;
+                execute_sequence(
+                    &mut output,
+                    &mut position,
+                    literals,
+                    &mut lit_pos,
+                    lit_limit,
+                    queue[index & STORED_SEQS_MASK],
+                )?;
             }
         } else {
-            for index in 0..count {
-                emit(state.decode(index + 1 == count)?)?;
+            let mut idx = 0usize;
+            let last_idx = count - 1;
+            // Tight fast loop while 16+ bytes remain in the bit stream (no Result on decode).
+            while idx < last_idx && state.bits.can_fast_refill_wide() {
+                let seq = state.decode_fast();
+                execute_sequence(
+                    &mut output,
+                    &mut position,
+                    literals,
+                    &mut lit_pos,
+                    lit_limit,
+                    seq,
+                )?;
+                idx += 1;
             }
+            while idx < last_idx {
+                let seq = state.decode::<false>()?;
+                execute_sequence(
+                    &mut output,
+                    &mut position,
+                    literals,
+                    &mut lit_pos,
+                    lit_limit,
+                    seq,
+                )?;
+                idx += 1;
+            }
+            let last_seq = state.decode::<true>()?;
+            execute_sequence(
+                &mut output,
+                &mut position,
+                literals,
+                &mut lit_pos,
+                lit_limit,
+                last_seq,
+            )?;
             state.check_end()?;
         }
         frame.entropy.repeat_offsets = state.repeat_offsets;
     }
 
+    let remaining_lits = &literals[lit_pos..lit_limit];
     let end = position
-        .checked_add(literals.len())
+        .checked_add(remaining_lits.len())
         .ok_or(CodecError::DestinationTooSmall)?;
     output
         .destination
         .get_mut(position..end)
         .ok_or(CodecError::DestinationTooSmall)?
-        .copy_from_slice(literals);
+        .copy_from_slice(remaining_lits);
     Ok(end)
 }
 
@@ -1069,7 +1488,10 @@ mod tests {
     #[test]
     fn offset_info_scales_table_cells_and_ignores_an_absent_table_for_no_sequences() {
         assert_eq!(get_offset_info(None, 0), Ok(OffsetInfo::default()));
-        assert_eq!(get_offset_info(None, 1), Err(CodecError::CorruptionDetected));
+        assert_eq!(
+            get_offset_info(None, 1),
+            Err(CodecError::CorruptionDetected)
+        );
         assert_eq!(
             get_offset_info(Some(&fse::DecodeTable::rle(23)), 1),
             Ok(OffsetInfo {

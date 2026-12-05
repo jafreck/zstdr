@@ -677,19 +677,21 @@ pub struct EncodeState<'table> {
 }
 
 impl EncodeState<'_> {
+    #[inline(always)]
     pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
         let (transform, states) = self
             .table
             .symbol_data(symbol)
             .ok_or(CodecError::ParameterOutOfBounds)?;
         let width = ((self.value + transform.delta_nb_bits) >> 16) as u8;
-        bits.write_bits(u64::from(self.value), width)?;
+        bits.write_bits_fast(u64::from(self.value), width)?;
         self.value = transform.next_state(states, self.value, width);
         Ok(())
     }
 
+    #[inline(always)]
     pub fn flush(self, bits: &mut BitWriter<'_>) -> Result<()> {
-        bits.write_bits(u64::from(self.value), self.table.table_log)
+        bits.write_bits_fast(u64::from(self.value), self.table.table_log)
     }
 }
 
@@ -794,18 +796,48 @@ impl DecodeTable {
         }
     }
 
-    fn entry(&self, state: usize) -> DecodeEntry {
-        let entries = match &self.entries {
-            DecodeTableEntries::Rle(entry) => std::slice::from_ref(entry),
-            DecodeTableEntries::Normalized(entries) => entries.as_slice(),
-        };
-        entries[state]
+    #[inline(always)]
+    pub fn table_log(&self) -> u8 {
+        self.table_log
     }
 
+    /// Maps each table cell `(symbol, new_state, nb_bits)` into `out`, returning the count filled.
+    pub fn fill_mapped<T>(
+        &self,
+        out: &mut [T],
+        mut f: impl FnMut(u8, u16, u8) -> Result<T>,
+    ) -> Result<usize> {
+        let entries = self.entries_slice();
+        if entries.len() > out.len() {
+            return Err(CodecError::TableLogTooLarge);
+        }
+        for (slot, entry) in out.iter_mut().zip(entries.iter()) {
+            *slot = f(entry.symbol, entry.new_state, entry.nb_bits)?;
+        }
+        Ok(entries.len())
+    }
+
+    #[inline(always)]
+    fn entries_slice(&self) -> &[DecodeEntry] {
+        match &self.entries {
+            DecodeTableEntries::Rle(entry) => std::slice::from_ref(entry),
+            DecodeTableEntries::Normalized(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn entry(&self, state: usize) -> DecodeEntry {
+        self.entries_slice()[state]
+    }
+
+    #[inline(always)]
     pub fn start(&self, bits: &mut ReverseBitReader<'_>) -> Result<DecodeState<'_>> {
+        let entries = self.entries_slice();
+        let state = bits.read_bits(self.table_log)? as usize;
         Ok(DecodeState {
-            table: self,
-            state: bits.read_bits(self.table_log)? as usize,
+            entries,
+            mask: entries.len() - 1,
+            state,
         })
     }
 
@@ -861,24 +893,28 @@ impl DecodeTable {
 
 #[derive(Debug)]
 pub struct DecodeState<'table> {
-    table: &'table DecodeTable,
+    entries: &'table [DecodeEntry],
+    mask: usize,
     state: usize,
 }
 
 impl DecodeState<'_> {
     /// Inspection does not advance the state or consume any extra value bits.
+    #[inline(always)]
     pub fn symbol(&self) -> u8 {
-        self.table.entry(self.state).symbol
+        self.entries[self.state & self.mask].symbol
     }
 
+    #[inline(always)]
     pub fn advance(&mut self, bits: &mut ReverseBitReader<'_>) -> Result<()> {
-        let entry = self.table.entry(self.state);
-        let low_bits = bits.read_bits(entry.nb_bits)? as usize;
+        let entry = self.entries[self.state & self.mask];
+        let low_bits = bits.read_bits_fast(entry.nb_bits)? as usize;
         self.state = usize::from(entry.new_state) + low_bits;
         Ok(())
     }
 
     /// Test the terminal state independently of the bit reader.
+    #[inline(always)]
     pub fn is_finished(&self) -> bool {
         self.state == 0
     }

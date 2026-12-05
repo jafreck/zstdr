@@ -67,7 +67,7 @@ const _: () = {
     assert!(MAX_SEQUENCE_FSE_LOG >= OFFSET_FSE_LOG);
 };
 
-const LL_BITS: [u8; MAX_LITERAL_LENGTH_SYMBOL as usize + 1] = [
+pub const LL_BITS: [u8; MAX_LITERAL_LENGTH_SYMBOL as usize + 1] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
     12, 13, 14, 15, 16,
 ];
@@ -77,7 +77,7 @@ const LL_DEFAULT_NORM: [i16; MAX_LITERAL_LENGTH_SYMBOL as usize + 1] = [
 ];
 const LL_DEFAULT_NORM_LOG: u8 = 6;
 
-const ML_BITS: [u8; MAX_MATCH_LENGTH_SYMBOL as usize + 1] = [
+pub const ML_BITS: [u8; MAX_MATCH_LENGTH_SYMBOL as usize + 1] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 ];
