@@ -3,11 +3,15 @@ name = "zstd"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = ["unsafe-accel"]
+unsafe-accel = ["zstd-codec/unsafe-accel"]
+
 [[bin]]
 name = "zstd"
 path = "src/main.rs"
 
 [dependencies]
-zstd-codec = { path = "../zstd-codec" }
+zstd-codec = { path = "../zstd-codec", default-features = false }
 zstd-core = { path = "../zstd-core" }
 zstd-train = { path = "../zstd-train" }

@@ -473,6 +473,7 @@ struct SymbolTransform {
 }
 
 impl SymbolTransform {
+    #[inline(always)]
     fn next_state(self, states: &[u16], value: u32, width: u8) -> u32 {
         let index = (value >> width) as i32 + self.delta_find_state;
         u32::from(states[index as usize])
@@ -614,21 +615,56 @@ impl EncodeTable {
     }
 
     /// The last symbol in decoding order seeds the state without emitting bits.
+    #[inline(always)]
     pub fn start(&self, last_symbol: u8) -> Result<EncodeState<'_>> {
-        let (transform, states) = self
-            .symbol_data(last_symbol)
-            .ok_or(CodecError::ParameterOutOfBounds)?;
-        Ok(EncodeState {
-            table: self,
-            value: u32::from(states[usize::from(transform.first_state_index)]),
-        })
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol != last_symbol {
+                    return Err(CodecError::ParameterOutOfBounds);
+                }
+                Ok(EncodeState {
+                    states: &[],
+                    transforms: &[],
+                    rle_symbol: Some(*rle_symbol),
+                    table_log: 0,
+                    value: 0,
+                })
+            }
+            EncodeTableStorage::Normalized { states, transforms } => {
+                let transform = transforms
+                    .get(usize::from(last_symbol))
+                    .copied()
+                    .flatten()
+                    .ok_or(CodecError::ParameterOutOfBounds)?;
+                Ok(EncodeState {
+                    states: states.as_slice(),
+                    transforms: transforms.as_slice(),
+                    rle_symbol: None,
+                    table_log: self.table_log,
+                    value: u32::from(states[usize::from(transform.first_state_index)]),
+                })
+            }
+        }
     }
 
     /// Begin a state without seeding it with a symbol.
+    #[inline(always)]
     pub fn start_unseeded(&self) -> EncodeState<'_> {
-        EncodeState {
-            table: self,
-            value: 1 << self.table_log,
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => EncodeState {
+                states: &[],
+                transforms: &[],
+                rle_symbol: Some(*rle_symbol),
+                table_log: 0,
+                value: 1,
+            },
+            EncodeTableStorage::Normalized { states, transforms } => EncodeState {
+                states: states.as_slice(),
+                transforms: transforms.as_slice(),
+                rle_symbol: None,
+                table_log: self.table_log,
+                value: 1 << self.table_log,
+            },
         }
     }
 
@@ -672,26 +708,50 @@ impl EncodeTable {
 
 #[derive(Debug)]
 pub struct EncodeState<'table> {
-    table: &'table EncodeTable,
+    states: &'table [u16],
+    transforms: &'table [Option<SymbolTransform>],
+    rle_symbol: Option<u8>,
+    table_log: u8,
     value: u32,
 }
 
 impl EncodeState<'_> {
+    /// Transitions the FSE state and returns `(bits_value, bit_width)` to emit.
     #[inline(always)]
-    pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
-        let (transform, states) = self
-            .table
-            .symbol_data(symbol)
+    pub fn step_bits(&mut self, symbol: u8) -> Result<(u64, u8)> {
+        if let Some(rle) = self.rle_symbol {
+            if rle != symbol {
+                return Err(CodecError::ParameterOutOfBounds);
+            }
+            self.value = 0;
+            return Ok((0, 0));
+        }
+        let transform = self
+            .transforms
+            .get(usize::from(symbol))
+            .copied()
+            .flatten()
             .ok_or(CodecError::ParameterOutOfBounds)?;
         let width = ((self.value + transform.delta_nb_bits) >> 16) as u8;
-        bits.write_bits_fast(u64::from(self.value), width)?;
-        self.value = transform.next_state(states, self.value, width);
-        Ok(())
+        let out = u64::from(self.value);
+        self.value = transform.next_state(self.states, self.value, width);
+        Ok((out, width))
+    }
+
+    #[inline(always)]
+    pub fn flush_bits(self) -> (u64, u8) {
+        (u64::from(self.value), self.table_log)
+    }
+
+    #[inline(always)]
+    pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
+        let (out, width) = self.step_bits(symbol)?;
+        bits.write_bits_fast(out, width)
     }
 
     #[inline(always)]
     pub fn flush(self, bits: &mut BitWriter<'_>) -> Result<()> {
-        bits.write_bits_fast(u64::from(self.value), self.table.table_log)
+        bits.write_bits_fast(u64::from(self.value), self.table_log)
     }
 }
 

@@ -11,6 +11,8 @@ use super::{
     Result, SequenceStore, TableFillPurpose, Window, HASH_READ_SIZE, REPCODE1_TO_OFFBASE,
     SEARCH_STRENGTH, SHORT_CACHE_TAG_BITS,
 };
+#[cfg(feature = "unsafe-accel")]
+use super::{count_ptr, hash_ptr, read_u32_le, read_u64_le};
 
 #[derive(Clone, Copy)]
 struct Segment<'a> {
@@ -288,6 +290,218 @@ fn prefix_rep(prefix: Segment<'_>, ip: usize, offset: usize) -> Option<Candidate
     prefix_match(prefix, ip.checked_sub(offset)?, ip, 4)
 }
 
+#[cfg(feature = "unsafe-accel")]
+fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
+    state: &mut MatchState,
+    store: &mut SequenceStore,
+    reps: &mut Repcodes,
+    source: Range<u32>,
+) -> Result<usize> {
+    let prefix = Segment::for_block(&state.window, &source)?;
+    let parameters = state.parameters;
+    let hlog = parameters.hash_log;
+    let clog = parameters.chain_log;
+    if state.hash_table.len() < (1usize << hlog) || state.chain_table.len() < (1usize << clog) {
+        return Err(CodecError::WorkspaceTooSmall);
+    }
+    let lowest = state.get_lowest_prefix_index(source.end, parameters.window_log) as usize;
+    let history_start = lowest.max(prefix.start);
+    let prefix_start = prefix.start;
+    let prefix_end = prefix.end();
+    let mut anchor = source.start as usize;
+    let mut ip = anchor + usize::from(anchor == lowest);
+    let limit = prefix_end.saturating_sub(HASH_READ_SIZE);
+    let max_rep = ip - state.get_lowest_prefix_index(ip as u32, parameters.window_log) as usize;
+    let mut offsets = [reps[0] as usize, reps[1] as usize];
+    let saved = offsets.map(|offset| if offset > max_rep { offset } else { 0 });
+    for (offset, saved_offset) in offsets.iter_mut().zip(saved) {
+        if saved_offset != 0 {
+            *offset = 0;
+        }
+    }
+
+    const STEP_INCREMENT: usize = 1 << SEARCH_STRENGTH;
+    let bytes = prefix.bytes;
+    let base = bytes.as_ptr();
+    let end_ptr = unsafe { base.add(bytes.len()) };
+    let long_ptr = state.hash_table.as_mut_ptr();
+    let short_ptr = state.chain_table.as_mut_ptr();
+
+    // SAFETY:
+    // - `prefix_start <= anchor <= ip < limit = prefix_end - HASH_READ_SIZE` (HASH_READ_SIZE == 8),
+    //   so any 4- or 8-byte read at `index - prefix_start` for `index in history_start..=limit`
+    //   is strictly within `bytes`.
+    // - `hash_ptr` shifts right by `64 - log` (or `32 - log`), so indices into `long_ptr`
+    //   and `short_ptr` are strictly `< 1 << hlog <= hash_table.len()` and `< 1 << clog <= chain_table.len()`.
+    unsafe {
+        'search: while ip < limit {
+            let mut step = 1usize;
+            let mut next_step = ip + STEP_INCREMENT;
+            let mut next = ip + step;
+            let mut long_hash = hash_ptr::<8>(base.add(ip - prefix_start), hlog);
+            let mut long_index = *long_ptr.add(long_hash) as usize;
+
+            let (current, position, length, offbase) = loop {
+                let ip_ptr = base.add(ip - prefix_start);
+                let short_hash = hash_ptr::<MLS>(ip_ptr, clog);
+                let short_index = *short_ptr.add(short_hash) as usize;
+                *long_ptr.add(long_hash) = ip as u32;
+                *short_ptr.add(short_hash) = ip as u32;
+
+                // Rep1 check at ip + 1
+                let rep_off = offsets[0];
+                if rep_off != 0 {
+                    let ip1 = ip + 1;
+                    if let Some(rep_idx) = ip1.checked_sub(rep_off) {
+                        if rep_idx >= prefix_start && rep_idx < ip1 {
+                            let p1 = base.add(ip1 - prefix_start);
+                            let pr = base.add(rep_idx - prefix_start);
+                            if read_u32_le(p1) == read_u32_le(pr) {
+                                let len = 4 + count_ptr(p1.add(4), pr.add(4), end_ptr);
+                                break (ip, ip1, len, REPCODE1_TO_OFFBASE);
+                            }
+                        }
+                    }
+                }
+
+                let next_ptr = base.add(next - prefix_start);
+                let next_hash = hash_ptr::<8>(next_ptr, hlog);
+                let (match_idx, match_pos, match_len) = if long_index >= history_start
+                    && long_index < ip
+                    && read_u64_le(base.add(long_index - prefix_start)) == read_u64_le(ip_ptr)
+                {
+                    let len = 8 + count_ptr(
+                        ip_ptr.add(8),
+                        base.add(long_index - prefix_start + 8),
+                        end_ptr,
+                    );
+                    (long_index, ip, len)
+                } else {
+                    let next_index = *long_ptr.add(next_hash) as usize;
+                    if short_index >= history_start
+                        && short_index < ip
+                        && read_u32_le(base.add(short_index - prefix_start)) == read_u32_le(ip_ptr)
+                    {
+                        let slen = 4 + count_ptr(
+                            ip_ptr.add(4),
+                            base.add(short_index - prefix_start + 4),
+                            end_ptr,
+                        );
+                        if next_index > lowest
+                            && next_index >= history_start
+                            && next_index < next
+                            && read_u64_le(base.add(next_index - prefix_start))
+                                == read_u64_le(next_ptr)
+                        {
+                            let llen = 8 + count_ptr(
+                                next_ptr.add(8),
+                                base.add(next_index - prefix_start + 8),
+                                end_ptr,
+                            );
+                            if llen > slen {
+                                (next_index, next, llen)
+                            } else {
+                                (short_index, ip, slen)
+                            }
+                        } else {
+                            (short_index, ip, slen)
+                        }
+                    } else {
+                        if next >= next_step {
+                            step += 1;
+                            next_step += STEP_INCREMENT;
+                        }
+                        ip = next;
+                        next += step;
+                        if next > limit {
+                            break 'search;
+                        }
+                        long_hash = next_hash;
+                        long_index = next_index;
+                        continue;
+                    }
+                };
+
+                // Catch up backwards within `bytes`
+                let mut pos = match_pos;
+                let mut m_idx = match_idx;
+                let mut len = match_len;
+                while pos > anchor
+                    && m_idx > history_start
+                    && *base.add(pos - 1 - prefix_start) == *base.add(m_idx - 1 - prefix_start)
+                {
+                    pos -= 1;
+                    m_idx -= 1;
+                    len += 1;
+                }
+                let distance = match_pos - match_idx;
+                offsets = [distance, offsets[0]];
+                if step < 4 {
+                    *long_ptr.add(next_hash) = next as u32;
+                }
+                break (ip, pos, len, offset_to_offbase(distance as u32));
+            };
+
+            store.store_seq(
+                &bytes[anchor - prefix_start..position - prefix_start],
+                offbase,
+                length,
+            )?;
+            ip = position + length;
+            anchor = ip;
+            if ip <= limit {
+                // Complement tables at current + 2, ip - 2 (long), ip - 1 (short)
+                let p_c2 = base.add(current + 2 - prefix_start);
+                *long_ptr.add(hash_ptr::<8>(p_c2, hlog)) = (current + 2) as u32;
+                *short_ptr.add(hash_ptr::<MLS>(p_c2, clog)) = (current + 2) as u32;
+                *long_ptr.add(hash_ptr::<8>(base.add(ip - 2 - prefix_start), hlog)) =
+                    (ip - 2) as u32;
+                *short_ptr.add(hash_ptr::<MLS>(base.add(ip - 1 - prefix_start), clog)) =
+                    (ip - 1) as u32;
+
+                while ip <= limit {
+                    let rep2 = offsets[1];
+                    if rep2 == 0 {
+                        break;
+                    }
+                    let Some(rep_idx) = ip.checked_sub(rep2) else {
+                        break;
+                    };
+                    if rep_idx < prefix_start || rep_idx >= ip {
+                        break;
+                    }
+                    let p_ip = base.add(ip - prefix_start);
+                    let p_rep = base.add(rep_idx - prefix_start);
+                    if read_u32_le(p_ip) != read_u32_le(p_rep) {
+                        break;
+                    }
+                    let len = 4 + count_ptr(p_ip.add(4), p_rep.add(4), end_ptr);
+                    offsets.swap(0, 1);
+                    *long_ptr.add(hash_ptr::<8>(p_ip, hlog)) = ip as u32;
+                    *short_ptr.add(hash_ptr::<MLS>(p_ip, clog)) = ip as u32;
+                    store.store_seq(&[], REPCODE1_TO_OFFBASE, len)?;
+                    ip += len;
+                    anchor = ip;
+                }
+            }
+        }
+    }
+
+    let saved_second = if saved[0] != 0 && offsets[0] != 0 {
+        saved[0]
+    } else {
+        saved[1]
+    };
+    for (rep, (offset, saved)) in reps
+        .iter_mut()
+        .zip(offsets.into_iter().zip([saved[0], saved_second]))
+    {
+        *rep = if offset == 0 { saved } else { offset } as u32;
+    }
+    Ok(prefix_end - anchor)
+}
+
+#[cfg(not(feature = "unsafe-accel"))]
 fn compress_block_double_fast_no_dict_generic<const MLS: u32>(
     state: &mut MatchState,
     store: &mut SequenceStore,

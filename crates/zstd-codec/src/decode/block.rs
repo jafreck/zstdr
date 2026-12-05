@@ -25,6 +25,34 @@ pub(super) struct BlockOutput<'a> {
     pub(super) external: &'a [u8],
     pub(super) prefix: &'a [u8],
     pub(super) destination: &'a mut [u8],
+    pub(super) write_offset: usize,
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SeqFseEntry {
+    base: u32,
+    next_state: u16,
+    nb_add_bits: u8,
+    nb_bits: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct SeqFseCache {
+    ll: Vec<SeqFseEntry>,
+    of: Vec<SeqFseEntry>,
+    ml: Vec<SeqFseEntry>,
+    ll_valid: bool,
+    of_valid: bool,
+    ml_valid: bool,
+}
+
+impl SeqFseCache {
+    pub(super) fn invalidate(&mut self) {
+        self.ll_valid = false;
+        self.of_valid = false;
+        self.ml_valid = false;
+    }
 }
 
 pub(super) struct LiteralSection {
@@ -49,7 +77,14 @@ fn total_history_size(output: &BlockOutput<'_>, block_size_max: usize) -> usize 
         .external
         .len()
         .saturating_add(output.prefix.len())
-        .saturating_add(output.destination.len().min(block_size_max))
+        .saturating_add(output.write_offset)
+        .saturating_add(
+            output
+                .destination
+                .len()
+                .saturating_sub(output.write_offset)
+                .min(block_size_max),
+        )
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -119,13 +154,8 @@ pub(super) fn decompress_block_internal(
         return Err(CodecError::WrongSourceSize);
     }
 
-    let literals = (decoders.decode_literals)(
-        frame,
-        src,
-        output.destination.len(),
-        block_size_max,
-        streaming,
-    )?;
+    let dest_cap = output.destination.len().saturating_sub(output.write_offset);
+    let literals = (decoders.decode_literals)(frame, src, dest_cap, block_size_max, streaming)?;
     let sequences = src
         .get(literals.consumed..)
         .ok_or(CodecError::CorruptionDetected)?;
@@ -133,7 +163,7 @@ pub(super) fn decompress_block_internal(
     let payload = sequences
         .get(header_size..)
         .ok_or(CodecError::CorruptionDetected)?;
-    if output.destination.is_empty() && sequence_count != 0 {
+    if dest_cap == 0 && sequence_count != 0 {
         return Err(CodecError::DestinationTooSmall);
     }
 
@@ -161,7 +191,7 @@ pub(super) fn decompress_block_internal(
     if let Some(limit) = literals.output_limit {
         output.destination = output
             .destination
-            .get_mut(..limit)
+            .get_mut(..output.write_offset + limit)
             .ok_or(CodecError::DestinationTooSmall)?;
     }
     decode(frame, output, payload, sequence_count, long_offsets)
@@ -278,6 +308,7 @@ impl BlockDecoder {
                 },
                 prefix: &self.prefix[..prefix_len.unwrap_or(0)],
                 destination: dst,
+                write_offset: 0,
             },
             MAX_BLOCK_SIZE,
             StreamingOperation::NotStreaming,
@@ -583,12 +614,15 @@ pub(super) fn decode_sequence_headers(
     let tables = &mut frame.entropy.sequences;
     if literal_length.is_some() {
         tables.literal_length = literal_length;
+        frame.seq_cache.ll_valid = false;
     }
     if offset.is_some() {
         tables.offset = offset;
+        frame.seq_cache.of_valid = false;
     }
     if match_length.is_some() {
         tables.match_length = match_length;
+        frame.seq_cache.ml_valid = false;
     }
     Ok((reader.position(), count))
 }
@@ -600,50 +634,27 @@ fn top_bits(win: u64, bits: u32) -> u64 {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SeqFseEntry {
-    base: u32,
-    next_state: u16,
-    nb_add_bits: u8,
-    nb_bits: u8,
-}
-
-#[derive(Clone, Copy, Default)]
 struct DecodedSequence {
     literal_length: usize,
     match_length: usize,
     offset: usize,
 }
 
-const LL_TABLE_MAX: usize = 1 << SequenceAlphabet::LiteralLength.max_table_log();
-const OF_TABLE_MAX: usize = 1 << SequenceAlphabet::Offset.max_table_log();
-const ML_TABLE_MAX: usize = 1 << SequenceAlphabet::MatchLength.max_table_log();
-
-struct SequenceState<'src> {
-    bits: ReverseBitReader<'src>,
-    ll_entries: [SeqFseEntry; LL_TABLE_MAX],
-    of_entries: [SeqFseEntry; OF_TABLE_MAX],
-    ml_entries: [SeqFseEntry; ML_TABLE_MAX],
-    ll_mask: usize,
-    of_mask: usize,
-    ml_mask: usize,
-    ll_state: usize,
-    of_state: usize,
-    ml_state: usize,
-    repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
-}
-
-impl<'src> SequenceState<'src> {
-    fn new(
-        tables: SequenceTables<&fse::DecodeTable>,
-        payload: &'src [u8],
-        repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
-    ) -> Result<Self> {
-        let mut bits = ReverseBitReader::new(payload).map_err(entropy_error)?;
-        let mut ll_entries = [SeqFseEntry::default(); LL_TABLE_MAX];
-        let ll_len =
+fn ensure_seq_cache<'a>(
+    tables: &SequenceTables<&fse::DecodeTable>,
+    cache: &'a mut SeqFseCache,
+) -> Result<(&'a [SeqFseEntry], &'a [SeqFseEntry], &'a [SeqFseEntry])> {
+    if !cache.ll_valid {
+        cache.ll.clear();
+        let len = 1usize << tables.literal_length.table_log();
+        if cache.ll.capacity() < len {
+            cache.ll.try_reserve(len - cache.ll.len())?;
+        }
+        cache.ll.resize(len, SeqFseEntry::default());
+        let filled =
             tables
                 .literal_length
-                .fill_mapped(&mut ll_entries, |sym, next_state, nb_bits| {
+                .fill_mapped(&mut cache.ll, |sym, next_state, nb_bits| {
                     let idx = usize::from(sym);
                     let &base = LL_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
                     let &nb_add_bits = LL_BITS.get(idx).ok_or(CodecError::CorruptionDetected)?;
@@ -654,10 +665,19 @@ impl<'src> SequenceState<'src> {
                         nb_bits,
                     })
                 })?;
-        let mut of_entries = [SeqFseEntry::default(); OF_TABLE_MAX];
-        let of_len = tables
+        cache.ll.truncate(filled);
+        cache.ll_valid = true;
+    }
+    if !cache.of_valid {
+        cache.of.clear();
+        let len = 1usize << tables.offset.table_log();
+        if cache.of.capacity() < len {
+            cache.of.try_reserve(len - cache.of.len())?;
+        }
+        cache.of.resize(len, SeqFseEntry::default());
+        let filled = tables
             .offset
-            .fill_mapped(&mut of_entries, |sym, next_state, nb_bits| {
+            .fill_mapped(&mut cache.of, |sym, next_state, nb_bits| {
                 let idx = usize::from(sym);
                 let &base = OF_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
                 Ok(SeqFseEntry {
@@ -667,11 +687,20 @@ impl<'src> SequenceState<'src> {
                     nb_bits,
                 })
             })?;
-        let mut ml_entries = [SeqFseEntry::default(); ML_TABLE_MAX];
-        let ml_len =
+        cache.of.truncate(filled);
+        cache.of_valid = true;
+    }
+    if !cache.ml_valid {
+        cache.ml.clear();
+        let len = 1usize << tables.match_length.table_log();
+        if cache.ml.capacity() < len {
+            cache.ml.try_reserve(len - cache.ml.len())?;
+        }
+        cache.ml.resize(len, SeqFseEntry::default());
+        let filled =
             tables
                 .match_length
-                .fill_mapped(&mut ml_entries, |sym, next_state, nb_bits| {
+                .fill_mapped(&mut cache.ml, |sym, next_state, nb_bits| {
                     let idx = usize::from(sym);
                     let &base = ML_BASE.get(idx).ok_or(CodecError::CorruptionDetected)?;
                     let &nb_add_bits = ML_BITS.get(idx).ok_or(CodecError::CorruptionDetected)?;
@@ -682,12 +711,41 @@ impl<'src> SequenceState<'src> {
                         nb_bits,
                     })
                 })?;
+        cache.ml.truncate(filled);
+        cache.ml_valid = true;
+    }
+    Ok((&cache.ll, &cache.of, &cache.ml))
+}
+
+struct SequenceState<'a, 'src> {
+    bits: ReverseBitReader<'src>,
+    ll_entries: &'a [SeqFseEntry],
+    of_entries: &'a [SeqFseEntry],
+    ml_entries: &'a [SeqFseEntry],
+    ll_mask: usize,
+    of_mask: usize,
+    ml_mask: usize,
+    ll_state: usize,
+    of_state: usize,
+    ml_state: usize,
+    repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
+}
+
+impl<'a, 'src> SequenceState<'a, 'src> {
+    fn new(
+        tables: SequenceTables<&fse::DecodeTable>,
+        cache: &'a mut SeqFseCache,
+        payload: &'src [u8],
+        repeat_offsets: [u32; REPEAT_OFFSET_COUNT],
+    ) -> Result<Self> {
+        let mut bits = ReverseBitReader::new(payload).map_err(entropy_error)?;
+        let (ll_entries, of_entries, ml_entries) = ensure_seq_cache(&tables, cache)?;
         let ll_state = bits.read_bits(tables.literal_length.table_log())? as usize;
         let of_state = bits.read_bits(tables.offset.table_log())? as usize;
         let ml_state = bits.read_bits(tables.match_length.table_log())? as usize;
-        let ll_mask = (ll_len - 1) & (LL_TABLE_MAX - 1);
-        let of_mask = (of_len - 1) & (OF_TABLE_MAX - 1);
-        let ml_mask = (ml_len - 1) & (ML_TABLE_MAX - 1);
+        let ll_mask = ll_entries.len() - 1;
+        let of_mask = of_entries.len() - 1;
+        let ml_mask = ml_entries.len() - 1;
         Ok(Self {
             bits,
             ll_entries,
@@ -734,9 +792,9 @@ impl<'src> SequenceState<'src> {
 
     #[inline(always)]
     fn decode_fast(&mut self) -> DecodedSequence {
-        let ll_e = self.ll_entries[self.ll_state & (LL_TABLE_MAX - 1) & self.ll_mask];
-        let of_e = self.of_entries[self.of_state & (OF_TABLE_MAX - 1) & self.of_mask];
-        let ml_e = self.ml_entries[self.ml_state & (ML_TABLE_MAX - 1) & self.ml_mask];
+        let ll_e = self.ll_entries[self.ll_state & self.ll_mask];
+        let of_e = self.of_entries[self.of_state & self.of_mask];
+        let ml_e = self.ml_entries[self.ml_state & self.ml_mask];
 
         let mut win = self.bits.fast_window();
         let of_add = u32::from(of_e.nb_add_bits);
@@ -786,9 +844,9 @@ impl<'src> SequenceState<'src> {
         if !LAST && self.bits.can_fast_refill_wide() {
             return Ok(self.decode_fast());
         }
-        let ll_e = self.ll_entries[self.ll_state & (LL_TABLE_MAX - 1) & self.ll_mask];
-        let of_e = self.of_entries[self.of_state & (OF_TABLE_MAX - 1) & self.of_mask];
-        let ml_e = self.ml_entries[self.ml_state & (ML_TABLE_MAX - 1) & self.ml_mask];
+        let ll_e = self.ll_entries[self.ll_state & self.ll_mask];
+        let of_e = self.of_entries[self.of_state & self.of_mask];
+        let ml_e = self.ml_entries[self.ml_state & self.ml_mask];
 
         self.bits.refill();
         let of_extra = self.bits.read_bits_fast(of_e.nb_add_bits)? as u32;
@@ -1074,22 +1132,294 @@ fn execute_sequence(
     Ok(())
 }
 
+#[cfg(feature = "unsafe-accel")]
+#[inline(always)]
+fn run_fast_sequences_unsafe(
+    state: &mut SequenceState<'_, '_>,
+    output: &mut BlockOutput<'_>,
+    literals: &[u8],
+    lit_pos: &mut usize,
+    lit_limit: usize,
+    position: &mut usize,
+    idx: &mut usize,
+    last_idx: usize,
+) -> Result<()> {
+    let (mut ptr, mut container, mut bits_consumed, overflowed) = state.bits.raw_state();
+    if overflowed || ptr < 16 || literals.len() < lit_limit + LITERALS_PADDING {
+        return Ok(());
+    }
+    let src_payload = state.bits.payload();
+    if src_payload.len() < 8 || ptr + 8 > src_payload.len() {
+        return Ok(());
+    }
+
+    let ll_mask = state.ll_mask;
+    let of_mask = state.of_mask;
+    let ml_mask = state.ml_mask;
+    debug_assert!(ll_mask < state.ll_entries.len());
+    debug_assert!(of_mask < state.of_entries.len());
+    debug_assert!(ml_mask < state.ml_entries.len());
+
+    let ll_ptr = state.ll_entries.as_ptr();
+    let of_ptr = state.of_entries.as_ptr();
+    let ml_ptr = state.ml_entries.as_ptr();
+    let src_base = src_payload.as_ptr();
+    let lit_base = literals.as_ptr();
+    let dst_len = output.destination.len();
+    let dst_base = output.destination.as_mut_ptr();
+
+    let mut ll_state = state.ll_state;
+    let mut of_state = state.of_state;
+    let mut ml_state = state.ml_state;
+    let [mut r0, mut r1, mut r2] = state.repeat_offsets;
+    let mut pos = *position;
+    let mut lp = *lit_pos;
+    let mut cur = *idx;
+
+    // SAFETY:
+    // - `ptr >= 16` at loop entry and `ptr + 8 <= src_payload.len()` initially.
+    //   Each refill decreases `ptr` by at most 8 (first) and 4 (second/third),
+    //   so every `src_base.add(ptr).cast::<u64>().read_unaligned()` stays within `src_payload`.
+    // - `ll_mask`, `of_mask`, `ml_mask` are `len - 1` for power-of-two slices, so
+    //   all table pointer offsets are strictly `< len`.
+    // - `literals.len() >= lit_limit + 16` and `lp <= lit_limit`, so 16-byte literal
+    //   reads starting at `lp + l` (`l < lit_len`, `lp + lit_len <= lit_limit`) stay in bounds.
+    // - All `dst_base` writes verify `match_end <= dst_len` (and `+ 16` or `+ 32` headroom
+    //   for wildcopy) and `offset >= copy_width` before `copy_nonoverlapping`.
+    let res: Result<()> = unsafe {
+        while cur < last_idx && ptr >= 16 {
+            let ll_e = *ll_ptr.add(ll_state & ll_mask);
+            let of_e = *of_ptr.add(of_state & of_mask);
+            let ml_e = *ml_ptr.add(ml_state & ml_mask);
+
+            let step = (bits_consumed >> 3) as usize;
+            ptr -= step;
+            bits_consumed &= 7;
+            container = u64::from_le(src_base.add(ptr).cast::<u64>().read_unaligned());
+            let mut win = container << bits_consumed;
+
+            let of_add = u32::from(of_e.nb_add_bits);
+            let ml_add = u32::from(ml_e.nb_add_bits);
+            let ll_add = u32::from(ll_e.nb_add_bits);
+            let total_add = of_add + ml_add + ll_add;
+
+            let offset = if of_add > 1 {
+                let ov = of_e.base + (win >> (64 - of_add)) as u32;
+                win <<= of_add;
+                r2 = r1;
+                r1 = r0;
+                r0 = ov;
+                ov as usize
+            } else {
+                let ll0 = usize::from(ll_e.base == 0);
+                if of_add == 0 {
+                    let o = if ll0 == 0 {
+                        r0
+                    } else {
+                        let t = r1;
+                        r1 = r0;
+                        r0 = t;
+                        t
+                    };
+                    o as usize
+                } else {
+                    let bit = (win >> 63) as u32;
+                    win <<= 1;
+                    let index = (of_e.base + bit) as usize + ll0;
+                    let o = match index {
+                        0 => r0,
+                        1 => {
+                            let t = r1;
+                            r1 = r0;
+                            r0 = t;
+                            t
+                        }
+                        2 => {
+                            let t = r2;
+                            r2 = r1;
+                            r1 = r0;
+                            r0 = t;
+                            t
+                        }
+                        _ => {
+                            let t = r0.saturating_sub(1);
+                            r2 = r1;
+                            r1 = r0;
+                            r0 = t;
+                            t
+                        }
+                    };
+                    o as usize
+                }
+            };
+
+            let ml_extra = top_bits(win, ml_add) as usize;
+            win <<= ml_add;
+            let mut consumed = of_add + ml_add;
+            // Single reload guard when total_add > 31 (57 - 26 = 31): ensures ll_add + all 3 FSE
+            // updates (<= 16 + 26 = 42 <= 57) fit in one register after at most one reload.
+            if total_add > 31 {
+                bits_consumed += consumed;
+                let s2 = (bits_consumed >> 3) as usize;
+                ptr -= s2;
+                bits_consumed &= 7;
+                container = u64::from_le(src_base.add(ptr).cast::<u64>().read_unaligned());
+                win = container << bits_consumed;
+                consumed = 0;
+            }
+            let ll_extra = top_bits(win, ll_add) as usize;
+            win <<= ll_add;
+
+            let ll_nb = u32::from(ll_e.nb_bits);
+            let ml_nb = u32::from(ml_e.nb_bits);
+            let of_nb = u32::from(of_e.nb_bits);
+            ll_state = usize::from(ll_e.next_state) + top_bits(win, ll_nb) as usize;
+            win <<= ll_nb;
+            ml_state = usize::from(ml_e.next_state) + top_bits(win, ml_nb) as usize;
+            win <<= ml_nb;
+            of_state = usize::from(of_e.next_state) + top_bits(win, of_nb) as usize;
+            bits_consumed += consumed + ll_add + ll_nb + ml_nb + of_nb;
+
+            let lit_len = ll_e.base as usize + ll_extra;
+            let match_len = ml_e.base as usize + ml_extra;
+            let next_lp = lp + lit_len;
+            let literal_end = pos + lit_len;
+            let match_end = literal_end + match_len;
+
+            if next_lp > lit_limit || match_end > dst_len {
+                let err = if match_end > dst_len {
+                    CodecError::DestinationTooSmall
+                } else {
+                    CodecError::CorruptionDetected
+                };
+                state.bits.set_raw_state(ptr, container, bits_consumed);
+                state.ll_state = ll_state;
+                state.of_state = of_state;
+                state.ml_state = ml_state;
+                state.repeat_offsets = [r0, r1, r2];
+                *position = pos;
+                *lit_pos = lp;
+                *idx = cur;
+                return Err(err);
+            }
+
+            // Main intra-destination wildcopy path (matches C ZSTD_execSequence):
+            // 16-byte literal copy + 16-byte match copy unconditionally when headroom >= 16.
+            if offset != 0 && offset <= literal_end && match_end + 16 <= dst_len {
+                // Copy literals (unconditional 16B copy; rare >16B tail loop).
+                std::ptr::copy_nonoverlapping(lit_base.add(lp), dst_base.add(pos), 16);
+                if lit_len > 16 {
+                    let mut l = 16usize;
+                    while l < lit_len {
+                        std::ptr::copy_nonoverlapping(
+                            lit_base.add(lp + l),
+                            dst_base.add(pos + l),
+                            16,
+                        );
+                        l += 16;
+                    }
+                }
+                lp = next_lp;
+
+                let s = literal_end - offset;
+                if offset >= 16 {
+                    std::ptr::copy_nonoverlapping(dst_base.add(s), dst_base.add(literal_end), 16);
+                    if match_len > 16 {
+                        let mut m = 16usize;
+                        while m < match_len {
+                            std::ptr::copy_nonoverlapping(
+                                dst_base.add(s + m),
+                                dst_base.add(literal_end + m),
+                                16,
+                            );
+                            m += 16;
+                        }
+                    }
+                } else if offset >= 8 {
+                    let mut ms = s;
+                    let mut md = literal_end;
+                    while md < match_end {
+                        std::ptr::copy_nonoverlapping(dst_base.add(ms), dst_base.add(md), 8);
+                        ms += 8;
+                        md += 8;
+                    }
+                } else if offset == 1 {
+                    let byte = *dst_base.add(s);
+                    std::ptr::write_bytes(dst_base.add(literal_end), byte, match_len);
+                } else {
+                    let mut pat = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(dst_base.add(s), pat.as_mut_ptr(), offset);
+                    for i in offset..8 {
+                        pat[i] = pat[i - offset];
+                    }
+                    let word = u64::from_ne_bytes(pat);
+                    let pstep = match offset {
+                        2 | 4 => 8,
+                        3 => 6,
+                        _ => offset,
+                    };
+                    let mut md = literal_end;
+                    while md < match_end {
+                        dst_base.add(md).cast::<u64>().write_unaligned(word);
+                        md += pstep;
+                    }
+                }
+                pos = match_end;
+                cur += 1;
+                continue;
+            }
+
+            // Rare cross-boundary (external dict/prefix) or final-16-byte fallback:
+            let seq = DecodedSequence {
+                literal_length: lit_len,
+                match_length: match_len,
+                offset,
+            };
+            if let Err(e) = execute_sequence(output, &mut pos, literals, &mut lp, lit_limit, seq) {
+                state.bits.set_raw_state(ptr, container, bits_consumed);
+                state.ll_state = ll_state;
+                state.of_state = of_state;
+                state.ml_state = ml_state;
+                state.repeat_offsets = [r0, r1, r2];
+                *position = pos;
+                *lit_pos = lp;
+                *idx = cur;
+                return Err(e);
+            }
+            cur += 1;
+        }
+        Ok(())
+    };
+
+    state.bits.set_raw_state(ptr, container, bits_consumed);
+    state.ll_state = ll_state;
+    state.of_state = of_state;
+    state.ml_state = ml_state;
+    state.repeat_offsets = [r0, r1, r2];
+    *position = pos;
+    *lit_pos = lp;
+    *idx = cur;
+    res
+}
+
 fn decompress_sequences_impl<const QUEUED: bool>(
     frame: &mut FrameState,
     mut output: BlockOutput<'_>,
     src: &[u8],
     count: usize,
 ) -> Result<usize> {
+    let write_offset = output.write_offset;
     let literals = frame.literals.as_slice();
     let lit_limit = frame.literals_len;
     let mut lit_pos = 0usize;
-    let mut position = 0usize;
+    let mut position = write_offset;
     if count != 0 {
         let tables = frame
             .entropy
             .sequence_tables()
             .ok_or(CodecError::CorruptionDetected)?;
-        let mut state = SequenceState::new(tables, src, frame.entropy.repeat_offsets)?;
+        let repeat_offsets = frame.entropy.repeat_offsets;
+        let mut state = SequenceState::new(tables, &mut frame.seq_cache, src, repeat_offsets)?;
         if QUEUED {
             // The long loop retains the reference's decode-ahead ordering without CPU prefetches.
             let mut queue = [DecodedSequence::default(); STORED_SEQS];
@@ -1132,7 +1462,18 @@ fn decompress_sequences_impl<const QUEUED: bool>(
         } else {
             let mut idx = 0usize;
             let last_idx = count - 1;
-            // Tight fast loop while 16+ bytes remain in the bit stream (no Result on decode).
+            #[cfg(feature = "unsafe-accel")]
+            run_fast_sequences_unsafe(
+                &mut state,
+                &mut output,
+                literals,
+                &mut lit_pos,
+                lit_limit,
+                &mut position,
+                &mut idx,
+                last_idx,
+            )?;
+            // Safe fast loop while 16+ bytes remain in the bit stream (used when unsafe-accel is off).
             while idx < last_idx && state.bits.can_fast_refill_wide() {
                 let seq = state.decode_fast();
                 execute_sequence(
@@ -1180,7 +1521,7 @@ fn decompress_sequences_impl<const QUEUED: bool>(
         .get_mut(position..end)
         .ok_or(CodecError::DestinationTooSmall)?
         .copy_from_slice(remaining_lits);
-    Ok(end)
+    Ok(end - write_offset)
 }
 
 pub(super) fn decompress_sequences(
@@ -1443,6 +1784,7 @@ mod tests {
                             external: &[],
                             prefix: &[],
                             destination: &mut dst,
+                            write_offset: 0,
                         },
                         64,
                         streaming,
@@ -1475,6 +1817,7 @@ mod tests {
                         external: &[],
                         prefix: b"xxxxx",
                         destination: &mut dst,
+                        write_offset: 0,
                     },
                     64,
                     StreamingOperation::NotStreaming,
@@ -1526,6 +1869,7 @@ mod tests {
             external: b"old",
             prefix: b"previous",
             destination: &mut [0; 16],
+            write_offset: 0,
         };
         assert_eq!(total_history_size(&output, 8), 19);
         assert_eq!(total_history_size(&output, 32), 27);

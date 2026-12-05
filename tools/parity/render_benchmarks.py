@@ -48,11 +48,19 @@ def render(data: dict[str, Any]) -> str:
         "by `tools/parity/render_benchmarks.py`."
     )
     lines.append("")
+    audited_files = pol.get("audited_unsafe_files", {})
+    audited_kw = pol.get("audited_unsafe_total_keywords", 0)
+    safety_desc = (
+        f"native Rust, 0 FFI, {len(audited_files)} audited `unsafe-accel` hot-path files "
+        f"({audited_kw} `unsafe` blocks/fns; `--no-default-features` builds with `#![forbid(unsafe_code)]` across all crates)"
+        if audited_kw
+        else "100% safe Rust, **0 `unsafe`**, 0 FFI"
+    )
     lines.append(
         "This report separates **correctness** (bidirectional C ↔ Rust decode recovery), "
         "**encoder byte parity** (compressed frame byte identity), and **performance** "
         "(in-memory library throughput and end-to-end CLI wall-clock throughput) between "
-        f"`zstdr` (100% safe Rust, **0 `unsafe`**, 0 FFI) and upstream C `zstd` `{env['reference_version']}`."
+        f"`zstdr` ({safety_desc}) and upstream C `zstd` `{env['reference_version']}`."
     )
     lines.append("")
 
@@ -100,7 +108,8 @@ def render(data: dict[str, Any]) -> str:
     lines.append("|-------------------|-------|:------:|")
     lines.append(
         f"| **Safety & Zero-FFI Policy** | {pol['rs_files_scanned']} `.rs` files ({pol['total_loc']:,} LOC), "
-        f"{pol['manifests_scanned']} `Cargo.toml` manifests | **PASS** (0 violations) |"
+        f"{pol['manifests_scanned']} `Cargo.toml` manifests · 0 FFI · 4/5 crates `#![forbid(unsafe_code)]` · "
+        f"`--no-default-features` 100% `#![forbid(unsafe_code)]` | **PASS** (0 violations) |"
     )
     lines.append(
         f"| **`ZSTD_getCParams` Table Parity** | Exact 7-field match across all **{sweep['cparams_exact_matches']:,}** levels (`-131072..=22`) | **PASS** |"
@@ -319,7 +328,7 @@ def render(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("Tracked explicitly per [`docs/known-issues.md`](./known-issues.md):")
     lines.append("")
-    lines.append("- **Pure Safe Scalar Rust:** `zstdr` contains zero `unsafe` code, zero SIMD intrinsics, and zero hand-written assembly (unlike C `zstd`, which uses assembly Huffman decoders and SIMD/BMI2 helpers on supported targets).")
+    lines.append("- **Pure Native Rust (Zero FFI):** `zstdr` has zero C/FFI dependencies. Four of five crates (`zstd-core`, `zstd-legacy`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`; `zstd-codec` isolates small audited pointer/SIMD hot-path kernels behind the default `unsafe-accel` feature (disable with `--no-default-features` for a 100% `#![forbid(unsafe_code)]` build).")
     lines.append("- **External Formats:** Optional gzip/zlib, xz/lzma, and lz4 format wrappers are excluded; only native Zstandard frames (modern + legacy `v0.5`–`v0.7` read-only) are tested.")
     lines.append("- **Accepted-but-No-Op CLI Flags:** `--mmap-dict` / `--no-mmap-dict` are accepted for CLI compatibility; dictionaries are loaded into safe owned Rust buffers.")
     lines.append("- **Default Thread Count:** Absent `-T#` or `ZSTD_NBTHREADS`, `zstdr` uses `clamp(logical_cores / 4, 1, 4)` (use explicit `--single-thread` or `-T#` for reproducible thread counts).")

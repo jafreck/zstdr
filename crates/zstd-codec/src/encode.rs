@@ -4583,9 +4583,16 @@ fn literals_compression_is_disabled(
     }
 }
 
+#[inline(always)]
 fn safecopy_literals(destination: &mut Vec<u8>, literals: &[u8]) {
-    // An exact slice copy needs neither the fast path's overread nor a padded buffer.
-    destination.extend_from_slice(literals);
+    match literals.len() {
+        0 => {}
+        1 => destination.push(literals[0]),
+        2 => destination.extend_from_slice(&[literals[0], literals[1]]),
+        3 => destination.extend_from_slice(&[literals[0], literals[1], literals[2]]),
+        4 => destination.extend_from_slice(&[literals[0], literals[1], literals[2], literals[3]]),
+        _ => destination.extend_from_slice(literals),
+    }
 }
 
 const REPCODE1_TO_OFFBASE: u32 = repcode_to_offbase(crate::RepeatCode::One);
@@ -4842,6 +4849,53 @@ fn hash_bytes_salted(input: &[u8], bits: u32, match_length: u32, salt: u64) -> u
         8 => hash8_bytes_salted(input, bits, salt),
         _ => hash4_bytes_salted(input, bits, salt as u32),
     }
+}
+
+#[cfg(feature = "unsafe-accel")]
+#[inline(always)]
+unsafe fn read_u32_le(ptr: *const u8) -> u32 {
+    u32::from_le(ptr.cast::<u32>().read_unaligned())
+}
+
+#[cfg(feature = "unsafe-accel")]
+#[inline(always)]
+unsafe fn read_u64_le(ptr: *const u8) -> u64 {
+    u64::from_le(ptr.cast::<u64>().read_unaligned())
+}
+
+#[cfg(feature = "unsafe-accel")]
+#[inline(always)]
+unsafe fn hash_ptr<const MLS: u32>(ptr: *const u8, bits: u32) -> usize {
+    match MLS {
+        5 => hash5(read_u64_le(ptr), bits, 0),
+        6 => hash6(read_u64_le(ptr), bits, 0),
+        7 => hash7(read_u64_le(ptr), bits, 0),
+        8 => hash8(read_u64_le(ptr), bits, 0),
+        _ => hash4(read_u32_le(ptr), bits, 0),
+    }
+}
+
+#[cfg(feature = "unsafe-accel")]
+#[inline(always)]
+unsafe fn count_ptr(mut p_in: *const u8, mut p_match: *const u8, p_in_limit: *const u8) -> usize {
+    let start = p_in;
+    while p_in_limit.offset_from(p_in) >= 8 {
+        let diff = read_u64_le(p_in) ^ read_u64_le(p_match);
+        if diff != 0 {
+            return (p_in.offset_from(start) as usize) + (diff.trailing_zeros() as usize >> 3);
+        }
+        p_in = p_in.add(8);
+        p_match = p_match.add(8);
+    }
+    if p_in_limit.offset_from(p_in) >= 4 && read_u32_le(p_in) == read_u32_le(p_match) {
+        p_in = p_in.add(4);
+        p_match = p_match.add(4);
+    }
+    while p_in < p_in_limit && *p_in == *p_match {
+        p_in = p_in.add(1);
+        p_match = p_match.add(1);
+    }
+    p_in.offset_from(start) as usize
 }
 
 fn ipow(mut base: u64, mut exponent: u64) -> u64 {
@@ -5197,16 +5251,34 @@ fn seq_to_codes(store: &mut SequenceStore) -> bool {
 
     let count = store.sequences.len();
     debug_assert!(count <= store.max_sequences);
-    store.literal_length_codes.resize(count, 0);
-    store.offset_codes.resize(count, 0);
-    store.match_length_codes.resize(count, 0);
+    if store.literal_length_codes.len() < count {
+        store.literal_length_codes.resize(count, 0);
+    } else {
+        store.literal_length_codes.truncate(count);
+    }
+    if store.offset_codes.len() < count {
+        store.offset_codes.resize(count, 0);
+    } else {
+        store.offset_codes.truncate(count);
+    }
+    if store.match_length_codes.len() < count {
+        store.match_length_codes.resize(count, 0);
+    } else {
+        store.match_length_codes.truncate(count);
+    }
 
     let mut long_offsets = false;
-    for (index, seq) in store.sequences.iter().enumerate() {
+    for (((seq, ll_out), of_out), ml_out) in store
+        .sequences
+        .iter()
+        .zip(&mut store.literal_length_codes)
+        .zip(&mut store.offset_codes)
+        .zip(&mut store.match_length_codes)
+    {
         let offset_code = seq.offset_base.ilog2() as u8;
-        store.literal_length_codes[index] = literal_length_code(u32::from(seq.literal_length));
-        store.offset_codes[index] = offset_code;
-        store.match_length_codes[index] = match_length_code(u32::from(seq.match_length_base));
+        *ll_out = literal_length_code(u32::from(seq.literal_length));
+        *of_out = offset_code;
+        *ml_out = match_length_code(u32::from(seq.match_length_base));
         long_offsets |= usize::BITS == 32 && offset_code >= LONG_OFFSET_CODE_32;
     }
     match store.long_length {

@@ -1,5 +1,5 @@
 //! Slice-based Zstandard frame compression and decompression.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "unsafe-accel"), forbid(unsafe_code))]
 
 pub mod compat;
 pub mod decode;

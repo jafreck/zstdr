@@ -415,16 +415,20 @@ struct FrameState {
     // or split allocation. The block decoder bounds it by the block limit.
     literals: Vec<u8>,
     literals_len: usize,
+    seq_cache: block::SeqFseCache,
 }
 
 impl FrameState {
     fn begin(&mut self, format: FrameFormat) {
         let literals = std::mem::take(&mut self.literals);
+        let mut seq_cache = std::mem::take(&mut self.seq_cache);
+        seq_cache.invalidate();
         *self = Self {
             expected: starting_input_length(format),
             header_dictionary_id: self.header_dictionary_id,
             literals,
             literals_len: 0,
+            seq_cache,
             ..Self::default()
         };
     }
@@ -931,41 +935,51 @@ impl FrameBuffers<'_> {
         external: &'b [u8],
     ) -> (&'b [u8], block::BlockOutput<'b>) {
         let start = self.output.start + produced;
-        let (payload, prefix, destination): (&[u8], &[u8], &mut [u8]) = match &self.input {
-            FrameInput::Separate(src) => {
-                let (prefix, dst) = self.storage[self.output.clone()].split_at_mut(produced);
-                (&src[payload], &*prefix, dst)
-            }
-            FrameInput::InPlace(input) => {
-                let payload = input.start + payload.start..input.start + payload.end;
-                if start >= input.end {
-                    let (before, dst) = self.storage.split_at_mut(start);
-                    (
-                        &before[payload],
-                        &before[self.output.start..],
-                        &mut dst[..self.output.end - start],
-                    )
-                } else if start <= payload.start {
-                    let (before, after) = self.storage.split_at_mut(payload.start);
-                    let end = self.output.end.min(payload.start);
-                    let (prefix, dst) = before[self.output.start..end].split_at_mut(produced);
-                    (&after[..payload.len()], &*prefix, dst)
-                } else {
-                    // Output starts inside unread input: only a zero-byte write is safe.
-                    (
-                        &self.storage[payload],
-                        &self.storage[self.output.start..start],
-                        &mut [],
-                    )
+        let (payload, prefix, destination, write_offset): (&[u8], &[u8], &mut [u8], usize) =
+            match &self.input {
+                FrameInput::Separate(src) => (
+                    &src[payload],
+                    &[],
+                    &mut self.storage[self.output.clone()],
+                    produced,
+                ),
+                FrameInput::InPlace(input) => {
+                    let payload = input.start + payload.start..input.start + payload.end;
+                    if start >= input.end {
+                        let (before, dst) = self.storage.split_at_mut(start);
+                        (
+                            &before[payload],
+                            &before[self.output.start..],
+                            &mut dst[..self.output.end - start],
+                            0,
+                        )
+                    } else if start <= payload.start {
+                        let (before, after) = self.storage.split_at_mut(payload.start);
+                        let end = self.output.end.min(payload.start);
+                        (
+                            &after[..payload.len()],
+                            &[],
+                            &mut before[self.output.start..end],
+                            produced,
+                        )
+                    } else {
+                        // Output starts inside unread input: only a zero-byte write is safe.
+                        (
+                            &self.storage[payload],
+                            &self.storage[self.output.start..start],
+                            &mut [],
+                            0,
+                        )
+                    }
                 }
-            }
-        };
+            };
         (
             payload,
             block::BlockOutput {
                 external,
                 prefix,
                 destination,
+                write_offset,
             },
         )
     }
@@ -1532,6 +1546,7 @@ impl Decoder {
             if let Some(tables) = dictionary.entropy() {
                 self.frame.entropy.dictionary = Some(Arc::clone(dictionary));
                 self.frame.entropy.repeat_offsets = tables.repeat_offsets;
+                self.frame.seq_cache.invalidate();
             }
             self.frame.dictionary_id = dictionary.id();
             // Unlike direct insertion, prepared dictionaries register the full span.
@@ -2065,6 +2080,7 @@ impl Decoder {
                                 external,
                                 prefix,
                                 destination: dst,
+                                write_offset: 0,
                             },
                             block_size_max,
                             block::StreamingOperation::Streaming,

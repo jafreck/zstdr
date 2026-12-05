@@ -1,6 +1,6 @@
 # zstdr
 
-Pure, **100% safe-Rust** native port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) compression library and CLI (`v1.5.7`), with **zero `unsafe` code**, zero raw pointers, zero FFI, and zero C wrapper crates.
+Pure **native Rust** port of the [Zstandard (`zstd`)](https://github.com/facebook/zstd) compression library and CLI (`v1.5.7`), with **zero FFI**, zero `extern "C"`, and zero C wrapper crates.
 
 Across all positive compression levels (`1..=22`), negative fast levels (`--fast`), multithreaded compression (`-T4`), long-distance matching (`--long`), and dictionary workflows (`--train` / `-D`), `zstdr` produces **bit-for-bit identical compressed output** to the reference C `zstd` 1.5.7 binary and passes full bidirectional C ↔ Rust decompression interoperability.
 
@@ -8,7 +8,7 @@ Across all positive compression levels (`1..=22`), negative fast levels (`--fast
 
 ## Highlights
 
-- **Zero `unsafe` code:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest in the workspace — 0 `unsafe` blocks, 0 `unsafe fn`, 0 raw pointers (`*const`/`*mut`), 0 `extern "C"`, and 0 C-wrapper or FFI dependencies (`zstd-sys`, `libc`, `bindgen`, `cc`).
+- **Zero FFI & optional 100% safe-Rust build:** Verified deterministically across every `.rs` file and `Cargo.toml` manifest — 0 `extern "C"`, 0 C-wrapper/FFI crates (`zstd-sys`, `libc`, `bindgen`, `cc`), and 4 of 5 crates (`zstd-core`, `zstd-legacy`, `zstd-train`, `zstd`) unconditionally enforce `#![forbid(unsafe_code)]`. `zstd-codec` isolates 12 audited pointer/SIMD hot-path blocks behind the default `unsafe-accel` feature (`cargo build --release --no-default-features` compiles all 5 crates with `#![forbid(unsafe_code)]`).
 - **Full Zstandard 1.5.7 codec & CLI:**
   - All match-finding strategies (fast, double-fast, lazy, lazy2, binary-tree lazy2, optimal / ultra parsers)
   - FSE and Huffman entropy coding (including 4-stream and 1-stream layouts) and XXH64 checksums

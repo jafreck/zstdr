@@ -3,6 +3,10 @@ name = "zstd-codec"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = ["unsafe-accel"]
+unsafe-accel = []
+
 [dependencies]
 zstd-core = { path = "../zstd-core" }
 zstd-legacy = { path = "../zstd-legacy" }

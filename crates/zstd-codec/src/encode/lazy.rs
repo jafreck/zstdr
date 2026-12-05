@@ -198,6 +198,25 @@ fn chain_match_length(window: &Window, input: &[u8], index: u32, best: usize) ->
     } else {
         let candidate = prefix_at(window, index);
         let probe = best - 3;
+        #[cfg(feature = "unsafe-accel")]
+        {
+            if probe + 4 <= input.len() && probe + 4 <= candidate.len() {
+                // SAFETY: bounds checked immediately above; `count_ptr` stops at `end`.
+                unsafe {
+                    let in_ptr = input.as_ptr();
+                    let cand_ptr = candidate.as_ptr();
+                    if super::read_u32_le(in_ptr.add(probe))
+                        == super::read_u32_le(cand_ptr.add(probe))
+                    {
+                        let len = input.len().min(candidate.len());
+                        return super::count_ptr(in_ptr, cand_ptr, in_ptr.add(len));
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        #[cfg(not(feature = "unsafe-accel"))]
         if same_four(&input[probe..], &candidate[probe..]) {
             count(input, candidate)
         } else {
@@ -735,6 +754,7 @@ fn hc_find_best_match(
 
 type MatchMask = u64;
 
+#[inline(always)]
 fn row_next_index(head: &mut u8, mask: usize) -> usize {
     let next = usize::from(*head).wrapping_sub(1) & mask;
     let next = if next == 0 { mask } else { next };
@@ -742,6 +762,7 @@ fn row_next_index(head: &mut u8, mask: usize) -> usize {
     next
 }
 
+#[inline(always)]
 fn row_hash(state: &MatchState, index: u32, min_match: u32) -> u32 {
     hash_bytes_salted(
         prefix_at(&state.window, index),
@@ -751,6 +772,7 @@ fn row_hash(state: &MatchState, index: u32, min_match: u32) -> u32 {
     ) as u32
 }
 
+#[inline(always)]
 fn row_fill_hash_cache(state: &mut MatchState, min_match: u32, index: u32, limit: u32) {
     let index = index.max(state.window.dictionary_limit);
     for (slot, position) in (index..=limit).take(ROW_HASH_CACHE_SIZE).enumerate() {
@@ -759,6 +781,7 @@ fn row_fill_hash_cache(state: &mut MatchState, min_match: u32, index: u32, limit
     }
 }
 
+#[inline(always)]
 fn row_next_cached_hash(state: &mut MatchState, index: u32, min_match: u32) -> u32 {
     let next = row_hash(state, index + ROW_HASH_CACHE_SIZE as u32, min_match);
     std::mem::replace(
@@ -780,6 +803,7 @@ fn row_insert(state: &mut MatchState, index: u32, hash: u32, row_log: u32) {
     state.hash_table[start + position] = index;
 }
 
+#[inline(always)]
 fn row_update_range(
     state: &mut MatchState,
     range: Range<u32>,
@@ -798,6 +822,7 @@ fn row_update_range(
     }
 }
 
+#[inline(always)]
 fn row_update_internal(
     state: &mut MatchState,
     target: u32,
@@ -835,6 +860,41 @@ pub(super) fn row_update(state: &mut MatchState, target: u32) {
     );
 }
 
+#[cfg(all(feature = "unsafe-accel", target_arch = "aarch64"))]
+#[inline(always)]
+fn simd_eq16(chunk: &[u8], tag: u8) -> u16 {
+    use std::arch::aarch64::*;
+    // SAFETY: caller guarantees `chunk.len() >= 16`; NEON is mandatory on aarch64.
+    unsafe {
+        const BIT_MASK: [u8; 16] = [
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
+            0x40, 0x80,
+        ];
+        let v_tags = vld1q_u8(chunk.as_ptr());
+        let v_cmp = vceqq_u8(v_tags, vdupq_n_u8(tag));
+        let v_bits = vandq_u8(v_cmp, vld1q_u8(BIT_MASK.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(v_bits));
+        let hi = vaddv_u8(vget_high_u8(v_bits));
+        u16::from(lo) | (u16::from(hi) << 8)
+    }
+}
+
+#[cfg(all(feature = "unsafe-accel", target_arch = "x86_64"))]
+#[inline(always)]
+fn simd_eq16(chunk: &[u8], tag: u8) -> u16 {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `chunk.len() >= 16`; SSE2 is mandatory on x86_64.
+    unsafe {
+        let v_tags = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
+        let v_cmp = _mm_cmpeq_epi8(v_tags, _mm_set1_epi8(tag as i8));
+        _mm_movemask_epi8(v_cmp) as u16
+    }
+}
+
+#[cfg(not(all(
+    feature = "unsafe-accel",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 #[inline(always)]
 fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
     const MULT: u64 = 0x0102_0408_1020_4080;
@@ -846,27 +906,54 @@ fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
 
 #[inline(always)]
 fn row_match_mask(tags: &[u8], tag: u8, head: usize) -> MatchMask {
-    let splat = u64::from_ne_bytes([tag; 8]);
-    let (chunks, _) = tags.as_chunks::<8>();
-    let mut raw = 0u64;
-    for (i, chunk) in chunks.iter().enumerate() {
-        raw |= swar_eq8(chunk, splat) << (i * 8);
-    }
+    #[cfg(all(
+        feature = "unsafe-accel",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     match tags.len() {
-        16 => u64::from((raw as u16).rotate_right(head as u32)),
-        32 => u64::from((raw as u32).rotate_right(head as u32)),
-        64 => raw.rotate_right(head as u32),
-        _ => {
-            let (before_head, after_head) = tags.split_at(head);
-            after_head
-                .iter()
-                .chain(before_head)
-                .enumerate()
-                .fold(0, |mask, (bit, &value)| {
-                    mask | (u64::from(value == tag) << bit)
-                })
+        16 => return u64::from(simd_eq16(tags, tag).rotate_right(head as u32)),
+        32 => {
+            let m0 = u32::from(simd_eq16(&tags[0..16], tag));
+            let m1 = u32::from(simd_eq16(&tags[16..32], tag)) << 16;
+            return u64::from((m0 | m1).rotate_right(head as u32));
+        }
+        64 => {
+            let m0 = u64::from(simd_eq16(&tags[0..16], tag));
+            let m1 = u64::from(simd_eq16(&tags[16..32], tag)) << 16;
+            let m2 = u64::from(simd_eq16(&tags[32..48], tag)) << 32;
+            let m3 = u64::from(simd_eq16(&tags[48..64], tag)) << 48;
+            return (m0 | m1 | m2 | m3).rotate_right(head as u32);
+        }
+        _ => {}
+    }
+
+    #[cfg(not(all(
+        feature = "unsafe-accel",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    {
+        let splat = u64::from_ne_bytes([tag; 8]);
+        let (chunks, _) = tags.as_chunks::<8>();
+        let mut raw = 0u64;
+        for (i, chunk) in chunks.iter().enumerate() {
+            raw |= swar_eq8(chunk, splat) << (i * 8);
+        }
+        match tags.len() {
+            16 => return u64::from((raw as u16).rotate_right(head as u32)),
+            32 => return u64::from((raw as u32).rotate_right(head as u32)),
+            64 => return raw.rotate_right(head as u32),
+            _ => {}
         }
     }
+
+    let (before_head, after_head) = tags.split_at(head);
+    after_head
+        .iter()
+        .chain(before_head)
+        .enumerate()
+        .fold(0, |mask, (bit, &value)| {
+            mask | (u64::from(value == tag) << bit)
+        })
 }
 
 #[inline(always)]
@@ -920,27 +1007,43 @@ fn row_find_best_match(
         row_next_cached_hash(state, current, min_match)
     };
     state.hash_salt_entropy = state.hash_salt_entropy.wrapping_add(hash);
-    let mut candidates = [0; ROW_HASH_MAX_ENTRIES];
-    let found = row_candidates(
-        state,
-        hash,
-        row_log,
-        window_low,
-        &mut attempts,
-        &mut candidates,
-    );
+
+    // Evaluate matches directly from the row tags/hash_table before inserting `current`,
+    // avoiding the 256-byte `candidates` stack zero-initialization on every byte position.
+    let mut best = Match::new(3);
+    {
+        let start = row_start(hash, row_log);
+        let entries = 1usize << row_log;
+        let tags = &state.tags[start..start + entries];
+        let head = usize::from(tags[0]) & (entries - 1);
+        let mut mask = row_match_mask(tags, (hash & ROW_HASH_TAG_MASK) as u8, head);
+        let window = &state.window;
+        let input = prefix_input(window, current, end);
+        let mut full_match = false;
+        while mask != 0 && attempts != 0 {
+            let slot = (head + mask.trailing_zeros() as usize) & (entries - 1);
+            mask &= mask - 1;
+            if slot == 0 {
+                continue;
+            }
+            let candidate = state.hash_table[start + slot];
+            if candidate < window_low {
+                break;
+            }
+            attempts -= 1;
+            if !full_match {
+                let length = chain_match_length(window, input, candidate, best.length);
+                if best.consider(length, current - candidate) && length == input.len() {
+                    full_match = true;
+                }
+            }
+        }
+    }
     row_insert(state, state.next_to_update, hash, row_log);
     state.next_to_update += 1;
 
     let window = &state.window;
     let input = prefix_input(window, current, end);
-    let mut best = Match::new(3);
-    for &candidate in &candidates[..found] {
-        let length = chain_match_length(window, input, candidate, best.length);
-        if best.consider(length, current - candidate) && length == input.len() {
-            break;
-        }
-    }
     match mode {
         DictionaryMode::DedicatedSearch => {
             let extra = if search_log > row_log {
@@ -966,6 +1069,7 @@ fn row_find_best_match(
                 dictionary.row_hash_log + ROW_HASH_TAG_BITS,
                 min_match,
             );
+            let mut candidates = [0; ROW_HASH_MAX_ENTRIES];
             let found = row_candidates(
                 dictionary,
                 hash as u32,
