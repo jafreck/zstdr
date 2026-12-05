@@ -8827,7 +8827,7 @@ fn estimate_block_size_symbol_type(
     let hist = zstd_core::histogram::count(codes, alphabet.max_symbol())?;
     let counts = &hist.counts[..=usize::from(hist.max_symbol)];
     let bits = match mode {
-        SymbolEncoding::Basic => sequences::cross_entropy_cost(&alphabet.predefined(), counts),
+        SymbolEncoding::Basic => sequences::cross_entropy_cost(alphabet.predefined_model(), counts),
         SymbolEncoding::Rle => Ok(0),
         SymbolEncoding::Compressed | SymbolEncoding::Repeat => match table {
             FseEncodingTable::CurrentOnly(table)

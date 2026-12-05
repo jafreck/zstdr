@@ -453,8 +453,16 @@ fn write_ncount_generic(counts: &NormalizedCounts, out: &mut ByteWriter<'_>) -> 
 #[derive(Clone, Debug)]
 pub struct EncodeTable {
     table_log: u8,
-    states: Vec<u16>,
-    transforms: Vec<Option<SymbolTransform>>,
+    storage: EncodeTableStorage,
+}
+
+#[derive(Clone, Debug)]
+enum EncodeTableStorage {
+    Rle(u8),
+    Normalized {
+        states: Vec<u16>,
+        transforms: Vec<Option<SymbolTransform>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -552,32 +560,38 @@ impl EncodeTable {
         }
         Ok(Self {
             table_log,
-            states,
-            transforms,
+            storage: EncodeTableStorage::Normalized { states, transforms },
         })
     }
 
-    pub fn rle(symbol: u8) -> Self {
-        let mut transforms = vec![None; usize::from(symbol) + 1];
-        transforms[usize::from(symbol)] = Some(SymbolTransform {
-            delta_find_state: 0,
-            delta_nb_bits: 0,
-            first_state_index: 0,
-        });
+    pub const fn rle(symbol: u8) -> Self {
         Self {
             table_log: 0,
-            states: vec![0, 0],
-            transforms,
+            storage: EncodeTableStorage::Rle(symbol),
         }
     }
 
-    fn transform(&self, symbol: u8) -> Option<SymbolTransform> {
-        self.transforms.get(usize::from(symbol)).copied().flatten()
+    fn symbol_data(&self, symbol: u8) -> Option<(SymbolTransform, &[u16])> {
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => (*rle_symbol == symbol).then_some((
+                SymbolTransform {
+                    delta_find_state: 0,
+                    delta_nb_bits: 0,
+                    first_state_index: 0,
+                },
+                &[0, 0],
+            )),
+            EncodeTableStorage::Normalized { states, transforms } => transforms
+                .get(usize::from(symbol))
+                .copied()
+                .flatten()
+                .map(|transform| (transform, states.as_slice())),
+        }
     }
 
     /// None means the symbol cannot be encoded by this table.
     pub fn max_bits(&self, symbol: u8) -> Option<u8> {
-        let transform = self.transform(symbol)?;
+        let (transform, _) = self.symbol_data(symbol)?;
         Some(transform.delta_nb_bits.div_ceil(1 << 16) as u8)
     }
 
@@ -586,7 +600,7 @@ impl EncodeTable {
         if accuracy_log >= 31 - self.table_log {
             return Err(CodecError::ParameterOutOfBounds);
         }
-        let Some(transform) = self.transform(symbol) else {
+        let Some((transform, _)) = self.symbol_data(symbol) else {
             return Ok(None);
         };
         if self.table_log == 0 {
@@ -601,12 +615,12 @@ impl EncodeTable {
 
     /// The last symbol in decoding order seeds the state without emitting bits.
     pub fn start(&self, last_symbol: u8) -> Result<EncodeState<'_>> {
-        let transform = self
-            .transform(last_symbol)
+        let (transform, states) = self
+            .symbol_data(last_symbol)
             .ok_or(CodecError::ParameterOutOfBounds)?;
         Ok(EncodeState {
             table: self,
-            value: u32::from(self.states[usize::from(transform.first_state_index)]),
+            value: u32::from(states[usize::from(transform.first_state_index)]),
         })
     }
 
@@ -664,13 +678,13 @@ pub struct EncodeState<'table> {
 
 impl EncodeState<'_> {
     pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
-        let transform = self
+        let (transform, states) = self
             .table
-            .transform(symbol)
+            .symbol_data(symbol)
             .ok_or(CodecError::ParameterOutOfBounds)?;
         let width = ((self.value + transform.delta_nb_bits) >> 16) as u8;
         bits.write_bits(u64::from(self.value), width)?;
-        self.value = transform.next_state(&self.table.states, self.value, width);
+        self.value = transform.next_state(states, self.value, width);
         Ok(())
     }
 
@@ -682,7 +696,13 @@ impl EncodeState<'_> {
 #[derive(Clone, Debug)]
 pub struct DecodeTable {
     table_log: u8,
-    entries: Vec<DecodeEntry>,
+    entries: DecodeTableEntries,
+}
+
+#[derive(Clone, Debug)]
+enum DecodeTableEntries {
+    Rle(DecodeEntry),
+    Normalized(Vec<DecodeEntry>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -757,18 +777,29 @@ impl DecodeTable {
             entry.new_state = ((*next << entry.nb_bits) - table_size) as u16;
             *next += 1;
         }
-        Ok(Self { table_log, entries })
+        Ok(Self {
+            table_log,
+            entries: DecodeTableEntries::Normalized(entries),
+        })
     }
 
-    pub fn rle(symbol: u8) -> Self {
+    pub const fn rle(symbol: u8) -> Self {
         Self {
             table_log: 0,
-            entries: vec![DecodeEntry {
+            entries: DecodeTableEntries::Rle(DecodeEntry {
                 new_state: 0,
                 symbol,
                 nb_bits: 0,
-            }],
+            }),
         }
+    }
+
+    fn entry(&self, state: usize) -> DecodeEntry {
+        let entries = match &self.entries {
+            DecodeTableEntries::Rle(entry) => std::slice::from_ref(entry),
+            DecodeTableEntries::Normalized(entries) => entries.as_slice(),
+        };
+        entries[state]
     }
 
     pub fn start(&self, bits: &mut ReverseBitReader<'_>) -> Result<DecodeState<'_>> {
@@ -812,7 +843,7 @@ impl DecodeTable {
                 return Err(CodecError::DestinationTooSmall);
             }
             let state = &mut states[current];
-            let entry = self.entries[state.state];
+            let entry = self.entry(state.state);
             dst[written] = entry.symbol;
             written += 1;
 
@@ -837,11 +868,11 @@ pub struct DecodeState<'table> {
 impl DecodeState<'_> {
     /// Inspection does not advance the state or consume any extra value bits.
     pub fn symbol(&self) -> u8 {
-        self.table.entries[self.state].symbol
+        self.table.entry(self.state).symbol
     }
 
     pub fn advance(&mut self, bits: &mut ReverseBitReader<'_>) -> Result<()> {
-        let entry = self.table.entries[self.state];
+        let entry = self.table.entry(self.state);
         let low_bits = bits.read_bits(entry.nb_bits)? as usize;
         self.state = usize::from(entry.new_state) + low_bits;
         Ok(())
@@ -1356,19 +1387,21 @@ mod tests {
         // In the distribution [31, -1], symbol 1 occupies only the last slot.
         let encode_table = EncodeTable {
             table_log: 5,
-            states: (32..64).collect(),
-            transforms: vec![
-                Some(SymbolTransform {
-                    delta_find_state: -31,
-                    delta_nb_bits: (1 << 16) - 62,
-                    first_state_index: 0,
-                }),
-                Some(SymbolTransform {
-                    delta_find_state: 30,
-                    delta_nb_bits: (5 << 16) - 32,
-                    first_state_index: 31,
-                }),
-            ],
+            storage: EncodeTableStorage::Normalized {
+                states: (32..64).collect(),
+                transforms: vec![
+                    Some(SymbolTransform {
+                        delta_find_state: -31,
+                        delta_nb_bits: (1 << 16) - 62,
+                        first_state_index: 0,
+                    }),
+                    Some(SymbolTransform {
+                        delta_find_state: 30,
+                        delta_nb_bits: (5 << 16) - 32,
+                        first_state_index: 31,
+                    }),
+                ],
+            },
         };
         assert_eq!(encode_table.max_bits(1), Some(5));
         assert_eq!(encode_table.bit_cost(1, 8), Ok(Some(5 << 8)));
@@ -1385,25 +1418,27 @@ mod tests {
 
         let decode_table = DecodeTable {
             table_log: 5,
-            entries: (0..32)
-                .map(|state| match state {
-                    0 => DecodeEntry {
-                        new_state: 30,
-                        symbol: 0,
-                        nb_bits: 1,
-                    },
-                    31 => DecodeEntry {
-                        new_state: 0,
-                        symbol: 1,
-                        nb_bits: 5,
-                    },
-                    _ => DecodeEntry {
-                        new_state: state - 1,
-                        symbol: 0,
-                        nb_bits: 0,
-                    },
-                })
-                .collect(),
+            entries: DecodeTableEntries::Normalized(
+                (0..32)
+                    .map(|state| match state {
+                        0 => DecodeEntry {
+                            new_state: 30,
+                            symbol: 0,
+                            nb_bits: 1,
+                        },
+                        31 => DecodeEntry {
+                            new_state: 0,
+                            symbol: 1,
+                            nb_bits: 5,
+                        },
+                        _ => DecodeEntry {
+                            new_state: state - 1,
+                            symbol: 0,
+                            nb_bits: 0,
+                        },
+                    })
+                    .collect(),
+            ),
         };
         let mut reader = ReverseBitReader::new(&output[..written]).unwrap();
         let mut state = decode_table.start(&mut reader).unwrap();
@@ -1421,7 +1456,9 @@ mod tests {
 
     #[test]
     fn rle_states_do_not_consume_or_emit_bits() {
-        let encode_table = EncodeTable::rle(255);
+        // Const construction prevents either constructor from allocating.
+        let encode_table = const { EncodeTable::rle(255) };
+        let decode_table = const { DecodeTable::rle(255) };
         assert_eq!(encode_table.bit_cost(255, 8), Ok(Some(0)));
         assert_eq!(encode_table.start(255).unwrap().value, 0);
         assert_eq!(encode_table.max_bits(254), None);
@@ -1435,7 +1472,6 @@ mod tests {
         assert_eq!(writer.finish(), Ok(1));
         assert_eq!(output[0], 1);
 
-        let decode_table = DecodeTable::rle(255);
         let mut reader = ReverseBitReader::new(&output[..1]).unwrap();
         let mut state = decode_table.start(&mut reader).unwrap();
         state.advance(&mut reader).unwrap();

@@ -174,12 +174,26 @@ impl SequenceAlphabet {
         }
     }
 
-    pub fn predefined(self) -> NormalizedCounts {
-        let (table_log, counts): (u8, &[i16]) = match self {
+    /// Returns the predefined table log and counts without allocating.
+    pub const fn predefined_model(self) -> (u8, &'static [i16]) {
+        match self {
             Self::LiteralLength => (LL_DEFAULT_NORM_LOG, &LL_DEFAULT_NORM),
             Self::Offset => (OF_DEFAULT_NORM_LOG, &OF_DEFAULT_NORM),
             Self::MatchLength => (ML_DEFAULT_NORM_LOG, &ML_DEFAULT_NORM),
-        };
+        }
+    }
+
+    /// Copies the predefined counts for a fallible table builder.
+    pub fn try_predefined(self) -> Result<NormalizedCounts> {
+        let (table_log, model) = self.predefined_model();
+        let mut counts = Vec::new();
+        counts.try_reserve_exact(model.len())?;
+        counts.extend_from_slice(model);
+        Ok(NormalizedCounts { table_log, counts })
+    }
+
+    pub fn predefined(self) -> NormalizedCounts {
+        let (table_log, counts) = self.predefined_model();
         NormalizedCounts {
             table_log,
             counts: counts.to_vec(),
@@ -306,13 +320,18 @@ mod tests {
             SequenceAlphabet::MatchLength,
             SequenceAlphabet::Offset,
         ] {
+            let (table_log, counts) = alphabet.predefined_model();
             let norm = alphabet.predefined();
-            let slots: usize = norm
-                .counts
+            assert_eq!(alphabet.try_predefined().unwrap(), norm);
+            assert_eq!(
+                (norm.table_log, norm.counts.as_slice()),
+                (table_log, counts)
+            );
+            let slots: usize = counts
                 .iter()
                 .map(|&count| usize::from(count.unsigned_abs()))
                 .sum();
-            assert_eq!(slots, 1 << norm.table_log);
+            assert_eq!(slots, 1 << table_log);
             assert_eq!(
                 alphabet.extra_bits(alphabet.max_symbol() + 1),
                 Err(CodecError::MaxSymbolValueTooLarge)

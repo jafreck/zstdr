@@ -488,7 +488,7 @@ fn build_sequence_table(
     can_repeat: bool,
 ) -> Result<Option<fse::DecodeTable>> {
     let table = match encoding {
-        SymbolEncoding::Basic => build_fse_table(alphabet, &alphabet.predefined())?,
+        SymbolEncoding::Basic => build_fse_table(alphabet, &alphabet.try_predefined()?)?,
         SymbolEncoding::Rle => {
             let [symbol] = reader.read_array()?;
             if symbol > alphabet.max_symbol() {

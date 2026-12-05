@@ -1,7 +1,7 @@
 //! FSE table selection, descriptions, and the reverse sequence bitstream.
 
 use zstd_core::bitstream::BitWriter;
-use zstd_core::fse::{self, Distribution, EncodeTable, NormalizedCounts};
+use zstd_core::fse::{self, Distribution, EncodeTable};
 use zstd_core::wire::{SequenceAlphabet, SymbolEncoding, MAX_SEQUENCE_SYMBOL};
 use zstd_core::{CodecError, Result, Strategy};
 
@@ -33,6 +33,7 @@ pub(super) enum DefaultPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zstd_core::fse::NormalizedCounts;
 
     #[test]
     fn sequence_costs_account_for_skew_and_low_probability_symbols() {
@@ -44,9 +45,10 @@ mod tests {
             table_log: 5,
             counts: vec![-1, 0, 15, 16],
         };
-        assert_eq!(cross_entropy_cost(&norm, &[2, 0, 0, 8]), Ok(18));
+        let model = (norm.table_log, norm.counts.as_slice());
+        assert_eq!(cross_entropy_cost(model, &[2, 0, 0, 8]), Ok(18));
         assert_eq!(
-            cross_entropy_cost(&norm, &[2, 1, 0, 8]),
+            cross_entropy_cost(model, &[2, 1, 0, 8]),
             Err(CodecError::Generic)
         );
         let table = EncodeTable::from_counts(&norm).unwrap();
@@ -81,6 +83,20 @@ mod tests {
                 DefaultPolicy::Disallowed,
                 Strategy::Fast,
                 SymbolEncoding::Rle,
+            ),
+            (
+                &[1, 1][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Fast,
+                SymbolEncoding::Basic,
+            ),
+            (
+                &[1, 1][..],
+                &empty,
+                DefaultPolicy::Allowed,
+                Strategy::Lazy,
+                SymbolEncoding::Basic,
             ),
             (
                 &[256, 256][..],
@@ -177,12 +193,14 @@ pub(super) fn fse_bit_cost(table: &EncodeTable, counts: &[u32]) -> Result<usize>
     Ok(cost >> ACCURACY_LOG)
 }
 
-pub(super) fn cross_entropy_cost(norm: &NormalizedCounts, counts: &[u32]) -> Result<usize> {
+pub(super) fn cross_entropy_cost(
+    (table_log, weights): (u8, &[i16]),
+    counts: &[u32],
+) -> Result<usize> {
     let shift = 8u8
-        .checked_sub(norm.table_log)
+        .checked_sub(table_log)
         .ok_or(CodecError::ParameterOutOfBounds)?;
-    let weights = norm
-        .counts
+    let weights = weights
         .get(..counts.len())
         .ok_or(CodecError::MaxSymbolValueTooSmall)?;
     let mut cost = 0;
@@ -233,7 +251,7 @@ pub(super) fn select_encoding_type(
             if matches!(previous, FseEncodingTable::Valid(_)) && total < 1000 {
                 return Ok(SymbolEncoding::Repeat);
             }
-            let log = alphabet.predefined().table_log;
+            let (log, _) = alphabet.predefined_model();
             let dynamic_min = ((1usize << log) * (10 - strategy as usize)) >> 3;
             if total < dynamic_min || most_frequent < (total >> (log - 1)) {
                 return Ok(SymbolEncoding::Basic);
@@ -241,7 +259,7 @@ pub(super) fn select_encoding_type(
         }
     } else {
         let basic = if default_allowed {
-            Some(cross_entropy_cost(&alphabet.predefined(), counts)?)
+            Some(cross_entropy_cost(alphabet.predefined_model(), counts)?)
         } else {
             None
         };
@@ -289,7 +307,7 @@ pub(super) fn build_ctable(
             _ => Err(CodecError::Generic),
         },
         SymbolEncoding::Basic => {
-            let table = EncodeTable::from_counts(&alphabet.predefined())?;
+            let table = EncodeTable::from_counts(&alphabet.try_predefined()?)?;
             Ok((FseEncodingTable::CurrentOnly(table), 0))
         }
         SymbolEncoding::Compressed => {
