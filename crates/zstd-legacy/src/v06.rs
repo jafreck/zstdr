@@ -1868,24 +1868,41 @@ impl DecodeContext {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static FAIL_NEXT_DICTIONARY_RESERVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn ref_dict_content(context: &mut DecodeContext, content: &[u8]) -> Result<()> {
-    context.history.try_reserve(content.len())?;
+    let size = content.len();
+    #[cfg(test)]
+    let size = if FAIL_NEXT_DICTIONARY_RESERVE.replace(false) {
+        usize::MAX
+    } else {
+        size
+    };
+    context.history.try_reserve(size)?;
     check_continuity(context, false);
     context.history.extend_from_slice(content);
     Ok(())
 }
 
 fn load_entropy(context: &mut DecodeContext, src: &[u8]) -> Result<usize> {
-    let (huf, mut position) = huf_read_dtable_x4(src, HUFF_DTABLE_CAPACITY_LOG)
-        .map_err(|_| CodecError::CorruptedDictionary)?;
+    let format_error = |error| match error {
+        CodecError::AllocationFailed => error,
+        _ => CodecError::CorruptedDictionary,
+    };
+    let (huf, mut position) =
+        huf_read_dtable_x4(src, HUFF_DTABLE_CAPACITY_LOG).map_err(format_error)?;
     context.huf_table_x4 = Some(huf);
     for (table, max_symbol, max_log) in [
         (&mut context.off_table, MAX_OFF, OFF_FSE_LOG),
         (&mut context.ml_table, MAX_ML, ML_FSE_LOG),
         (&mut context.ll_table, MAX_LL, LL_FSE_LOG),
     ] {
-        let (next, size) = read_seq_table(&src[position..], max_symbol as u8, max_log)
-            .map_err(|_| CodecError::CorruptedDictionary)?;
+        let (next, size) =
+            read_seq_table(&src[position..], max_symbol as u8, max_log).map_err(format_error)?;
         *table = Some(next);
         position += size;
     }
@@ -1906,8 +1923,7 @@ impl DecodeContext {
     pub(crate) fn decompress_begin_using_dict(&mut self, dictionary: Option<&[u8]>) -> Result<()> {
         self.decompress_begin();
         if let Some(dictionary) = dictionary.filter(|bytes| !bytes.is_empty()) {
-            self.insert_dictionary(dictionary)
-                .map_err(|_| CodecError::CorruptedDictionary)?;
+            self.insert_dictionary(dictionary)?;
         }
         Ok(())
     }

@@ -141,6 +141,14 @@ impl LegacyStream {
             }
         }
     }
+
+    fn init_dictionary_compat(&mut self, dictionary: Option<&[u8]>) -> Result<Option<CodecError>> {
+        match self.init_dictionary(dictionary) {
+            Ok(()) => Ok(None),
+            Err(error @ CodecError::CorruptedDictionary) => Ok(Some(error)),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl fmt::Debug for LegacyDecoder {
@@ -159,15 +167,15 @@ impl LegacyDecoder {
     }
 
     /// Starts a frame with the C legacy dispatcher's dictionary handling.
-    /// Dictionary initialization errors are reported separately so decoding can
-    /// proceed with the state left by the versioned initializer. Errors creating
-    /// the decoder are returned directly.
+    /// A corrupt dictionary is reported separately so decoding can proceed with
+    /// the state left by the versioned initializer. Other errors, including
+    /// allocation failures, are returned directly.
     pub fn new_compat(
         version: LegacyVersion,
         dictionary: Option<&[u8]>,
     ) -> Result<(Self, Option<CodecError>)> {
         let mut stream = LegacyStream::new(version)?;
-        let dictionary_error = stream.init_dictionary(dictionary).err();
+        let dictionary_error = stream.init_dictionary_compat(dictionary)?;
         Ok((Self { stream }, dictionary_error))
     }
 
@@ -191,7 +199,7 @@ impl LegacyDecoder {
         dictionary: Option<&[u8]>,
     ) -> Result<Option<CodecError>> {
         if self.stream.version() == version {
-            Ok(self.stream.init_dictionary(dictionary).err())
+            self.stream.init_dictionary_compat(dictionary)
         } else {
             let (replacement, dictionary_error) = Self::new_compat(version, dictionary)?;
             *self = replacement;
@@ -224,6 +232,32 @@ pub mod v07;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_init_propagates_dictionary_allocation_failure() {
+        let version = LegacyVersion::V06;
+        let dictionary = Some(b"raw dictionary".as_slice());
+
+        v06::FAIL_NEXT_DICTIONARY_RESERVE.set(true);
+        assert!(matches!(
+            LegacyDecoder::new_compat(version, dictionary),
+            Err(CodecError::AllocationFailed)
+        ));
+
+        let mut reused = LegacyDecoder::new(LegacyVersion::V05, None).unwrap();
+        v06::FAIL_NEXT_DICTIONARY_RESERVE.set(true);
+        assert_eq!(
+            reused.reset_compat(version, dictionary),
+            Err(CodecError::AllocationFailed)
+        );
+
+        reused.reset_compat(version, None).unwrap();
+        v06::FAIL_NEXT_DICTIONARY_RESERVE.set(true);
+        assert_eq!(
+            reused.reset_compat(version, dictionary),
+            Err(CodecError::AllocationFailed)
+        );
+    }
 
     #[test]
     fn compatibility_init_keeps_the_state_of_a_failed_dictionary_load() {
