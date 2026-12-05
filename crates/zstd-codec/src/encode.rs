@@ -153,6 +153,10 @@ impl Default for CompressionEntropyTables {
     }
 }
 
+#[cfg(feature = "unsafe-accel")]
+use zstd_accel::RawSeq as SequenceDef;
+
+#[cfg(not(feature = "unsafe-accel"))]
 #[derive(Clone, Copy, Debug)]
 struct SequenceDef {
     /// An offset plus the repeat-offset count, or the repeat code 1, 2, or 3.
@@ -4583,9 +4587,16 @@ fn literals_compression_is_disabled(
     }
 }
 
+#[inline(always)]
 fn safecopy_literals(destination: &mut Vec<u8>, literals: &[u8]) {
-    // An exact slice copy needs neither the fast path's overread nor a padded buffer.
-    destination.extend_from_slice(literals);
+    match literals.len() {
+        0 => {}
+        1 => destination.push(literals[0]),
+        2 => destination.extend_from_slice(&[literals[0], literals[1]]),
+        3 => destination.extend_from_slice(&[literals[0], literals[1], literals[2]]),
+        4 => destination.extend_from_slice(&[literals[0], literals[1], literals[2], literals[3]]),
+        _ => destination.extend_from_slice(literals),
+    }
 }
 
 const REPCODE1_TO_OFFBASE: u32 = repcode_to_offbase(crate::RepeatCode::One);
@@ -5197,16 +5208,34 @@ fn seq_to_codes(store: &mut SequenceStore) -> bool {
 
     let count = store.sequences.len();
     debug_assert!(count <= store.max_sequences);
-    store.literal_length_codes.resize(count, 0);
-    store.offset_codes.resize(count, 0);
-    store.match_length_codes.resize(count, 0);
+    if store.literal_length_codes.len() < count {
+        store.literal_length_codes.resize(count, 0);
+    } else {
+        store.literal_length_codes.truncate(count);
+    }
+    if store.offset_codes.len() < count {
+        store.offset_codes.resize(count, 0);
+    } else {
+        store.offset_codes.truncate(count);
+    }
+    if store.match_length_codes.len() < count {
+        store.match_length_codes.resize(count, 0);
+    } else {
+        store.match_length_codes.truncate(count);
+    }
 
     let mut long_offsets = false;
-    for (index, seq) in store.sequences.iter().enumerate() {
+    for (((seq, ll_out), of_out), ml_out) in store
+        .sequences
+        .iter()
+        .zip(&mut store.literal_length_codes)
+        .zip(&mut store.offset_codes)
+        .zip(&mut store.match_length_codes)
+    {
         let offset_code = seq.offset_base.ilog2() as u8;
-        store.literal_length_codes[index] = literal_length_code(u32::from(seq.literal_length));
-        store.offset_codes[index] = offset_code;
-        store.match_length_codes[index] = match_length_code(u32::from(seq.match_length_base));
+        *ll_out = literal_length_code(u32::from(seq.literal_length));
+        *of_out = offset_code;
+        *ml_out = match_length_code(u32::from(seq.match_length_base));
         long_offsets |= usize::BITS == 32 && offset_code >= LONG_OFFSET_CODE_32;
     }
     match store.long_length {

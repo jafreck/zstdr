@@ -68,12 +68,7 @@ impl<'a> BitWriter<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn from_raw(
-        output: &'a mut [u8],
-        written: usize,
-        container: u64,
-        bit_pos: u32,
-    ) -> Self {
+    pub fn from_raw(output: &'a mut [u8], written: usize, container: u64, bit_pos: u32) -> Self {
         Self {
             output,
             written,
@@ -226,6 +221,28 @@ impl<'a> ReverseBitReader<'a> {
     #[inline(always)]
     pub fn advance_consumed(&mut self, bits: u32) {
         self.bits_consumed += bits;
+    }
+
+    #[inline(always)]
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    #[inline(always)]
+    pub fn raw_state(&self) -> (usize, u64, u32, bool) {
+        (
+            self.ptr,
+            self.container,
+            self.bits_consumed,
+            self.overflowed,
+        )
+    }
+
+    #[inline(always)]
+    pub fn set_raw_state(&mut self, ptr: usize, container: u64, bits_consumed: u32) {
+        self.ptr = ptr;
+        self.container = container;
+        self.bits_consumed = bits_consumed;
     }
 
     /// Reads exactly `width` bits; zero-bit state transitions are valid.

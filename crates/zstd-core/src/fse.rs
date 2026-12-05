@@ -462,6 +462,8 @@ enum EncodeTableStorage {
     Normalized {
         states: Vec<u16>,
         transforms: Vec<Option<SymbolTransform>>,
+        flat_transforms: Vec<FlatSymbolTransform>,
+        valid_mask_64: u64,
     },
 }
 
@@ -473,9 +475,96 @@ struct SymbolTransform {
 }
 
 impl SymbolTransform {
+    #[inline(always)]
     fn next_state(self, states: &[u16], value: u32, width: u8) -> u32 {
         let index = (value >> width) as i32 + self.delta_find_state;
         u32::from(states[index as usize])
+    }
+}
+
+/// Flat FSE symbol transform for branch-free sequence encoding.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlatSymbolTransform {
+    pub delta_find_state: i32,
+    pub delta_nb_bits: u32,
+}
+
+/// Pre-unpacked 64-symbol borrowed view of an [`EncodeTable`] covering all Zstd sequence alphabets
+/// (`LL <= 35`, `OF <= 31`, `ML <= 52`, `table_log <= 9`), unifying RLE and normalized tables
+/// with zero copying and fixed-size arrays so safe indexing has zero bounds checks.
+#[derive(Clone, Copy, Debug)]
+pub struct FlatEncodeTable<'a> {
+    pub table_log: u8,
+    pub states: &'a [u16; 512],
+    pub transforms: &'a [FlatSymbolTransform; 64],
+    pub valid_mask: u64,
+}
+
+static RLE_FLAT_STATES: [u16; 512] = [0; 512];
+static RLE_FLAT_TRANSFORMS: [FlatSymbolTransform; 64] = [FlatSymbolTransform {
+    delta_find_state: 0,
+    delta_nb_bits: 0,
+}; 64];
+
+impl EncodeTable {
+    /// Returns a zero-copy 64-symbol flat view of this table (when `table_log <= 9`).
+    #[inline(always)]
+    pub fn flat_64(&self) -> Option<FlatEncodeTable<'_>> {
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol >= 64 {
+                    return None;
+                }
+                Some(FlatEncodeTable {
+                    table_log: 0,
+                    states: &RLE_FLAT_STATES,
+                    transforms: &RLE_FLAT_TRANSFORMS,
+                    valid_mask: 1u64 << *rle_symbol,
+                })
+            }
+            EncodeTableStorage::Normalized {
+                states,
+                flat_transforms,
+                valid_mask_64,
+                ..
+            } => {
+                if self.table_log > 9 {
+                    return None;
+                }
+                let states: &[u16; 512] = states.get(..512)?.try_into().ok()?;
+                let transforms: &[FlatSymbolTransform; 64] =
+                    flat_transforms.get(..64)?.try_into().ok()?;
+                Some(FlatEncodeTable {
+                    table_log: self.table_log,
+                    states,
+                    transforms,
+                    valid_mask: *valid_mask_64,
+                })
+            }
+        }
+    }
+
+    /// Returns the initial raw state value for `last_symbol` (matching [`EncodeTable::start`]).
+    #[inline(always)]
+    pub fn start_value(&self, last_symbol: u8) -> Result<u32> {
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol != last_symbol {
+                    return Err(CodecError::ParameterOutOfBounds);
+                }
+                Ok(0)
+            }
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => {
+                let transform = transforms
+                    .get(usize::from(last_symbol))
+                    .copied()
+                    .flatten()
+                    .ok_or(CodecError::ParameterOutOfBounds)?;
+                Ok(u32::from(states[usize::from(transform.first_state_index)]))
+            }
+        }
     }
 }
 
@@ -551,16 +640,36 @@ impl EncodeTable {
         }
 
         let mut states = Vec::new();
-        states.try_reserve_exact(table_size)?;
-        states.resize(table_size, 0);
+        let states_len = table_size.max(512);
+        states.try_reserve_exact(states_len)?;
+        states.resize(states_len, 0);
         for (state, symbol) in table_symbols.into_iter().enumerate() {
             let index = &mut cumulative[usize::from(symbol)];
             states[*index] = (table_size + state) as u16;
             *index += 1;
         }
+        let mut flat_transforms = Vec::new();
+        let flat_len = transforms.len().max(64);
+        flat_transforms.try_reserve_exact(flat_len)?;
+        flat_transforms.resize(flat_len, FlatSymbolTransform::default());
+        let mut valid_mask_64 = 0u64;
+        for (sym, opt_t) in transforms.iter().enumerate().take(64) {
+            if let Some(t) = opt_t {
+                flat_transforms[sym] = FlatSymbolTransform {
+                    delta_find_state: t.delta_find_state,
+                    delta_nb_bits: t.delta_nb_bits,
+                };
+                valid_mask_64 |= 1u64 << sym;
+            }
+        }
         Ok(Self {
             table_log,
-            storage: EncodeTableStorage::Normalized { states, transforms },
+            storage: EncodeTableStorage::Normalized {
+                states,
+                transforms,
+                flat_transforms,
+                valid_mask_64,
+            },
         })
     }
 
@@ -581,7 +690,9 @@ impl EncodeTable {
                 },
                 &[0, 0],
             )),
-            EncodeTableStorage::Normalized { states, transforms } => transforms
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => transforms
                 .get(usize::from(symbol))
                 .copied()
                 .flatten()
@@ -614,21 +725,60 @@ impl EncodeTable {
     }
 
     /// The last symbol in decoding order seeds the state without emitting bits.
+    #[inline(always)]
     pub fn start(&self, last_symbol: u8) -> Result<EncodeState<'_>> {
-        let (transform, states) = self
-            .symbol_data(last_symbol)
-            .ok_or(CodecError::ParameterOutOfBounds)?;
-        Ok(EncodeState {
-            table: self,
-            value: u32::from(states[usize::from(transform.first_state_index)]),
-        })
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => {
+                if *rle_symbol != last_symbol {
+                    return Err(CodecError::ParameterOutOfBounds);
+                }
+                Ok(EncodeState {
+                    states: &[],
+                    transforms: &[],
+                    rle_symbol: Some(*rle_symbol),
+                    table_log: 0,
+                    value: 0,
+                })
+            }
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => {
+                let transform = transforms
+                    .get(usize::from(last_symbol))
+                    .copied()
+                    .flatten()
+                    .ok_or(CodecError::ParameterOutOfBounds)?;
+                Ok(EncodeState {
+                    states: states.as_slice(),
+                    transforms: transforms.as_slice(),
+                    rle_symbol: None,
+                    table_log: self.table_log,
+                    value: u32::from(states[usize::from(transform.first_state_index)]),
+                })
+            }
+        }
     }
 
     /// Begin a state without seeding it with a symbol.
+    #[inline(always)]
     pub fn start_unseeded(&self) -> EncodeState<'_> {
-        EncodeState {
-            table: self,
-            value: 1 << self.table_log,
+        match &self.storage {
+            EncodeTableStorage::Rle(rle_symbol) => EncodeState {
+                states: &[],
+                transforms: &[],
+                rle_symbol: Some(*rle_symbol),
+                table_log: 0,
+                value: 1,
+            },
+            EncodeTableStorage::Normalized {
+                states, transforms, ..
+            } => EncodeState {
+                states: states.as_slice(),
+                transforms: transforms.as_slice(),
+                rle_symbol: None,
+                table_log: self.table_log,
+                value: 1 << self.table_log,
+            },
         }
     }
 
@@ -672,26 +822,50 @@ impl EncodeTable {
 
 #[derive(Debug)]
 pub struct EncodeState<'table> {
-    table: &'table EncodeTable,
+    states: &'table [u16],
+    transforms: &'table [Option<SymbolTransform>],
+    rle_symbol: Option<u8>,
+    table_log: u8,
     value: u32,
 }
 
 impl EncodeState<'_> {
+    /// Transitions the FSE state and returns `(bits_value, bit_width)` to emit.
     #[inline(always)]
-    pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
-        let (transform, states) = self
-            .table
-            .symbol_data(symbol)
+    pub fn step_bits(&mut self, symbol: u8) -> Result<(u64, u8)> {
+        if let Some(rle) = self.rle_symbol {
+            if rle != symbol {
+                return Err(CodecError::ParameterOutOfBounds);
+            }
+            self.value = 0;
+            return Ok((0, 0));
+        }
+        let transform = self
+            .transforms
+            .get(usize::from(symbol))
+            .copied()
+            .flatten()
             .ok_or(CodecError::ParameterOutOfBounds)?;
         let width = ((self.value + transform.delta_nb_bits) >> 16) as u8;
-        bits.write_bits_fast(u64::from(self.value), width)?;
-        self.value = transform.next_state(states, self.value, width);
-        Ok(())
+        let out = u64::from(self.value);
+        self.value = transform.next_state(self.states, self.value, width);
+        Ok((out, width))
+    }
+
+    #[inline(always)]
+    pub fn flush_bits(self) -> (u64, u8) {
+        (u64::from(self.value), self.table_log)
+    }
+
+    #[inline(always)]
+    pub fn encode_symbol(&mut self, symbol: u8, bits: &mut BitWriter<'_>) -> Result<()> {
+        let (out, width) = self.step_bits(symbol)?;
+        bits.write_bits_fast(out, width)
     }
 
     #[inline(always)]
     pub fn flush(self, bits: &mut BitWriter<'_>) -> Result<()> {
-        bits.write_bits_fast(u64::from(self.value), self.table.table_log)
+        bits.write_bits_fast(u64::from(self.value), self.table_log)
     }
 }
 
@@ -1437,6 +1611,8 @@ mod tests {
                         first_state_index: 31,
                     }),
                 ],
+                flat_transforms: Vec::new(),
+                valid_mask_64: 0,
             },
         };
         assert_eq!(encode_table.max_bits(1), Some(5));

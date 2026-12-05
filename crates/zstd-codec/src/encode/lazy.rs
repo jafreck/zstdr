@@ -154,6 +154,7 @@ impl Match {
     }
 }
 
+#[inline(always)]
 fn high_bit(value: u32) -> i32 {
     debug_assert_ne!(value, 0);
     31 - value.leading_zeros() as i32
@@ -198,6 +199,11 @@ fn chain_match_length(window: &Window, input: &[u8], index: u32, best: usize) ->
     } else {
         let candidate = prefix_at(window, index);
         let probe = best - 3;
+        #[cfg(feature = "unsafe-accel")]
+        {
+            zstd_accel::probe_and_count_match(input, candidate, probe)
+        }
+        #[cfg(not(feature = "unsafe-accel"))]
         if same_four(&input[probe..], &candidate[probe..]) {
             count(input, candidate)
         } else {
@@ -735,6 +741,7 @@ fn hc_find_best_match(
 
 type MatchMask = u64;
 
+#[inline(always)]
 fn row_next_index(head: &mut u8, mask: usize) -> usize {
     let next = usize::from(*head).wrapping_sub(1) & mask;
     let next = if next == 0 { mask } else { next };
@@ -742,6 +749,7 @@ fn row_next_index(head: &mut u8, mask: usize) -> usize {
     next
 }
 
+#[inline(always)]
 fn row_hash(state: &MatchState, index: u32, min_match: u32) -> u32 {
     hash_bytes_salted(
         prefix_at(&state.window, index),
@@ -751,6 +759,7 @@ fn row_hash(state: &MatchState, index: u32, min_match: u32) -> u32 {
     ) as u32
 }
 
+#[inline(always)]
 fn row_fill_hash_cache(state: &mut MatchState, min_match: u32, index: u32, limit: u32) {
     let index = index.max(state.window.dictionary_limit);
     for (slot, position) in (index..=limit).take(ROW_HASH_CACHE_SIZE).enumerate() {
@@ -759,6 +768,7 @@ fn row_fill_hash_cache(state: &mut MatchState, min_match: u32, index: u32, limit
     }
 }
 
+#[inline(always)]
 fn row_next_cached_hash(state: &mut MatchState, index: u32, min_match: u32) -> u32 {
     let next = row_hash(state, index + ROW_HASH_CACHE_SIZE as u32, min_match);
     std::mem::replace(
@@ -780,6 +790,7 @@ fn row_insert(state: &mut MatchState, index: u32, hash: u32, row_log: u32) {
     state.hash_table[start + position] = index;
 }
 
+#[inline(always)]
 fn row_update_range(
     state: &mut MatchState,
     range: Range<u32>,
@@ -798,6 +809,7 @@ fn row_update_range(
     }
 }
 
+#[inline(always)]
 fn row_update_internal(
     state: &mut MatchState,
     target: u32,
@@ -846,6 +858,11 @@ fn swar_eq8(chunk: &[u8; 8], splat: u64) -> u64 {
 
 #[inline(always)]
 fn row_match_mask(tags: &[u8], tag: u8, head: usize) -> MatchMask {
+    #[cfg(feature = "unsafe-accel")]
+    if let Some(mask) = zstd_accel::row_match_mask_simd(tags, tag, head) {
+        return mask;
+    }
+
     let splat = u64::from_ne_bytes([tag; 8]);
     let (chunks, _) = tags.as_chunks::<8>();
     let mut raw = 0u64;
@@ -920,27 +937,43 @@ fn row_find_best_match(
         row_next_cached_hash(state, current, min_match)
     };
     state.hash_salt_entropy = state.hash_salt_entropy.wrapping_add(hash);
-    let mut candidates = [0; ROW_HASH_MAX_ENTRIES];
-    let found = row_candidates(
-        state,
-        hash,
-        row_log,
-        window_low,
-        &mut attempts,
-        &mut candidates,
-    );
+
+    // Evaluate matches directly from the row tags/hash_table before inserting `current`,
+    // avoiding the 256-byte `candidates` stack zero-initialization on every byte position.
+    let mut best = Match::new(3);
+    {
+        let start = row_start(hash, row_log);
+        let entries = 1usize << row_log;
+        let tags = &state.tags[start..start + entries];
+        let head = usize::from(tags[0]) & (entries - 1);
+        let mut mask = row_match_mask(tags, (hash & ROW_HASH_TAG_MASK) as u8, head);
+        let window = &state.window;
+        let input = prefix_input(window, current, end);
+        let mut full_match = false;
+        while mask != 0 && attempts != 0 {
+            let slot = (head + mask.trailing_zeros() as usize) & (entries - 1);
+            mask &= mask - 1;
+            if slot == 0 {
+                continue;
+            }
+            let candidate = state.hash_table[start + slot];
+            if candidate < window_low {
+                break;
+            }
+            attempts -= 1;
+            if !full_match {
+                let length = chain_match_length(window, input, candidate, best.length);
+                if best.consider(length, current - candidate) && length == input.len() {
+                    full_match = true;
+                }
+            }
+        }
+    }
     row_insert(state, state.next_to_update, hash, row_log);
     state.next_to_update += 1;
 
     let window = &state.window;
     let input = prefix_input(window, current, end);
-    let mut best = Match::new(3);
-    for &candidate in &candidates[..found] {
-        let length = chain_match_length(window, input, candidate, best.length);
-        if best.consider(length, current - candidate) && length == input.len() {
-            break;
-        }
-    }
     match mode {
         DictionaryMode::DedicatedSearch => {
             let extra = if search_log > row_log {
@@ -966,6 +999,7 @@ fn row_find_best_match(
                 dictionary.row_hash_log + ROW_HASH_TAG_BITS,
                 min_match,
             );
+            let mut candidates = [0; ROW_HASH_MAX_ENTRIES];
             let found = row_candidates(
                 dictionary,
                 hash as u32,
@@ -1021,6 +1055,7 @@ fn search_max(
     }
 }
 
+#[inline(always)]
 fn rep_match_length(state: &MatchState, input: &[u8], current: u32, distance: u32) -> usize {
     if distance == 0 {
         return 0;
@@ -1034,6 +1069,372 @@ fn rep_match_length(state: &MatchState, input: &[u8], current: u32, distance: u3
         let from_end = u64::from(distance - prefix_distance);
         let index = (dictionary.window.next_index - from_end) as u32;
         dictionary_match_length(input, prefix_at(&dictionary.window, index), &window.prefix)
+    }
+}
+
+#[inline(always)]
+fn rep_match_length_no_dict(
+    prefix: &[u8],
+    origin: u32,
+    current: u32,
+    end: u32,
+    distance: u32,
+) -> usize {
+    if distance == 0 {
+        return 0;
+    }
+    let cur = (current - origin) as usize;
+    let input = &prefix[cur..(end - origin) as usize];
+    let candidate = &prefix[cur - distance as usize..];
+    #[cfg(feature = "unsafe-accel")]
+    {
+        zstd_accel::probe_and_count_match(input, candidate, 0)
+    }
+    #[cfg(not(feature = "unsafe-accel"))]
+    if same_four(input, candidate) {
+        4 + count(&input[4..], &candidate[4..])
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn rewind_match_no_dict(prefix: &[u8], origin: u32, anchor: u32, start: u32, distance: u32) -> u32 {
+    let start_rel = (start - origin) as usize;
+    let anchor_rel = (anchor - origin) as usize;
+    let previous = &prefix[..start_rel - distance as usize];
+    prefix[anchor_rel..start_rel]
+        .iter()
+        .rev()
+        .zip(previous.iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count() as u32
+}
+
+#[inline(always)]
+fn row_hash_const<const MLS: u32>(
+    prefix: &[u8],
+    origin: u32,
+    bits: u32,
+    salt: u64,
+    index: u32,
+) -> u32 {
+    hash_bytes_salted(&prefix[(index - origin) as usize..], bits, MLS, salt) as u32
+}
+
+#[inline(always)]
+fn row_fill_hash_cache_const<const MLS: u32>(state: &mut MatchState, index: u32, limit: u32) {
+    let origin = state.window.dictionary_limit;
+    let index = index.max(origin);
+    let bits = state.row_hash_log + ROW_HASH_TAG_BITS;
+    let salt = state.hash_salt;
+    let prefix = &state.window.prefix;
+    for (slot, position) in (index..=limit).take(ROW_HASH_CACHE_SIZE).enumerate() {
+        let hash = row_hash_const::<MLS>(prefix, origin, bits, salt, position);
+        state.hash_cache[(index as usize + slot) & ROW_HASH_CACHE_MASK] = hash;
+    }
+}
+
+#[inline(always)]
+fn row_next_cached_hash_const<const MLS: u32>(state: &mut MatchState, index: u32) -> u32 {
+    let origin = state.window.dictionary_limit;
+    let bits = state.row_hash_log + ROW_HASH_TAG_BITS;
+    let salt = state.hash_salt;
+    let next = row_hash_const::<MLS>(
+        &state.window.prefix,
+        origin,
+        bits,
+        salt,
+        index + ROW_HASH_CACHE_SIZE as u32,
+    );
+    std::mem::replace(
+        &mut state.hash_cache[index as usize & ROW_HASH_CACHE_MASK],
+        next,
+    )
+}
+
+#[inline(always)]
+fn row_insert_const<const ROW_LOG: u32>(state: &mut MatchState, index: u32, hash: u32) {
+    let mask = (1usize << ROW_LOG) - 1;
+    let start = ((hash >> ROW_HASH_TAG_BITS) as usize) << ROW_LOG;
+    let position = row_next_index(&mut state.tags[start], mask);
+    state.tags[start + position] = (hash & ROW_HASH_TAG_MASK) as u8;
+    state.hash_table[start + position] = index;
+}
+
+#[inline(never)]
+fn row_update_internal_const<const MLS: u32, const ROW_LOG: u32>(
+    state: &mut MatchState,
+    target: u32,
+) {
+    const SKIP_THRESHOLD: u32 = 384;
+    const MATCH_HEAD_UPDATES: u32 = 96;
+    const MATCH_TAIL_UPDATES: u32 = 32;
+
+    let mut index = state.next_to_update.max(state.window.dictionary_limit);
+    if target.saturating_sub(index) > SKIP_THRESHOLD {
+        for pos in index..index + MATCH_HEAD_UPDATES {
+            let hash = row_next_cached_hash_const::<MLS>(state, pos);
+            row_insert_const::<ROW_LOG>(state, pos, hash);
+        }
+        index = target - MATCH_TAIL_UPDATES;
+        row_fill_hash_cache_const::<MLS>(state, index, target + 1);
+    }
+    for pos in index..target {
+        let hash = row_next_cached_hash_const::<MLS>(state, pos);
+        row_insert_const::<ROW_LOG>(state, pos, hash);
+    }
+    state.next_to_update = target;
+}
+
+#[inline(never)]
+fn row_find_best_match_no_dict<const MLS: u32, const ROW_LOG: u32>(
+    state: &mut MatchState,
+    current: u32,
+    end: u32,
+) -> Match {
+    let entries = 1usize << ROW_LOG;
+    let mask_idx = entries - 1;
+    let search_log = state.parameters.search_log;
+    let mut attempts = 1usize << search_log.min(ROW_LOG);
+    let window_low = state.get_lowest_prefix_index(current, state.parameters.window_log);
+    let origin = state.window.dictionary_limit;
+    let hash = if state.lazy_skipping {
+        state.next_to_update = current;
+        let bits = state.row_hash_log + ROW_HASH_TAG_BITS;
+        row_hash_const::<MLS>(&state.window.prefix, origin, bits, state.hash_salt, current)
+    } else {
+        if state.next_to_update != current {
+            row_update_internal_const::<MLS, ROW_LOG>(state, current);
+        }
+        row_next_cached_hash_const::<MLS>(state, current)
+    };
+    state.hash_salt_entropy = state.hash_salt_entropy.wrapping_add(hash);
+
+    let start = ((hash >> ROW_HASH_TAG_BITS) as usize) << ROW_LOG;
+    let tag = (hash & ROW_HASH_TAG_MASK) as u8;
+    let mut best = Match::new(3);
+    let row_tags = &mut state.tags[start..start + entries];
+    let row_table = &mut state.hash_table[start..start + entries];
+    let head = usize::from(row_tags[0]) & mask_idx;
+    let mut mask = row_match_mask(row_tags, tag, head);
+    let prefix = &state.window.prefix;
+    let cur_rel = (current - origin) as usize;
+    let end_rel = (end - origin) as usize;
+    let input = &prefix[cur_rel..end_rel];
+    let mut full_match = false;
+    while mask != 0 && attempts != 0 {
+        let slot = (head + mask.trailing_zeros() as usize) & mask_idx;
+        mask &= mask - 1;
+        if slot == 0 {
+            continue;
+        }
+        let candidate = row_table[slot];
+        if candidate < window_low {
+            break;
+        }
+        attempts -= 1;
+        if !full_match {
+            let cand_slice = &prefix[(candidate - origin) as usize..];
+            let probe = best.length - 3;
+            #[cfg(feature = "unsafe-accel")]
+            let length = zstd_accel::probe_and_count_match(input, cand_slice, probe);
+            #[cfg(not(feature = "unsafe-accel"))]
+            let length = if same_four(&input[probe..], &cand_slice[probe..]) {
+                count(input, cand_slice)
+            } else {
+                0
+            };
+            if best.consider(length, current - candidate) && length == input.len() {
+                full_match = true;
+            }
+        }
+    }
+
+    let next_head = {
+        let next = head.wrapping_sub(1) & mask_idx;
+        if next == 0 {
+            mask_idx
+        } else {
+            next
+        }
+    };
+    row_tags[0] = next_head as u8;
+    row_tags[next_head] = tag;
+    row_table[next_head] = state.next_to_update;
+    state.next_to_update += 1;
+
+    best
+}
+
+#[inline(never)]
+fn compress_block_lazy_row_no_dict<const MLS: u32, const ROW_LOG: u32, const DEPTH: u8>(
+    state: &mut MatchState,
+    sequences: &mut SequenceStore,
+    reps: &mut [u32; 3],
+    source: Range<u32>,
+) -> Result<usize> {
+    let Range {
+        start: block_start,
+        end,
+    } = source;
+    let origin = state.window.dictionary_limit;
+    if block_start < origin || block_start > end || u64::from(end) > state.window.next_index {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let available = (block_start - origin) as usize;
+    let mut current = block_start.saturating_add(u32::from(available == 0));
+    let mut anchor = block_start;
+    let [mut first, mut second, _] = *reps;
+    let mut saved = [0u32; 2];
+    let low = state.get_lowest_prefix_index(current, state.parameters.window_log);
+    let max_distance = current - low;
+    if first > max_distance {
+        saved[0] = std::mem::take(&mut first);
+    }
+    if second > max_distance {
+        saved[1] = std::mem::take(&mut second);
+    }
+
+    state.lazy_skipping = false;
+    let limit = end.saturating_sub((HASH_READ_SIZE + ROW_HASH_CACHE_SIZE) as u32);
+    row_fill_hash_cache_const::<MLS>(state, state.next_to_update, limit);
+
+    while current < limit {
+        let mut start = current + 1;
+        let mut best = Match {
+            length: rep_match_length_no_dict(&state.window.prefix, origin, start, end, first),
+            offbase: REPCODE1_TO_OFFBASE,
+        };
+        if best.length < 4 || DEPTH != 0 {
+            let candidate = row_find_best_match_no_dict::<MLS, ROW_LOG>(state, current, end);
+            if candidate.length > best.length {
+                best = candidate;
+                start = current;
+            }
+        }
+
+        if best.length < 4 {
+            let step = ((current - anchor) >> SEARCH_STRENGTH) + 1;
+            current = current.saturating_add(step);
+            state.lazy_skipping = step > LAZY_SKIPPING_STEP;
+            continue;
+        }
+
+        'lookahead: loop {
+            for delay in 1..=DEPTH {
+                if current >= limit {
+                    break 'lookahead;
+                }
+                current += 1;
+                let rep =
+                    rep_match_length_no_dict(&state.window.prefix, origin, current, end, first);
+                let weight = i32::from(delay) + 2;
+                if rep >= 4 && rep as i32 * weight > best.gain(weight) + 1 {
+                    best = Match {
+                        length: rep,
+                        offbase: REPCODE1_TO_OFFBASE,
+                    };
+                    start = current;
+                }
+
+                let candidate = row_find_best_match_no_dict::<MLS, ROW_LOG>(state, current, end);
+                let delay_cost = i32::from(delay) * 3 + 1;
+                if candidate.length >= 4 && candidate.gain(4) > best.gain(4) + delay_cost {
+                    best = candidate;
+                    start = current;
+                    continue 'lookahead;
+                }
+            }
+            break;
+        }
+
+        if offbase_is_offset(best.offbase) {
+            let distance = offbase_to_offset(best.offbase);
+            let rewind =
+                rewind_match_no_dict(&state.window.prefix, origin, anchor, start, distance);
+            start -= rewind;
+            best.length += rewind as usize;
+            second = first;
+            first = distance;
+        }
+        sequences.store_seq(
+            &state.window.prefix[(anchor - origin) as usize..(start - origin) as usize],
+            best.offbase,
+            best.length,
+        )?;
+        current = start + best.length as u32;
+        anchor = current;
+        if state.lazy_skipping {
+            row_fill_hash_cache_const::<MLS>(state, state.next_to_update, limit);
+            state.lazy_skipping = false;
+        }
+
+        while current <= limit {
+            let length =
+                rep_match_length_no_dict(&state.window.prefix, origin, current, end, second);
+            if length < 4 {
+                break;
+            }
+            std::mem::swap(&mut first, &mut second);
+            sequences.store_seq(&[], REPCODE1_TO_OFFBASE, length)?;
+            current += length as u32;
+            anchor = current;
+        }
+    }
+
+    if saved[0] != 0 && first != 0 {
+        saved[1] = saved[0];
+    }
+    reps[0] = if first != 0 { first } else { saved[0] };
+    reps[1] = if second != 0 { second } else { saved[1] };
+    Ok((end - anchor) as usize)
+}
+
+fn dispatch_lazy_row_no_dict(
+    state: &mut MatchState,
+    sequences: &mut SequenceStore,
+    reps: &mut [u32; 3],
+    source: Range<u32>,
+    depth: u8,
+) -> Result<usize> {
+    let mls = state.parameters.min_match.clamp(4, 6);
+    let row_log = state.parameters.search_log.clamp(4, 6);
+    macro_rules! dispatch {
+        ($d:literal) => {
+            match (mls, row_log) {
+                (4, 4) => {
+                    compress_block_lazy_row_no_dict::<4, 4, $d>(state, sequences, reps, source)
+                }
+                (4, 5) => {
+                    compress_block_lazy_row_no_dict::<4, 5, $d>(state, sequences, reps, source)
+                }
+                (4, 6) => {
+                    compress_block_lazy_row_no_dict::<4, 6, $d>(state, sequences, reps, source)
+                }
+                (5, 4) => {
+                    compress_block_lazy_row_no_dict::<5, 4, $d>(state, sequences, reps, source)
+                }
+                (5, 5) => {
+                    compress_block_lazy_row_no_dict::<5, 5, $d>(state, sequences, reps, source)
+                }
+                (5, 6) => {
+                    compress_block_lazy_row_no_dict::<5, 6, $d>(state, sequences, reps, source)
+                }
+                (6, 4) => {
+                    compress_block_lazy_row_no_dict::<6, 4, $d>(state, sequences, reps, source)
+                }
+                (6, 5) => {
+                    compress_block_lazy_row_no_dict::<6, 5, $d>(state, sequences, reps, source)
+                }
+                _ => compress_block_lazy_row_no_dict::<6, 6, $d>(state, sequences, reps, source),
+            }
+        };
+    }
+    match depth {
+        0 => dispatch!(0),
+        1 => dispatch!(1),
+        _ => dispatch!(2),
     }
 }
 
@@ -1064,6 +1465,13 @@ pub(super) fn compress_block_lazy_generic(
     depth: u8,
     mode: DictionaryMode,
 ) -> Result<usize> {
+    if mode == DictionaryMode::None
+        && method == SearchMethod::RowHash
+        && state.window.low_limit == state.window.dictionary_limit
+        && depth <= 2
+    {
+        return dispatch_lazy_row_no_dict(state, sequences, reps, source, depth);
+    }
     let Range {
         start: block_start,
         end,

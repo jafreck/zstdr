@@ -297,6 +297,88 @@ impl FastSearch<'_> {
     }
 }
 
+#[cfg(feature = "unsafe-accel")]
+fn compress_block_fast_no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
+    state: &mut MatchState,
+    store: &mut SequenceStore,
+    reps: &mut Repcodes,
+    source: Range<u32>,
+) -> Result<usize> {
+    let input = BlockInput::new(&state.window, source.clone())?;
+    let block_len = input.end - input.start;
+    let seq_avail = store.max_sequences.saturating_sub(store.sequences.len());
+    let lit_avail = store.max_literals.saturating_sub(store.literals.len());
+    if block_len > super::MAX_BLOCK_SIZE
+        || store.long_length != super::LongLength::None
+        || seq_avail < block_len / 4
+        || lit_avail < block_len
+    {
+        return compress_paired::<MLS, false, USE_CMOV>(state, store, reps, source);
+    }
+    let params = state.parameters;
+    if params.window_log >= u32::BITS {
+        return Err(CodecError::ParameterOutOfBounds);
+    }
+    let low = state.get_lowest_prefix_index(input.end as u32, params.window_log) as usize;
+    if low > input.start {
+        return Err(CodecError::WrongSourceSize);
+    }
+    let skip_first = input.start == low;
+    let first = (input.start as u32).saturating_add(u32::from(skip_first));
+    let rep_low = state.get_lowest_prefix_index(first, params.window_log);
+    let max_rep = (first - rep_low) as usize;
+
+    let hlog = params.hash_log;
+    check_hash_table(&state.hash_table, hlog, false)?;
+
+    let seq_need = block_len / 4;
+    if store.sequences.capacity() - store.sequences.len() < seq_need {
+        store.sequences.try_reserve(seq_need)?;
+    }
+    let lit_need = block_len + 16;
+    if store.literals.capacity() - store.literals.len() < lit_need {
+        store.literals.try_reserve(lit_need)?;
+    }
+
+    let stride = params.target_length.max(1) as usize + 1;
+    let mut offsets = [reps[0], reps[1]];
+    let mut saved = [0u32; 2];
+    for (offset, saved) in offsets.iter_mut().zip(&mut saved) {
+        if *offset as usize > max_rep {
+            *saved = std::mem::take(offset);
+        }
+    }
+
+    let (trailing, long_length) = zstd_accel::compress_block_fast_no_dict::<MLS>(
+        input.prefix,
+        input.origin,
+        input.start,
+        input.end,
+        low,
+        skip_first,
+        stride,
+        hlog,
+        &mut state.hash_table,
+        &mut offsets,
+        &mut store.sequences,
+        &mut store.literals,
+    );
+    store.long_length = match long_length {
+        zstd_accel::RawLongLength::None => super::LongLength::None,
+        zstd_accel::RawLongLength::Literal(idx) => super::LongLength::Literal(idx),
+        zstd_accel::RawLongLength::Match(idx) => super::LongLength::Match(idx),
+    };
+
+    if saved[0] != 0 && offsets[0] != 0 {
+        saved[1] = saved[0];
+    }
+    for ((rep, offset), saved) in reps.iter_mut().zip(offsets).zip(saved) {
+        *rep = if offset == 0 { saved } else { offset };
+    }
+    Ok(trailing)
+}
+
+#[cfg(not(feature = "unsafe-accel"))]
 fn compress_block_fast_no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
     state: &mut MatchState,
     store: &mut SequenceStore,

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/zstd-accel",
   "crates/zstd-core",
   "crates/zstd-legacy",
   "crates/zstd-codec",
@@ -10,3 +11,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

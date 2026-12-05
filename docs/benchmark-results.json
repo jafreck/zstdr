@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "environment": {
-    "timestamp_utc": "2026-12-05T10:17:54Z",
-    "git_commit": "e56a7b6",
+    "timestamp_utc": "2026-12-05T19:51:42Z",
+    "git_commit": "58995bb",
     "os": "Darwin 25.6.0 (arm64)",
     "cpu": "Apple M2 Max",
     "logical_cores": 12,
@@ -33,9 +33,14 @@
     }
   },
   "policy": {
-    "rs_files_scanned": 100,
-    "manifests_scanned": 6,
-    "total_loc": 79434,
+    "rs_files_scanned": 101,
+    "manifests_scanned": 7,
+    "total_loc": 81944,
+    "audited_unsafe_files": {
+      "crates/zstd-accel/src/lib.rs": 11
+    },
+    "audited_unsafe_total_keywords": 11,
+    "pure_safe_no_default_features_verified": true,
     "violations": [],
     "passed": true
   },
@@ -46,13 +51,13 @@
       "shards": 12,
       "bidirectional_levels_verified": 43,
       "bidirectional_bit_identical": 43,
-      "elapsed_seconds": 2.44,
+      "elapsed_seconds": 2.53,
       "passed": true
     },
     "pairwise_and_random_matrix": {
       "pairwise_configs_verified": 18,
       "seeded_random_cases_verified": 50,
-      "elapsed_seconds": 3.41,
+      "elapsed_seconds": 3.58,
       "passed": true
     }
   },
@@ -79,9 +84,9 @@
     },
     {
       "name": "zstdr_rust_src",
-      "size": 2787831,
-      "sha256": "067bdcca72ca3ca0deb772a75f157f3901f6cd2f189f01d5915eea4c24242979",
-      "description": "Concatenation of all 100 .rs source files in zstdr workspace",
+      "size": 2881038,
+      "sha256": "f855eb8ae6b30f8f70e3425e615b695ed6595d3e7a1fc7798a5b7eb113b8b1a2",
+      "description": "Concatenation of all 101 .rs source files in zstdr workspace",
       "kind": "rust_source_corpus"
     },
     {
@@ -131,63 +136,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 574.19,
-        "compress_iqr_mb_s": 9.9556,
-        "decompress_median_mb_s": 1964.18,
-        "decompress_iqr_mb_s": 18.7128,
+        "compress_median_mb_s": 565.83,
+        "compress_iqr_mb_s": 5.0505,
+        "decompress_median_mb_s": 1940.77,
+        "decompress_iqr_mb_s": 38.3323,
         "compress_samples": [
-          583.07,
-          578.25,
-          570.35,
-          574.19,
-          571.06
+          562.36,
+          565.83,
+          563.0,
+          568.56,
+          566.91
         ],
         "decompress_samples": [
-          1976.64,
-          1961.11,
-          1973.8,
-          1964.18,
-          1951.9
+          1929.93,
+          1940.77,
+          1960.86,
+          1908.51,
+          1954.24
         ]
       },
       "rust": {
-        "compress_median_mb_s": 384.76,
-        "compress_iqr_mb_s": 3.105,
-        "decompress_median_mb_s": 1104.75,
-        "decompress_iqr_mb_s": 11.5964,
+        "compress_median_mb_s": 482.66,
+        "compress_iqr_mb_s": 33.2481,
+        "decompress_median_mb_s": 1640.31,
+        "decompress_iqr_mb_s": 25.9257,
         "compress_samples": [
-          384.91,
-          380.58,
-          384.76,
-          385.2,
-          383.32
+          486.88,
+          482.66,
+          438.73,
+          479.72,
+          498.06
         ],
         "decompress_samples": [
-          1102.89,
-          1104.75,
-          1117.0,
-          1098.14,
-          1107.22
+          1660.08,
+          1640.31,
+          1638.79,
+          1638.37,
+          1668.93
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 577.43,
-        "compress_iqr_mb_s": 2.7058,
-        "decompress_median_mb_s": 1965.18,
-        "decompress_iqr_mb_s": 26.7633,
+        "compress_median_mb_s": 567.19,
+        "compress_iqr_mb_s": 12.3447,
+        "decompress_median_mb_s": 1941.0,
+        "decompress_iqr_mb_s": 78.4697,
         "compress_samples": [
-          576.7,
-          577.43,
-          574.1,
-          578.65,
-          577.56
+          580.48,
+          565.36,
+          573.75,
+          567.19,
+          564.18
         ],
         "decompress_samples": [
-          1963.63,
-          1970.38,
-          1965.18,
-          1951.15,
-          1997.93
+          1941.0,
+          1948.88,
+          1809.79,
+          1939.51,
+          1957.36
         ]
       }
     },
@@ -208,63 +213,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 526.44,
-        "compress_iqr_mb_s": 14.4576,
-        "decompress_median_mb_s": 1847.12,
-        "decompress_iqr_mb_s": 13.5998,
+        "compress_median_mb_s": 520.04,
+        "compress_iqr_mb_s": 3.4779,
+        "decompress_median_mb_s": 1840.43,
+        "decompress_iqr_mb_s": 11.7215,
         "compress_samples": [
-          526.44,
-          521.58,
-          520.16,
-          542.56,
-          528.1
+          522.03,
+          519.39,
+          521.59,
+          517.29,
+          520.04
         ],
         "decompress_samples": [
-          1845.64,
-          1843.81,
-          1858.86,
-          1857.79,
-          1847.12
+          1835.31,
+          1840.43,
+          1840.45,
+          1837.4,
+          1855.71
         ]
       },
       "rust": {
-        "compress_median_mb_s": 342.24,
-        "compress_iqr_mb_s": 2.1914,
-        "decompress_median_mb_s": 1089.4,
-        "decompress_iqr_mb_s": 5.7526,
+        "compress_median_mb_s": 441.31,
+        "compress_iqr_mb_s": 5.5004,
+        "decompress_median_mb_s": 1571.39,
+        "decompress_iqr_mb_s": 26.0818,
         "compress_samples": [
-          341.91,
-          343.92,
-          342.24,
-          340.81,
-          343.17
+          439.59,
+          440.29,
+          441.31,
+          443.09,
+          447.79
         ],
         "decompress_samples": [
-          1086.85,
-          1089.4,
-          1090.73,
-          1083.56,
-          1091.18
+          1568.45,
+          1571.39,
+          1559.86,
+          1572.53,
+          1607.94
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 524.32,
-        "compress_iqr_mb_s": 7.0778,
-        "decompress_median_mb_s": 1849.61,
-        "decompress_iqr_mb_s": 21.4305,
+        "compress_median_mb_s": 519.63,
+        "compress_iqr_mb_s": 6.374,
+        "decompress_median_mb_s": 1846.34,
+        "decompress_iqr_mb_s": 7.8059,
         "compress_samples": [
-          519.17,
-          530.6,
-          523.27,
-          524.32,
-          526.0
+          525.75,
+          517.29,
+          517.74,
+          522.03,
+          519.63
         ],
         "decompress_samples": [
-          1832.11,
-          1859.57,
-          1844.77,
-          1860.16,
-          1849.61
+          1850.66,
+          1843.37,
+          1840.58,
+          1848.9,
+          1846.34
         ]
       }
     },
@@ -285,63 +290,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 504.23,
-        "compress_iqr_mb_s": 9.7039,
-        "decompress_median_mb_s": 1756.29,
-        "decompress_iqr_mb_s": 51.1771,
+        "compress_median_mb_s": 493.25,
+        "compress_iqr_mb_s": 5.4168,
+        "decompress_median_mb_s": 1729.45,
+        "decompress_iqr_mb_s": 24.2939,
         "compress_samples": [
-          504.23,
-          507.84,
-          498.04,
-          507.92,
-          498.31
+          494.01,
+          495.24,
+          493.11,
+          493.25,
+          485.31
         ],
         "decompress_samples": [
-          1743.62,
-          1756.29,
-          1801.99,
-          1787.85,
-          1743.86
+          1736.91,
+          1729.45,
+          1739.51,
+          1721.54,
+          1706.28
         ]
       },
       "rust": {
-        "compress_median_mb_s": 332.35,
-        "compress_iqr_mb_s": 6.2862,
-        "decompress_median_mb_s": 1008.33,
-        "decompress_iqr_mb_s": 17.1207,
+        "compress_median_mb_s": 418.91,
+        "compress_iqr_mb_s": 8.2822,
+        "decompress_median_mb_s": 1411.67,
+        "decompress_iqr_mb_s": 12.0468,
         "compress_samples": [
-          331.2,
-          341.92,
-          332.35,
-          331.07,
-          332.92
+          420.21,
+          425.52,
+          414.86,
+          414.31,
+          418.91
         ],
         "decompress_samples": [
-          1032.87,
-          1017.18,
-          1007.51,
-          1008.29,
-          1008.33
+          1418.61,
+          1411.67,
+          1414.05,
+          1404.94,
+          1403.63
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 503.42,
-        "compress_iqr_mb_s": 8.0812,
-        "decompress_median_mb_s": 1755.58,
-        "decompress_iqr_mb_s": 29.7117,
+        "compress_median_mb_s": 491.38,
+        "compress_iqr_mb_s": 18.9016,
+        "decompress_median_mb_s": 1726.5,
+        "decompress_iqr_mb_s": 12.4139,
         "compress_samples": [
-          503.42,
-          500.46,
-          513.41,
-          506.46,
-          503.25
+          496.04,
+          480.67,
+          496.29,
+          491.38,
+          473.86
         ],
         "decompress_samples": [
-          1757.77,
-          1798.55,
-          1755.58,
-          1746.71,
-          1750.19
+          1726.5,
+          1732.32,
+          1723.93,
+          1730.47,
+          1714.03
         ]
       }
     },
@@ -362,63 +367,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 446.72,
-        "compress_iqr_mb_s": 6.5548,
-        "decompress_median_mb_s": 1613.88,
-        "decompress_iqr_mb_s": 12.2413,
+        "compress_median_mb_s": 441.67,
+        "compress_iqr_mb_s": 2.727,
+        "decompress_median_mb_s": 1609.8,
+        "decompress_iqr_mb_s": 23.8823,
         "compress_samples": [
-          452.98,
-          449.14,
-          443.17,
-          445.84,
-          446.72
+          442.96,
+          443.74,
+          439.74,
+          441.5,
+          441.67
         ],
         "decompress_samples": [
-          1609.06,
-          1630.94,
-          1613.88,
-          1612.07,
-          1614.66
+          1613.75,
+          1605.96,
+          1585.64,
+          1625.62,
+          1609.8
         ]
       },
       "rust": {
-        "compress_median_mb_s": 314.47,
-        "compress_iqr_mb_s": 2.8026,
-        "decompress_median_mb_s": 941.2,
-        "decompress_iqr_mb_s": 3.703,
+        "compress_median_mb_s": 372.68,
+        "compress_iqr_mb_s": 10.3124,
+        "decompress_median_mb_s": 1330.87,
+        "decompress_iqr_mb_s": 29.3219,
         "compress_samples": [
-          314.47,
-          314.81,
-          311.57,
-          316.74,
-          314.38
+          369.33,
+          383.29,
+          372.68,
+          372.55,
+          379.22
         ],
         "decompress_samples": [
-          941.2,
-          942.85,
-          937.27,
-          940.2,
-          942.03
+          1329.39,
+          1359.78,
+          1330.87,
+          1351.92,
+          1323.66
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 448.89,
-        "compress_iqr_mb_s": 3.7399,
-        "decompress_median_mb_s": 1625.57,
-        "decompress_iqr_mb_s": 18.8105,
+        "compress_median_mb_s": 442.78,
+        "compress_iqr_mb_s": 50.4389,
+        "decompress_median_mb_s": 1599.59,
+        "decompress_iqr_mb_s": 17.6881,
         "compress_samples": [
-          448.89,
-          446.99,
-          452.43,
-          448.07,
-          450.11
+          442.78,
+          445.65,
+          441.75,
+          347.84,
+          444.82
         ],
         "decompress_samples": [
-          1629.54,
-          1627.28,
-          1610.44,
-          1625.57,
-          1608.76
+          1599.59,
+          1616.1,
+          1593.73,
+          1596.61,
+          1609.62
         ]
       }
     },
@@ -439,63 +444,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 423.76,
-        "compress_iqr_mb_s": 2.9865,
-        "decompress_median_mb_s": 1687.32,
-        "decompress_iqr_mb_s": 16.5957,
+        "compress_median_mb_s": 417.24,
+        "compress_iqr_mb_s": 39.6183,
+        "decompress_median_mb_s": 1664.25,
+        "decompress_iqr_mb_s": 186.1308,
         "compress_samples": [
-          423.64,
-          425.24,
-          421.05,
-          423.76,
-          425.43
+          421.08,
+          414.31,
+          420.62,
+          348.15,
+          417.24
         ],
         "decompress_samples": [
-          1673.39,
-          1687.32,
-          1679.92,
-          1687.75,
-          1698.75
+          1653.0,
+          1675.4,
+          1675.02,
+          1325.16,
+          1664.25
         ]
       },
       "rust": {
-        "compress_median_mb_s": 293.5,
-        "compress_iqr_mb_s": 3.8184,
-        "decompress_median_mb_s": 958.75,
-        "decompress_iqr_mb_s": 5.186,
+        "compress_median_mb_s": 347.76,
+        "compress_iqr_mb_s": 5.558,
+        "decompress_median_mb_s": 1394.89,
+        "decompress_iqr_mb_s": 13.6851,
         "compress_samples": [
-          293.5,
-          294.39,
-          292.06,
-          291.94,
-          297.25
+          343.16,
+          350.45,
+          350.17,
+          347.76,
+          346.35
         ],
         "decompress_samples": [
-          953.98,
-          960.08,
-          955.03,
-          958.75,
-          959.3
+          1396.53,
+          1384.95,
+          1394.89,
+          1409.98,
+          1394.19
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 423.61,
-        "compress_iqr_mb_s": 2.3608,
-        "decompress_median_mb_s": 1688.89,
-        "decompress_iqr_mb_s": 9.2716,
+        "compress_median_mb_s": 420.24,
+        "compress_iqr_mb_s": 16.7472,
+        "decompress_median_mb_s": 1670.63,
+        "decompress_iqr_mb_s": 10.0394,
         "compress_samples": [
-          423.09,
-          423.61,
-          423.79,
-          421.45,
-          425.48
+          417.03,
+          423.43,
+          420.24,
+          393.83,
+          420.92
         ],
         "decompress_samples": [
-          1690.64,
-          1686.21,
-          1682.47,
-          1688.89,
-          1696.58
+          1667.57,
+          1671.09,
+          1657.04,
+          1673.6,
+          1670.63
         ]
       }
     },
@@ -516,63 +521,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 420.93,
-        "compress_iqr_mb_s": 11.7777,
-        "decompress_median_mb_s": 1697.62,
-        "decompress_iqr_mb_s": 42.2127,
+        "compress_median_mb_s": 407.23,
+        "compress_iqr_mb_s": 9.3949,
+        "decompress_median_mb_s": 1666.18,
+        "decompress_iqr_mb_s": 38.7069,
         "compress_samples": [
-          434.34,
-          417.03,
-          417.92,
-          420.93,
-          424.16
+          395.1,
+          408.74,
+          412.33,
+          407.18,
+          407.23
         ],
         "decompress_samples": [
-          1723.24,
-          1709.84,
-          1694.18,
-          1697.62,
-          1654.48
+          1621.83,
+          1690.69,
+          1667.04,
+          1666.18,
+          1658.49
         ]
       },
       "rust": {
-        "compress_median_mb_s": 303.96,
-        "compress_iqr_mb_s": 3.0059,
-        "decompress_median_mb_s": 955.35,
-        "decompress_iqr_mb_s": 9.2314,
+        "compress_median_mb_s": 358.36,
+        "compress_iqr_mb_s": 6.6467,
+        "decompress_median_mb_s": 1375.32,
+        "decompress_iqr_mb_s": 24.6923,
         "compress_samples": [
-          304.09,
-          303.96,
-          304.51,
-          302.5,
-          300.09
+          354.51,
+          358.36,
+          351.64,
+          359.74,
+          359.71
         ],
         "decompress_samples": [
-          955.9,
-          954.95,
-          955.35,
-          959.94,
-          942.42
+          1363.6,
+          1384.6,
+          1356.82,
+          1385.21,
+          1375.32
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 419.53,
-        "compress_iqr_mb_s": 5.7036,
-        "decompress_median_mb_s": 1693.42,
-        "decompress_iqr_mb_s": 20.0232,
+        "compress_median_mb_s": 412.87,
+        "compress_iqr_mb_s": 5.8176,
+        "decompress_median_mb_s": 1674.48,
+        "decompress_iqr_mb_s": 22.2359,
         "compress_samples": [
-          420.05,
-          419.53,
-          415.5,
-          421.35,
-          414.49
+          407.42,
+          412.58,
+          412.87,
+          414.88,
+          416.76
         ],
         "decompress_samples": [
-          1711.45,
-          1693.42,
-          1689.68,
-          1696.75,
-          1678.47
+          1674.48,
+          1686.56,
+          1672.06,
+          1644.91,
+          1674.88
         ]
       }
     },
@@ -593,63 +598,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 182.67,
-        "compress_iqr_mb_s": 5.6959,
-        "decompress_median_mb_s": 1721.49,
-        "decompress_iqr_mb_s": 36.6673,
+        "compress_median_mb_s": 179.9,
+        "compress_iqr_mb_s": 3.1096,
+        "decompress_median_mb_s": 1687.34,
+        "decompress_iqr_mb_s": 46.1223,
         "compress_samples": [
-          184.14,
-          180.6,
-          188.78,
-          182.67,
-          180.93
+          179.9,
+          182.41,
+          178.44,
+          180.54,
+          178.29
         ],
         "decompress_samples": [
-          1725.75,
-          1718.87,
-          1782.83,
-          1721.49,
-          1716.38
+          1657.24,
+          1714.73,
+          1682.63,
+          1687.34,
+          1717.39
         ]
       },
       "rust": {
-        "compress_median_mb_s": 119.29,
-        "compress_iqr_mb_s": 3.1924,
-        "decompress_median_mb_s": 970.23,
-        "decompress_iqr_mb_s": 19.6605,
+        "compress_median_mb_s": 150.6,
+        "compress_iqr_mb_s": 2.8389,
+        "decompress_median_mb_s": 1407.08,
+        "decompress_iqr_mb_s": 41.9415,
         "compress_samples": [
-          119.29,
-          121.39,
-          120.29,
-          117.3,
-          118.0
+          149.35,
+          151.8,
+          150.6,
+          149.87,
+          153.11
         ],
         "decompress_samples": [
-          970.08,
-          997.38,
-          970.23,
-          960.9,
-          972.92
+          1435.83,
+          1398.74,
+          1407.08,
+          1395.63,
+          1442.42
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 182.13,
-        "compress_iqr_mb_s": 2.2707,
-        "decompress_median_mb_s": 1722.31,
-        "decompress_iqr_mb_s": 25.9432,
+        "compress_median_mb_s": 177.78,
+        "compress_iqr_mb_s": 3.8791,
+        "decompress_median_mb_s": 1703.79,
+        "decompress_iqr_mb_s": 32.2887,
         "compress_samples": [
-          185.28,
-          183.09,
-          182.13,
-          181.9,
-          181.93
+          180.7,
+          177.78,
+          176.25,
+          180.83,
+          177.53
         ],
         "decompress_samples": [
-          1717.19,
-          1761.95,
-          1722.31,
-          1726.04,
-          1718.91
+          1703.56,
+          1722.13,
+          1706.84,
+          1703.79,
+          1660.83
         ]
       }
     },
@@ -670,63 +675,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 130.92,
-        "compress_iqr_mb_s": 1.6244,
-        "decompress_median_mb_s": 1825.6,
-        "decompress_iqr_mb_s": 18.8273,
+        "compress_median_mb_s": 127.42,
+        "compress_iqr_mb_s": 13.6138,
+        "decompress_median_mb_s": 1799.47,
+        "decompress_iqr_mb_s": 69.7195,
         "compress_samples": [
-          129.78,
-          130.25,
-          132.02,
-          131.26,
-          130.92
+          131.32,
+          129.38,
+          107.23,
+          127.42,
+          126.24
         ],
         "decompress_samples": [
-          1799.98,
-          1825.6,
-          1824.81,
-          1831.93,
-          1830.51
+          1824.18,
+          1824.54,
+          1724.08,
+          1785.21,
+          1799.47
         ]
       },
       "rust": {
-        "compress_median_mb_s": 87.02,
-        "compress_iqr_mb_s": 1.5598,
-        "decompress_median_mb_s": 1005.86,
-        "decompress_iqr_mb_s": 9.0026,
+        "compress_median_mb_s": 108.47,
+        "compress_iqr_mb_s": 1.2604,
+        "decompress_median_mb_s": 1454.53,
+        "decompress_iqr_mb_s": 22.7357,
         "compress_samples": [
-          87.39,
-          86.88,
-          87.02,
-          86.91,
-          89.52
+          108.74,
+          107.29,
+          108.6,
+          107.53,
+          108.47
         ],
         "decompress_samples": [
-          1000.1,
-          1015.19,
-          1003.57,
-          1006.49,
-          1005.86
+          1459.58,
+          1454.53,
+          1460.92,
+          1452.87,
+          1422.15
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 131.45,
-        "compress_iqr_mb_s": 4.1472,
-        "decompress_median_mb_s": 1819.14,
-        "decompress_iqr_mb_s": 21.9431,
+        "compress_median_mb_s": 126.06,
+        "compress_iqr_mb_s": 2.9899,
+        "decompress_median_mb_s": 1789.28,
+        "decompress_iqr_mb_s": 23.1912,
         "compress_samples": [
-          135.12,
-          131.45,
-          133.78,
-          130.84,
-          129.77
+          129.08,
+          125.94,
+          126.06,
+          125.97,
+          128.81
         ],
         "decompress_samples": [
-          1819.14,
-          1804.96,
-          1824.56,
-          1805.76,
-          1830.04
+          1804.29,
+          1802.88,
+          1789.28,
+          1778.17,
+          1782.62
         ]
       }
     },
@@ -747,63 +752,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 116.42,
-        "compress_iqr_mb_s": 1.5222,
-        "decompress_median_mb_s": 1859.48,
-        "decompress_iqr_mb_s": 20.3828,
+        "compress_median_mb_s": 111.02,
+        "compress_iqr_mb_s": 6.8585,
+        "decompress_median_mb_s": 1847.06,
+        "decompress_iqr_mb_s": 42.9082,
         "compress_samples": [
-          117.58,
-          115.94,
-          116.42,
-          116.59,
-          115.19
+          111.02,
+          106.97,
+          109.73,
+          113.48,
+          116.94
         ],
         "decompress_samples": [
-          1858.66,
-          1863.51,
-          1859.48,
-          1866.58,
-          1830.67
+          1838.46,
+          1841.07,
+          1847.06,
+          1873.61,
+          1891.74
         ]
       },
       "rust": {
-        "compress_median_mb_s": 76.07,
-        "compress_iqr_mb_s": 0.7378,
-        "decompress_median_mb_s": 1014.75,
-        "decompress_iqr_mb_s": 8.9332,
+        "compress_median_mb_s": 95.17,
+        "compress_iqr_mb_s": 4.8595,
+        "decompress_median_mb_s": 1481.98,
+        "decompress_iqr_mb_s": 40.8582,
         "compress_samples": [
-          76.57,
-          76.24,
-          75.79,
-          75.55,
-          76.07
+          90.04,
+          95.17,
+          95.52,
+          98.86,
+          94.62
         ],
         "decompress_samples": [
-          1017.25,
-          1014.75,
-          1017.37,
-          1013.38,
-          1003.37
+          1472.38,
+          1481.98,
+          1463.85,
+          1494.41,
+          1523.53
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 117.44,
-        "compress_iqr_mb_s": 2.7833,
-        "decompress_median_mb_s": 1862.56,
-        "decompress_iqr_mb_s": 16.894,
+        "compress_median_mb_s": 110.02,
+        "compress_iqr_mb_s": 8.6715,
+        "decompress_median_mb_s": 1839.44,
+        "decompress_iqr_mb_s": 13.3216,
         "compress_samples": [
-          118.71,
-          117.44,
-          116.08,
-          116.36,
-          119.29
+          110.02,
+          108.4,
+          104.91,
+          117.12,
+          113.54
         ],
         "decompress_samples": [
-          1862.56,
-          1863.11,
-          1854.44,
-          1859.11,
-          1884.23
+          1846.4,
+          1829.77,
+          1839.44,
+          1830.8,
+          1840.81
         ]
       }
     },
@@ -824,63 +829,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 93.23,
-        "compress_iqr_mb_s": 3.4715,
-        "decompress_median_mb_s": 1893.42,
-        "decompress_iqr_mb_s": 24.8819,
+        "compress_median_mb_s": 85.6,
+        "compress_iqr_mb_s": 2.9597,
+        "decompress_median_mb_s": 1895.23,
+        "decompress_iqr_mb_s": 45.2122,
         "compress_samples": [
-          92.63,
-          93.23,
-          89.93,
-          94.01,
-          95.49
+          85.32,
+          85.48,
+          90.25,
+          85.6,
+          86.47
         ],
         "decompress_samples": [
-          1907.25,
-          1882.73,
-          1910.58,
-          1885.34,
-          1893.42
+          1895.23,
+          1898.18,
+          1834.65,
+          1882.52,
+          1909.42
         ]
       },
       "rust": {
-        "compress_median_mb_s": 60.46,
-        "compress_iqr_mb_s": 1.3404,
-        "decompress_median_mb_s": 1019.48,
-        "decompress_iqr_mb_s": 10.2111,
+        "compress_median_mb_s": 74.44,
+        "compress_iqr_mb_s": 1.3039,
+        "decompress_median_mb_s": 1514.48,
+        "decompress_iqr_mb_s": 31.7558,
         "compress_samples": [
-          59.89,
-          59.5,
-          60.46,
-          60.64,
-          61.43
+          74.44,
+          75.39,
+          73.11,
+          74.61,
+          74.28
         ],
         "decompress_samples": [
-          1020.22,
-          1014.61,
-          1010.94,
-          1019.48,
-          1025.75
+          1531.14,
+          1511.94,
+          1516.67,
+          1514.48,
+          1472.36
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 93.78,
-        "compress_iqr_mb_s": 3.079,
-        "decompress_median_mb_s": 1897.72,
-        "decompress_iqr_mb_s": 41.2138,
+        "compress_median_mb_s": 85.03,
+        "compress_iqr_mb_s": 7.73,
+        "decompress_median_mb_s": 1897.25,
+        "decompress_iqr_mb_s": 37.0741,
         "compress_samples": [
-          93.67,
-          96.79,
-          94.59,
-          91.55,
-          93.78
+          86.12,
+          93.1,
+          79.67,
+          84.08,
+          85.03
         ],
         "decompress_samples": [
-          1852.84,
-          1917.62,
-          1897.72,
-          1883.28,
-          1900.93
+          1906.76,
+          1897.25,
+          1904.57,
+          1878.85,
+          1858.34
         ]
       }
     },
@@ -901,63 +906,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 92.01,
-        "compress_iqr_mb_s": 3.1881,
-        "decompress_median_mb_s": 1888.3,
-        "decompress_iqr_mb_s": 58.7795,
+        "compress_median_mb_s": 85.2,
+        "compress_iqr_mb_s": 7.4563,
+        "decompress_median_mb_s": 1884.98,
+        "decompress_iqr_mb_s": 41.7343,
         "compress_samples": [
-          90.35,
-          95.26,
-          92.01,
-          91.69,
-          93.16
+          84.73,
+          85.18,
+          94.62,
+          85.2,
+          90.2
         ],
         "decompress_samples": [
-          1880.83,
-          1948.63,
-          1887.75,
-          1888.3,
-          1937.51
+          1888.52,
+          1821.85,
+          1899.78,
+          1884.98,
+          1882.98
         ]
       },
       "rust": {
-        "compress_median_mb_s": 60.21,
-        "compress_iqr_mb_s": 3.7571,
-        "decompress_median_mb_s": 1029.29,
-        "decompress_iqr_mb_s": 26.7572,
+        "compress_median_mb_s": 74.84,
+        "compress_iqr_mb_s": 2.1305,
+        "decompress_median_mb_s": 1515.88,
+        "decompress_iqr_mb_s": 31.1818,
         "compress_samples": [
-          57.97,
-          62.1,
-          60.21,
-          58.42,
-          61.81
+          75.95,
+          77.24,
+          74.33,
+          74.6,
+          74.84
         ],
         "decompress_samples": [
-          1019.16,
-          1029.29,
-          1017.63,
-          1049.21,
-          1041.09
+          1493.99,
+          1521.17,
+          1530.08,
+          1494.9,
+          1515.88
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 94.92,
-        "compress_iqr_mb_s": 3.9734,
-        "decompress_median_mb_s": 1924.43,
-        "decompress_iqr_mb_s": 53.3265,
+        "compress_median_mb_s": 90.51,
+        "compress_iqr_mb_s": 7.5461,
+        "decompress_median_mb_s": 1881.79,
+        "decompress_iqr_mb_s": 29.2651,
         "compress_samples": [
-          91.55,
-          95.32,
-          91.33,
-          94.92,
-          95.5
+          83.95,
+          90.51,
+          92.49,
+          86.93,
+          93.48
         ],
         "decompress_samples": [
-          1873.37,
-          1933.42,
-          1894.12,
-          1924.43,
-          1940.72
+          1881.79,
+          1874.89,
+          1894.5,
+          1848.57,
+          1887.49
         ]
       }
     },
@@ -978,63 +983,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 72.14,
-        "compress_iqr_mb_s": 1.6049,
-        "decompress_median_mb_s": 1906.92,
-        "decompress_iqr_mb_s": 35.8691,
+        "compress_median_mb_s": 70.2,
+        "compress_iqr_mb_s": 4.6886,
+        "decompress_median_mb_s": 1927.28,
+        "decompress_iqr_mb_s": 20.6517,
         "compress_samples": [
-          71.38,
-          72.13,
-          72.14,
-          74.2,
-          72.52
+          72.55,
+          65.93,
+          70.2,
+          68.31,
+          71.06
         ],
         "decompress_samples": [
-          1959.15,
-          1905.46,
-          1906.92,
-          1893.42,
-          1911.47
+          1927.28,
+          1939.01,
+          1923.34,
+          1903.51,
+          1929.14
         ]
       },
       "rust": {
-        "compress_median_mb_s": 50.09,
-        "compress_iqr_mb_s": 1.1501,
-        "decompress_median_mb_s": 1021.25,
-        "decompress_iqr_mb_s": 9.8449,
+        "compress_median_mb_s": 63.81,
+        "compress_iqr_mb_s": 1.7578,
+        "decompress_median_mb_s": 1524.2,
+        "decompress_iqr_mb_s": 46.1226,
         "compress_samples": [
-          50.13,
-          50.09,
-          49.16,
-          48.95,
-          50.27
+          63.81,
+          64.9,
+          62.75,
+          63.03,
+          64.4
         ],
         "decompress_samples": [
-          1027.45,
-          1022.36,
-          1014.78,
-          1021.25,
-          1015.35
+          1512.37,
+          1549.31,
+          1524.2,
+          1485.61,
+          1540.92
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 73.01,
-        "compress_iqr_mb_s": 1.3747,
-        "decompress_median_mb_s": 1916.19,
-        "decompress_iqr_mb_s": 18.0683,
+        "compress_median_mb_s": 68.05,
+        "compress_iqr_mb_s": 2.9531,
+        "decompress_median_mb_s": 1927.55,
+        "decompress_iqr_mb_s": 42.2919,
         "compress_samples": [
-          74.25,
-          73.55,
-          73.01,
-          72.53,
-          72.53
+          68.86,
+          68.05,
+          66.77,
+          67.11,
+          70.91
         ],
         "decompress_samples": [
-          1916.19,
-          1905.49,
-          1923.71,
-          1921.72,
-          1903.81
+          1927.55,
+          1917.58,
+          1881.44,
+          1952.24,
+          1931.36
         ]
       }
     },
@@ -1055,63 +1060,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 58.89,
-        "compress_iqr_mb_s": 1.0419,
-        "decompress_median_mb_s": 1930.24,
-        "decompress_iqr_mb_s": 40.2222,
+        "compress_median_mb_s": 57.4,
+        "compress_iqr_mb_s": 2.8451,
+        "decompress_median_mb_s": 1938.3,
+        "decompress_iqr_mb_s": 56.1358,
         "compress_samples": [
-          60.53,
-          58.85,
-          58.95,
-          58.89,
-          58.54
+          58.82,
+          57.4,
+          58.86,
+          56.27,
+          55.72
         ],
         "decompress_samples": [
-          1986.13,
-          1930.24,
-          1929.71,
-          1948.4,
-          1924.39
+          1938.3,
+          1935.41,
+          1988.56,
+          1943.28,
+          1884.16
         ]
       },
       "rust": {
-        "compress_median_mb_s": 37.31,
-        "compress_iqr_mb_s": 1.3544,
-        "decompress_median_mb_s": 1020.18,
-        "decompress_iqr_mb_s": 17.015,
+        "compress_median_mb_s": 52.19,
+        "compress_iqr_mb_s": 0.8972,
+        "decompress_median_mb_s": 1540.83,
+        "decompress_iqr_mb_s": 38.96,
         "compress_samples": [
-          37.44,
-          36.99,
-          37.95,
-          37.31,
-          35.7
+          52.22,
+          52.31,
+          50.84,
+          51.89,
+          52.19
         ],
         "decompress_samples": [
-          1020.18,
-          1015.1,
-          1013.56,
-          1033.12,
-          1029.56
+          1540.83,
+          1563.39,
+          1545.25,
+          1504.72,
+          1526.0
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 58.83,
-        "compress_iqr_mb_s": 1.2732,
-        "decompress_median_mb_s": 1936.54,
-        "decompress_iqr_mb_s": 39.5347,
+        "compress_median_mb_s": 57.16,
+        "compress_iqr_mb_s": 1.7469,
+        "decompress_median_mb_s": 1941.42,
+        "decompress_iqr_mb_s": 32.278,
         "compress_samples": [
-          58.53,
-          58.15,
-          59.3,
-          59.93,
-          58.83
+          57.16,
+          58.48,
+          57.59,
+          56.15,
+          56.44
         ],
         "decompress_samples": [
-          1937.68,
-          1931.59,
-          1947.12,
-          1936.54,
-          1874.15
+          1951.04,
+          1951.88,
+          1903.05,
+          1935.31,
+          1941.42
         ]
       }
     },
@@ -1132,63 +1137,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 59.08,
-        "compress_iqr_mb_s": 1.258,
-        "decompress_median_mb_s": 1950.18,
-        "decompress_iqr_mb_s": 33.5877,
+        "compress_median_mb_s": 56.48,
+        "compress_iqr_mb_s": 1.3755,
+        "decompress_median_mb_s": 1931.6,
+        "decompress_iqr_mb_s": 37.4995,
         "compress_samples": [
-          59.08,
-          58.84,
-          59.56,
-          59.08,
-          60.88
+          56.59,
+          57.93,
+          56.48,
+          56.03,
+          55.74
         ],
         "decompress_samples": [
-          1961.75,
-          1950.18,
-          1942.23,
-          1937.63,
-          1985.29
+          1965.28,
+          1926.56,
+          1903.33,
+          1939.61,
+          1931.6
         ]
       },
       "rust": {
-        "compress_median_mb_s": 37.36,
-        "compress_iqr_mb_s": 1.0183,
-        "decompress_median_mb_s": 1038.36,
-        "decompress_iqr_mb_s": 28.7358,
+        "compress_median_mb_s": 51.76,
+        "compress_iqr_mb_s": 1.0367,
+        "decompress_median_mb_s": 1541.55,
+        "decompress_iqr_mb_s": 25.0819,
         "compress_samples": [
-          37.56,
-          37.35,
-          37.36,
-          38.27,
-          36.44
+          51.33,
+          52.56,
+          51.76,
+          51.98,
+          51.14
         ],
         "decompress_samples": [
-          1026.94,
-          1051.66,
-          1017.72,
-          1050.47,
-          1038.36
+          1547.39,
+          1541.55,
+          1503.76,
+          1539.55,
+          1546.08
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 58.61,
-        "compress_iqr_mb_s": 0.398,
-        "decompress_median_mb_s": 1948.5,
-        "decompress_iqr_mb_s": 24.318,
+        "compress_median_mb_s": 56.23,
+        "compress_iqr_mb_s": 1.1576,
+        "decompress_median_mb_s": 1929.75,
+        "decompress_iqr_mb_s": 55.7808,
         "compress_samples": [
-          58.92,
-          58.61,
-          58.57,
-          58.69,
-          58.24
+          55.5,
+          56.03,
+          56.59,
+          57.26,
+          56.23
         ],
         "decompress_samples": [
-          1928.74,
-          1936.46,
-          1960.11,
-          1948.5,
-          1953.72
+          1950.75,
+          1916.01,
+          1876.86,
+          1929.75,
+          1953.69
         ]
       }
     },
@@ -1209,63 +1214,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 26.19,
-        "compress_iqr_mb_s": 0.4353,
-        "decompress_median_mb_s": 1937.25,
-        "decompress_iqr_mb_s": 42.1669,
+        "compress_median_mb_s": 23.66,
+        "compress_iqr_mb_s": 1.7141,
+        "decompress_median_mb_s": 1909.67,
+        "decompress_iqr_mb_s": 50.5373,
         "compress_samples": [
-          26.41,
-          25.74,
-          26.36,
-          26.19,
-          26.16
+          25.33,
+          24.5,
+          23.66,
+          23.08,
+          23.32
         ],
         "decompress_samples": [
-          1982.87,
-          1937.25,
-          1935.47,
-          1927.07,
-          1964.0
+          1949.23,
+          1895.64,
+          1888.82,
+          1936.3,
+          1909.67
         ]
       },
       "rust": {
-        "compress_median_mb_s": 19.74,
-        "compress_iqr_mb_s": 0.7569,
-        "decompress_median_mb_s": 1020.64,
-        "decompress_iqr_mb_s": 3.4231,
+        "compress_median_mb_s": 18.05,
+        "compress_iqr_mb_s": 1.7254,
+        "decompress_median_mb_s": 1535.65,
+        "decompress_iqr_mb_s": 29.357,
         "compress_samples": [
-          19.74,
-          20.12,
-          19.63,
-          19.99,
-          18.97
+          17.55,
+          19.81,
+          19.19,
+          18.05,
+          18.0
         ],
         "decompress_samples": [
-          1020.23,
-          1016.33,
-          1021.87,
-          1021.53,
-          1020.64
+          1533.65,
+          1550.41,
+          1538.74,
+          1496.79,
+          1535.65
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 26.07,
-        "compress_iqr_mb_s": 1.0654,
-        "decompress_median_mb_s": 1939.29,
-        "decompress_iqr_mb_s": 24.7999,
+        "compress_median_mb_s": 23.61,
+        "compress_iqr_mb_s": 1.4167,
+        "decompress_median_mb_s": 1905.15,
+        "decompress_iqr_mb_s": 65.8538,
         "compress_samples": [
-          26.0,
-          26.47,
-          26.07,
-          26.18,
-          24.52
+          23.48,
+          24.75,
+          22.93,
+          24.5,
+          23.61
         ],
         "decompress_samples": [
-          1971.89,
-          1939.06,
-          1925.94,
-          1939.29,
-          1942.71
+          1905.15,
+          1929.46,
+          1883.15,
+          1847.41,
+          1932.81
         ]
       }
     },
@@ -1286,63 +1291,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 21.31,
-        "compress_iqr_mb_s": 0.6452,
-        "decompress_median_mb_s": 1974.85,
-        "decompress_iqr_mb_s": 29.289,
+        "compress_median_mb_s": 19.87,
+        "compress_iqr_mb_s": 2.1616,
+        "decompress_median_mb_s": 2012.61,
+        "decompress_iqr_mb_s": 55.0719,
         "compress_samples": [
-          21.56,
-          20.65,
-          21.28,
-          21.65,
-          21.31
+          19.02,
+          20.95,
+          21.31,
+          18.91,
+          19.87
         ],
         "decompress_samples": [
-          1974.85,
-          1980.36,
-          1998.25,
-          1962.03,
-          1958.0
+          1967.88,
+          2012.61,
+          1992.71,
+          2020.03,
+          2050.7
         ]
       },
       "rust": {
-        "compress_median_mb_s": 15.61,
-        "compress_iqr_mb_s": 0.4578,
-        "decompress_median_mb_s": 1021.71,
-        "decompress_iqr_mb_s": 14.6602,
+        "compress_median_mb_s": 14.35,
+        "compress_iqr_mb_s": 3.2633,
+        "decompress_median_mb_s": 1578.66,
+        "decompress_iqr_mb_s": 208.0929,
         "compress_samples": [
-          15.49,
-          16.27,
-          15.7,
-          15.57,
-          15.61
+          8.7,
+          14.75,
+          13.97,
+          14.44,
+          14.35
         ],
         "decompress_samples": [
-          1028.28,
-          1030.57,
-          1015.39,
-          1014.14,
-          1021.71
+          1233.54,
+          1570.0,
+          1578.66,
+          1615.03,
+          1604.69
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 21.07,
-        "compress_iqr_mb_s": 0.9461,
-        "decompress_median_mb_s": 1955.12,
-        "decompress_iqr_mb_s": 20.0011,
+        "compress_median_mb_s": 18.8,
+        "compress_iqr_mb_s": 3.7828,
+        "decompress_median_mb_s": 1993.59,
+        "decompress_iqr_mb_s": 275.4048,
         "compress_samples": [
-          21.07,
-          21.26,
-          20.36,
-          21.33,
-          20.33
+          18.36,
+          25.2,
+          18.8,
+          19.52,
+          18.8
         ],
         "decompress_samples": [
-          1955.83,
-          1983.55,
-          1946.72,
-          1955.12,
-          1952.66
+          1724.42,
+          1783.71,
+          1993.59,
+          2030.43,
+          2028.52
         ]
       }
     },
@@ -1363,63 +1368,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 18.7,
-        "compress_iqr_mb_s": 0.6372,
-        "decompress_median_mb_s": 1954.55,
-        "decompress_iqr_mb_s": 32.0622,
+        "compress_median_mb_s": 17.07,
+        "compress_iqr_mb_s": 0.6429,
+        "decompress_median_mb_s": 2013.24,
+        "decompress_iqr_mb_s": 85.5649,
         "compress_samples": [
-          19.44,
-          18.7,
-          18.64,
-          18.63,
-          19.1
+          17.42,
+          16.5,
+          17.07,
+          17.25,
+          16.88
         ],
         "decompress_samples": [
-          1933.24,
-          1954.55,
-          1964.05,
-          1949.31,
-          1982.63
+          2034.63,
+          2001.25,
+          2013.24,
+          2039.46,
+          1901.71
         ]
       },
       "rust": {
-        "compress_median_mb_s": 13.63,
-        "compress_iqr_mb_s": 0.268,
-        "decompress_median_mb_s": 1026.51,
-        "decompress_iqr_mb_s": 8.9846,
+        "compress_median_mb_s": 12.33,
+        "compress_iqr_mb_s": 4.8152,
+        "decompress_median_mb_s": 1570.34,
+        "decompress_iqr_mb_s": 126.1218,
         "compress_samples": [
-          13.34,
-          13.54,
-          13.68,
-          13.63,
-          13.73
+          12.82,
+          12.33,
+          12.41,
+          7.82,
+          7.77
         ],
         "decompress_samples": [
-          1020.37,
-          1021.43,
-          1026.8,
-          1026.51,
-          1032.97
+          1570.34,
+          1583.64,
+          1613.05,
+          1528.23,
+          1416.21
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 18.86,
-        "compress_iqr_mb_s": 0.5634,
-        "decompress_median_mb_s": 1954.89,
-        "decompress_iqr_mb_s": 10.9791,
+        "compress_median_mb_s": 17.0,
+        "compress_iqr_mb_s": 3.7739,
+        "decompress_median_mb_s": 2006.85,
+        "decompress_iqr_mb_s": 1811.4317,
         "compress_samples": [
-          18.86,
-          18.75,
-          19.16,
-          18.85,
-          19.56
+          16.59,
+          17.0,
+          17.04,
+          18.79,
+          11.69
         ],
         "decompress_samples": [
-          1953.67,
-          1942.94,
-          1954.89,
-          1957.98,
-          1960.59
+          2036.33,
+          2020.56,
+          2006.85,
+          0.32,
+          433.71
         ]
       }
     },
@@ -1440,63 +1445,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 11.17,
-        "compress_iqr_mb_s": 0.1848,
-        "decompress_median_mb_s": 1914.22,
-        "decompress_iqr_mb_s": 35.3951,
+        "compress_median_mb_s": 11.02,
+        "compress_iqr_mb_s": 2.5121,
+        "decompress_median_mb_s": 1977.97,
+        "decompress_iqr_mb_s": 165.0292,
         "compress_samples": [
-          11.17,
-          11.22,
-          11.04,
-          11.12,
-          11.31
+          7.95,
+          10.91,
+          12.14,
+          11.02,
+          11.75
         ],
         "decompress_samples": [
-          1895.32,
-          1914.22,
-          1951.88,
-          1917.48,
-          1903.25
+          1743.21,
+          2032.36,
+          1977.97,
+          1968.55,
+          2009.46
         ]
       },
       "rust": {
-        "compress_median_mb_s": 7.0,
-        "compress_iqr_mb_s": 0.1825,
-        "decompress_median_mb_s": 1002.94,
-        "decompress_iqr_mb_s": 23.3307,
+        "compress_median_mb_s": 7.53,
+        "compress_iqr_mb_s": 0.6142,
+        "decompress_median_mb_s": 1512.74,
+        "decompress_iqr_mb_s": 276.6716,
         "compress_samples": [
-          7.0,
-          7.09,
+          7.3,
+          7.53,
+          7.6,
           7.19,
-          6.95,
-          6.97
+          8.11
         ],
         "decompress_samples": [
-          990.69,
-          1002.94,
-          1026.18,
-          1009.49,
-          998.31
+          1512.74,
+          1650.15,
+          1224.42,
+          1504.31,
+          1631.92
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 11.32,
-        "compress_iqr_mb_s": 0.3235,
-        "decompress_median_mb_s": 1920.38,
-        "decompress_iqr_mb_s": 37.0655,
+        "compress_median_mb_s": 11.3,
+        "compress_iqr_mb_s": 3.9069,
+        "decompress_median_mb_s": 1910.61,
+        "decompress_iqr_mb_s": 399.1921,
         "compress_samples": [
-          11.19,
-          11.57,
-          11.47,
-          11.32,
-          11.2
+          9.99,
+          12.33,
+          7.22,
+          11.3,
+          12.7
         ],
         "decompress_samples": [
-          1920.38,
-          1909.77,
-          1961.49,
-          1928.64,
-          1906.23
+          1505.53,
+          2092.39,
+          1814.82,
+          1910.61,
+          2026.35
         ]
       }
     },
@@ -1517,63 +1522,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 10.06,
-        "compress_iqr_mb_s": 0.2672,
-        "decompress_median_mb_s": 1868.33,
-        "decompress_iqr_mb_s": 210.2652,
+        "compress_median_mb_s": 12.21,
+        "compress_iqr_mb_s": 0.4122,
+        "decompress_median_mb_s": 2025.23,
+        "decompress_iqr_mb_s": 15.8447,
         "compress_samples": [
-          10.21,
-          10.14,
-          9.83,
-          10.06,
-          9.98
+          12.15,
+          12.47,
+          12.48,
+          12.21,
+          11.97
         ],
         "decompress_samples": [
-          1863.62,
-          1927.71,
-          1519.28,
-          1868.33,
-          1875.72
+          2025.23,
+          2018.4,
+          2027.11,
+          2019.82,
+          2042.8
         ]
       },
       "rust": {
-        "compress_median_mb_s": 6.19,
-        "compress_iqr_mb_s": 0.0857,
-        "decompress_median_mb_s": 997.54,
-        "decompress_iqr_mb_s": 11.4263,
+        "compress_median_mb_s": 7.57,
+        "compress_iqr_mb_s": 0.3367,
+        "decompress_median_mb_s": 1615.4,
+        "decompress_iqr_mb_s": 8.8327,
         "compress_samples": [
-          6.22,
-          6.21,
-          6.09,
-          6.17,
-          6.19
+          7.53,
+          7.85,
+          7.89,
+          7.57,
+          7.54
         ],
         "decompress_samples": [
-          992.1,
-          1006.24,
-          989.75,
-          997.54,
-          998.47
+          1615.4,
+          1614.69,
+          1623.24,
+          1608.52,
+          1617.64
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 10.06,
-        "compress_iqr_mb_s": 0.173,
-        "decompress_median_mb_s": 1878.97,
-        "decompress_iqr_mb_s": 14.2624,
+        "compress_median_mb_s": 12.53,
+        "compress_iqr_mb_s": 0.4544,
+        "decompress_median_mb_s": 2026.52,
+        "decompress_iqr_mb_s": 19.2183,
         "compress_samples": [
-          10.06,
-          10.11,
-          9.85,
-          10.02,
-          10.1
+          12.53,
+          11.75,
+          12.59,
+          12.55,
+          12.48
         ],
         "decompress_samples": [
-          1883.1,
-          1872.92,
-          1878.97,
-          1865.78,
-          1884.13
+          2032.48,
+          2003.5,
+          2032.98,
+          2026.52,
+          2023.52
         ]
       }
     },
@@ -1594,63 +1599,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 7.35,
-        "compress_iqr_mb_s": 0.2554,
-        "decompress_median_mb_s": 1853.62,
-        "decompress_iqr_mb_s": 27.6429,
+        "compress_median_mb_s": 8.68,
+        "compress_iqr_mb_s": 0.3675,
+        "decompress_median_mb_s": 1955.17,
+        "decompress_iqr_mb_s": 36.0895,
         "compress_samples": [
-          7.47,
-          7.3,
-          7.35,
-          7.34,
-          7.69
+          8.88,
+          8.68,
+          8.96,
+          8.52,
+          8.59
         ],
         "decompress_samples": [
-          1871.63,
-          1847.63,
-          1844.64,
-          1875.92,
-          1853.62
+          1965.07,
+          1923.42,
+          1955.17,
+          1974.27,
+          1943.75
         ]
       },
       "rust": {
-        "compress_median_mb_s": 4.26,
-        "compress_iqr_mb_s": 0.0378,
-        "decompress_median_mb_s": 979.98,
-        "decompress_iqr_mb_s": 3.3824,
+        "compress_median_mb_s": 4.97,
+        "compress_iqr_mb_s": 0.1864,
+        "decompress_median_mb_s": 1574.08,
+        "decompress_iqr_mb_s": 33.7816,
         "compress_samples": [
-          4.26,
-          4.24,
-          4.28,
-          4.27,
-          4.23
+          5.1,
+          4.97,
+          4.84,
+          4.95,
+          5.06
         ],
         "decompress_samples": [
-          984.1,
-          979.92,
-          979.98,
-          982.2,
-          979.62
+          1588.0,
+          1574.89,
+          1574.08,
+          1571.1,
+          1524.23
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 7.24,
-        "compress_iqr_mb_s": 0.4004,
-        "decompress_median_mb_s": 1838.67,
-        "decompress_iqr_mb_s": 17.8305,
+        "compress_median_mb_s": 8.78,
+        "compress_iqr_mb_s": 0.1892,
+        "decompress_median_mb_s": 1944.89,
+        "decompress_iqr_mb_s": 15.942,
         "compress_samples": [
-          7.53,
-          7.48,
-          7.21,
-          7.0,
-          7.24
+          8.91,
+          8.78,
+          8.81,
+          8.71,
+          8.63
         ],
         "decompress_samples": [
-          1838.67,
-          1837.08,
-          1857.9,
-          1829.02,
-          1843.86
+          1933.29,
+          1953.51,
+          1955.43,
+          1944.89,
+          1943.76
         ]
       }
     },
@@ -1671,63 +1676,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 4.85,
-        "compress_iqr_mb_s": 0.1643,
-        "decompress_median_mb_s": 1854.19,
-        "decompress_iqr_mb_s": 42.5106,
+        "compress_median_mb_s": 5.59,
+        "compress_iqr_mb_s": 0.1434,
+        "decompress_median_mb_s": 1965.46,
+        "decompress_iqr_mb_s": 24.9935,
         "compress_samples": [
-          4.76,
-          4.87,
-          4.85,
-          4.73,
-          4.95
+          5.59,
+          5.58,
+          5.72,
+          5.68,
+          5.52
         ],
         "decompress_samples": [
-          1847.6,
-          1854.19,
-          1854.87,
-          1831.0,
-          1908.75
+          1967.19,
+          1984.45,
+          1958.84,
+          1942.81,
+          1965.46
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2.67,
-        "compress_iqr_mb_s": 0.0774,
-        "decompress_median_mb_s": 1012.99,
-        "decompress_iqr_mb_s": 27.3991,
+        "compress_median_mb_s": 3.12,
+        "compress_iqr_mb_s": 0.1258,
+        "decompress_median_mb_s": 1604.73,
+        "decompress_iqr_mb_s": 26.494,
         "compress_samples": [
-          2.64,
-          2.74,
-          2.67,
-          2.73,
-          2.67
+          3.12,
+          3.14,
+          3.12,
+          2.99,
+          3.01
         ],
         "decompress_samples": [
-          1012.99,
-          1030.25,
-          994.16,
-          1024.0,
-          1005.3
+          1604.73,
+          1618.23,
+          1605.21,
+          1583.51,
+          1586.94
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.84,
-        "compress_iqr_mb_s": 0.1011,
-        "decompress_median_mb_s": 1885.91,
-        "decompress_iqr_mb_s": 31.888,
+        "compress_median_mb_s": 5.6,
+        "compress_iqr_mb_s": 0.372,
+        "decompress_median_mb_s": 1979.53,
+        "decompress_iqr_mb_s": 38.7277,
         "compress_samples": [
-          4.79,
-          4.85,
-          4.84,
-          4.76,
-          4.9
+          5.69,
+          5.6,
+          5.15,
+          5.67,
+          5.47
         ],
         "decompress_samples": [
-          1869.89,
-          1885.91,
-          1865.77,
-          1901.56,
-          1897.87
+          1979.53,
+          1981.44,
+          1967.45,
+          1984.61,
+          1921.14
         ]
       }
     },
@@ -1748,63 +1753,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 4.81,
-        "compress_iqr_mb_s": 0.1904,
-        "decompress_median_mb_s": 1848.69,
-        "decompress_iqr_mb_s": 31.7084,
+        "compress_median_mb_s": 4.95,
+        "compress_iqr_mb_s": 2.1271,
+        "decompress_median_mb_s": 1889.55,
+        "decompress_iqr_mb_s": 150.2498,
         "compress_samples": [
-          4.77,
-          4.83,
-          4.63,
+          5.59,
+          5.46,
+          1.99,
           4.95,
-          4.81
+          4.82
         ],
         "decompress_samples": [
-          1880.22,
-          1845.26,
-          1874.08,
-          1848.69,
-          1845.63
+          1992.57,
+          1969.16,
+          1799.77,
+          1861.46,
+          1889.55
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2.63,
-        "compress_iqr_mb_s": 0.0518,
-        "decompress_median_mb_s": 997.47,
-        "decompress_iqr_mb_s": 15.4517,
+        "compress_median_mb_s": 2.77,
+        "compress_iqr_mb_s": 0.3002,
+        "decompress_median_mb_s": 1501.96,
+        "decompress_iqr_mb_s": 58.8873,
         "compress_samples": [
-          2.68,
-          2.67,
-          2.62,
-          2.63,
-          2.63
+          3.08,
+          2.95,
+          2.71,
+          2.72,
+          2.77
         ],
         "decompress_samples": [
-          992.83,
-          1012.73,
-          997.47,
-          996.3,
-          1007.3
+          1572.6,
+          1501.96,
+          1485.2,
+          1498.67,
+          1529.04
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.72,
-        "compress_iqr_mb_s": 0.1155,
-        "decompress_median_mb_s": 1858.6,
-        "decompress_iqr_mb_s": 27.1219,
+        "compress_median_mb_s": 4.97,
+        "compress_iqr_mb_s": 0.7876,
+        "decompress_median_mb_s": 1906.03,
+        "decompress_iqr_mb_s": 118.9759,
         "compress_samples": [
-          4.82,
-          4.72,
-          4.62,
-          4.73,
-          4.7
+          5.5,
+          5.72,
+          4.85,
+          4.97,
+          4.79
         ],
         "decompress_samples": [
-          1900.22,
-          1855.63,
-          1864.26,
-          1854.61,
-          1858.6
+          1975.28,
+          1925.83,
+          1760.04,
+          1903.11,
+          1906.03
         ]
       }
     },
@@ -1825,63 +1830,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 4.7,
-        "compress_iqr_mb_s": 0.1068,
-        "decompress_median_mb_s": 1858.06,
-        "decompress_iqr_mb_s": 28.0428,
+        "compress_median_mb_s": 4.84,
+        "compress_iqr_mb_s": 0.4661,
+        "decompress_median_mb_s": 1903.1,
+        "decompress_iqr_mb_s": 51.5313,
         "compress_samples": [
-          4.74,
-          4.65,
-          4.7,
-          4.71,
-          4.59
+          4.75,
+          5.26,
+          4.54,
+          4.84,
+          4.97
         ],
         "decompress_samples": [
-          1854.33,
-          1846.72,
-          1858.06,
-          1880.08,
-          1877.05
+          1903.1,
+          1914.86,
+          1833.22,
+          1884.21,
+          1905.63
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2.58,
-        "compress_iqr_mb_s": 0.0438,
-        "decompress_median_mb_s": 994.56,
-        "decompress_iqr_mb_s": 5.5334,
+        "compress_median_mb_s": 2.68,
+        "compress_iqr_mb_s": 0.2335,
+        "decompress_median_mb_s": 1511.42,
+        "decompress_iqr_mb_s": 40.0172,
         "compress_samples": [
-          2.56,
-          2.54,
-          2.58,
-          2.6,
-          2.59
+          2.88,
+          2.68,
+          2.66,
+          2.88,
+          2.63
         ],
         "decompress_samples": [
-          989.65,
-          994.56,
-          996.29,
-          995.62,
-          991.19
+          1528.57,
+          1481.22,
+          1511.42,
+          1529.85,
+          1497.17
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.64,
-        "compress_iqr_mb_s": 0.1134,
-        "decompress_median_mb_s": 1863.56,
-        "decompress_iqr_mb_s": 32.2401,
+        "compress_median_mb_s": 4.92,
+        "compress_iqr_mb_s": 0.2834,
+        "decompress_median_mb_s": 1911.98,
+        "decompress_iqr_mb_s": 47.116,
         "compress_samples": [
-          4.64,
-          4.56,
-          4.63,
-          4.68,
-          4.74
+          4.79,
+          5.11,
+          4.92,
+          4.85,
+          5.09
         ],
         "decompress_samples": [
-          1857.59,
-          1863.56,
-          1846.84,
-          1864.52,
-          1904.39
+          1855.32,
+          1894.56,
+          1923.42,
+          1920.69,
+          1911.98
         ]
       }
     },
@@ -1902,63 +1907,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 4.62,
-        "compress_iqr_mb_s": 0.1108,
-        "decompress_median_mb_s": 1848.34,
-        "decompress_iqr_mb_s": 23.0907,
+        "compress_median_mb_s": 5.0,
+        "compress_iqr_mb_s": 0.4696,
+        "decompress_median_mb_s": 1907.1,
+        "decompress_iqr_mb_s": 52.9344,
         "compress_samples": [
-          4.49,
-          4.66,
-          4.62,
-          4.57,
-          4.62
+          4.86,
+          5.31,
+          5.41,
+          5.0,
+          4.92
         ],
         "decompress_samples": [
-          1838.2,
-          1862.1,
-          1826.13,
-          1848.41,
-          1848.34
+          1872.72,
+          1907.1,
+          1941.65,
+          1891.33,
+          1928.27
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2.52,
-        "compress_iqr_mb_s": 0.5554,
-        "decompress_median_mb_s": 998.94,
-        "decompress_iqr_mb_s": 64.7976,
+        "compress_median_mb_s": 2.84,
+        "compress_iqr_mb_s": 0.141,
+        "decompress_median_mb_s": 1542.82,
+        "decompress_iqr_mb_s": 25.0105,
         "compress_samples": [
-          2.51,
-          2.57,
-          2.52,
-          2.56,
-          1.51
+          2.86,
+          2.84,
+          2.92,
+          2.65,
+          2.84
         ],
         "decompress_samples": [
-          1012.93,
-          980.66,
-          998.94,
-          1002.34,
-          905.01
+          1557.39,
+          1542.82,
+          1540.72,
+          1512.86,
+          1546.22
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.56,
-        "compress_iqr_mb_s": 0.2288,
-        "decompress_median_mb_s": 1847.77,
-        "decompress_iqr_mb_s": 562.9811,
+        "compress_median_mb_s": 5.08,
+        "compress_iqr_mb_s": 0.4122,
+        "decompress_median_mb_s": 1913.84,
+        "decompress_iqr_mb_s": 32.5073,
         "compress_samples": [
-          4.75,
-          4.55,
-          4.6,
-          4.56,
-          4.35
+          4.94,
+          5.38,
+          5.22,
+          4.84,
+          5.08
         ],
         "decompress_samples": [
-          1850.29,
-          1856.43,
-          1818.15,
-          1847.77,
-          762.61
+          1913.84,
+          1935.8,
+          1902.83,
+          1914.83,
+          1882.77
         ]
       }
     }
@@ -1981,63 +1986,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 577.73,
-        "compress_iqr_mb_s": 81.7866,
-        "decompress_median_mb_s": 1861.44,
-        "decompress_iqr_mb_s": 52.7969,
+        "compress_median_mb_s": 607.32,
+        "compress_iqr_mb_s": 11.3954,
+        "decompress_median_mb_s": 1924.43,
+        "decompress_iqr_mb_s": 29.1284,
         "compress_samples": [
-          547.81,
-          453.61,
-          584.92,
-          577.73,
-          580.08
+          600.28,
+          607.32,
+          616.33,
+          601.68,
+          608.43
         ],
         "decompress_samples": [
-          1766.15,
-          1858.2,
-          1865.39,
-          1864.56,
-          1861.44
+          1914.02,
+          1924.43,
+          1959.84,
+          1931.81,
+          1919.37
         ]
       },
       "rust": {
-        "compress_median_mb_s": 339.54,
-        "compress_iqr_mb_s": 49.6589,
-        "decompress_median_mb_s": 1085.46,
-        "decompress_iqr_mb_s": 130.6528,
+        "compress_median_mb_s": 461.24,
+        "compress_iqr_mb_s": 11.011,
+        "decompress_median_mb_s": 1587.57,
+        "decompress_iqr_mb_s": 17.5494,
         "compress_samples": [
-          252.14,
-          339.54,
-          342.89,
-          339.39,
-          347.95
+          461.24,
+          463.7,
+          470.04,
+          452.11,
+          459.62
         ],
         "decompress_samples": [
-          838.58,
-          1086.55,
-          1083.94,
-          1085.46,
-          1097.28
+          1587.57,
+          1597.91,
+          1587.43,
+          1585.79,
+          1610.4
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 579.88,
-        "compress_iqr_mb_s": 71.6929,
-        "decompress_median_mb_s": 1860.19,
-        "decompress_iqr_mb_s": 129.2421,
+        "compress_median_mb_s": 607.62,
+        "compress_iqr_mb_s": 12.1775,
+        "decompress_median_mb_s": 1933.85,
+        "decompress_iqr_mb_s": 35.9606,
         "compress_samples": [
-          484.22,
-          580.69,
-          579.88,
-          536.4,
-          583.32
+          611.34,
+          602.21,
+          621.04,
+          607.62,
+          605.81
         ],
         "decompress_samples": [
-          1754.06,
-          1862.22,
-          1871.11,
-          1720.79,
-          1860.19
+          1933.85,
+          1950.35,
+          1958.75,
+          1926.18,
+          1911.0
         ]
       }
     },
@@ -2058,63 +2063,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 458.61,
-        "compress_iqr_mb_s": 195.8955,
-        "decompress_median_mb_s": 1845.11,
-        "decompress_iqr_mb_s": 296.4298,
+        "compress_median_mb_s": 489.69,
+        "compress_iqr_mb_s": 12.4024,
+        "decompress_median_mb_s": 1938.9,
+        "decompress_iqr_mb_s": 23.6982,
         "compress_samples": [
-          466.37,
-          458.61,
-          467.97,
-          106.47,
-          436.07
+          484.2,
+          496.76,
+          489.69,
+          481.7,
+          493.95
         ],
         "decompress_samples": [
-          1845.36,
-          1856.29,
-          1845.11,
-          1338.49,
-          1770.3
+          1949.67,
+          1939.81,
+          1938.9,
+          1911.17,
+          1930.91
         ]
       },
       "rust": {
-        "compress_median_mb_s": 305.31,
-        "compress_iqr_mb_s": 54.849,
-        "decompress_median_mb_s": 1010.55,
-        "decompress_iqr_mb_s": 373.4139,
+        "compress_median_mb_s": 386.88,
+        "compress_iqr_mb_s": 16.8334,
+        "decompress_median_mb_s": 1586.9,
+        "decompress_iqr_mb_s": 26.6362,
         "compress_samples": [
-          310.6,
-          316.02,
-          228.94,
-          287.98,
-          305.31
+          393.22,
+          389.45,
+          386.88,
+          377.96,
+          371.04
         ],
         "decompress_samples": [
-          1010.55,
-          1039.22,
-          332.9,
-          979.44,
-          1019.95
+          1625.7,
+          1584.87,
+          1592.25,
+          1579.81,
+          1586.9
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 463.39,
-        "compress_iqr_mb_s": 31.3756,
-        "decompress_median_mb_s": 1849.63,
-        "decompress_iqr_mb_s": 122.4835,
+        "compress_median_mb_s": 492.63,
+        "compress_iqr_mb_s": 9.6213,
+        "decompress_median_mb_s": 1936.12,
+        "decompress_iqr_mb_s": 44.5104,
         "compress_samples": [
-          463.39,
-          470.62,
-          465.5,
-          412.05,
-          461.33
+          505.02,
+          493.84,
+          489.57,
+          490.05,
+          492.63
         ],
         "decompress_samples": [
-          1842.17,
-          1882.72,
-          1849.63,
-          1682.43,
-          1886.85
+          1979.77,
+          1931.57,
+          1922.15,
+          1962.97,
+          1936.12
         ]
       }
     },
@@ -2135,63 +2140,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 100.91,
-        "compress_iqr_mb_s": 2.3056,
-        "decompress_median_mb_s": 2105.18,
-        "decompress_iqr_mb_s": 14.2289,
+        "compress_median_mb_s": 110.0,
+        "compress_iqr_mb_s": 6.015,
+        "decompress_median_mb_s": 2162.54,
+        "decompress_iqr_mb_s": 62.8735,
         "compress_samples": [
-          100.16,
-          103.26,
-          99.58,
-          100.91,
-          101.09
+          112.46,
+          110.0,
+          107.08,
+          107.17,
+          113.82
         ],
         "decompress_samples": [
-          2093.46,
-          2099.72,
-          2105.18,
-          2107.44,
-          2114.19
+          2192.36,
+          2162.54,
+          2153.01,
+          2146.67,
+          2233.06
         ]
       },
       "rust": {
-        "compress_median_mb_s": 64.27,
-        "compress_iqr_mb_s": 4.0318,
-        "decompress_median_mb_s": 1086.73,
-        "decompress_iqr_mb_s": 10.3388,
+        "compress_median_mb_s": 90.08,
+        "compress_iqr_mb_s": 5.4743,
+        "decompress_median_mb_s": 1688.5,
+        "decompress_iqr_mb_s": 45.4281,
         "compress_samples": [
-          66.72,
-          63.79,
-          67.76,
-          62.62,
-          64.27
+          91.21,
+          84.86,
+          90.55,
+          85.95,
+          90.08
         ],
         "decompress_samples": [
-          1102.61,
-          1086.73,
-          1085.66,
-          1084.27,
-          1088.01
+          1709.44,
+          1688.5,
+          1667.92,
+          1717.71,
+          1668.38
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 100.55,
-        "compress_iqr_mb_s": 1.6504,
-        "decompress_median_mb_s": 2093.48,
-        "decompress_iqr_mb_s": 9.0256,
+        "compress_median_mb_s": 109.19,
+        "compress_iqr_mb_s": 7.6628,
+        "decompress_median_mb_s": 2135.76,
+        "decompress_iqr_mb_s": 65.1305,
         "compress_samples": [
-          101.89,
-          100.97,
-          99.64,
-          100.55,
-          99.92
+          116.25,
+          109.19,
+          107.32,
+          105.78,
+          112.18
         ],
         "decompress_samples": [
-          2090.1,
-          2098.3,
-          2093.48,
-          2094.84,
-          2084.98
+          2206.14,
+          2134.05,
+          2189.98,
+          2135.76,
+          2131.81
         ]
       }
     },
@@ -2212,63 +2217,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 4.87,
-        "compress_iqr_mb_s": 0.1757,
-        "decompress_median_mb_s": 2102.16,
-        "decompress_iqr_mb_s": 44.772,
+        "compress_median_mb_s": 6.03,
+        "compress_iqr_mb_s": 0.5751,
+        "decompress_median_mb_s": 2216.09,
+        "decompress_iqr_mb_s": 58.6687,
         "compress_samples": [
-          4.63,
-          4.87,
-          4.81,
-          4.9,
-          4.89
+          5.91,
+          5.55,
+          6.28,
+          6.33,
+          6.03
         ],
         "decompress_samples": [
-          2043.06,
-          2121.6,
-          2105.04,
-          2102.16,
-          2094.04
+          2226.59,
+          2163.65,
+          2181.89,
+          2236.29,
+          2216.09
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2.85,
-        "compress_iqr_mb_s": 0.067,
-        "decompress_median_mb_s": 1117.59,
-        "decompress_iqr_mb_s": 29.8029,
+        "compress_median_mb_s": 3.48,
+        "compress_iqr_mb_s": 0.2105,
+        "decompress_median_mb_s": 1753.5,
+        "decompress_iqr_mb_s": 35.0329,
         "compress_samples": [
-          2.85,
-          2.8,
-          2.83,
-          2.87,
-          2.89
+          3.43,
+          3.48,
+          3.54,
+          3.25,
+          3.56
         ],
         "decompress_samples": [
-          1137.38,
-          1102.09,
-          1141.28,
-          1116.97,
-          1117.59
+          1753.5,
+          1767.72,
+          1740.56,
+          1720.77,
+          1763.68
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.93,
-        "compress_iqr_mb_s": 0.0701,
-        "decompress_median_mb_s": 2112.51,
-        "decompress_iqr_mb_s": 16.3508,
+        "compress_median_mb_s": 5.73,
+        "compress_iqr_mb_s": 0.5998,
+        "decompress_median_mb_s": 2215.23,
+        "decompress_iqr_mb_s": 49.2467,
         "compress_samples": [
-          4.93,
-          4.98,
-          4.89,
-          4.91,
-          4.96
+          5.6,
+          5.58,
+          5.73,
+          6.25,
+          6.13
         ],
         "decompress_samples": [
-          2112.51,
-          2103.04,
-          2114.23,
-          2102.87,
-          2124.39
+          2177.84,
+          2180.57,
+          2215.23,
+          2223.85,
+          2233.06
         ]
       }
     },
@@ -2289,63 +2294,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 450.01,
-        "compress_iqr_mb_s": 9.3111,
-        "decompress_median_mb_s": 1833.1,
-        "decompress_iqr_mb_s": 36.4393,
+        "compress_median_mb_s": 472.49,
+        "compress_iqr_mb_s": 9.66,
+        "decompress_median_mb_s": 1965.83,
+        "decompress_iqr_mb_s": 9.5104,
         "compress_samples": [
-          455.72,
-          452.88,
-          444.39,
-          445.59,
-          450.01
+          472.49,
+          473.96,
+          474.25,
+          472.38,
+          456.5
         ],
         "decompress_samples": [
-          1843.45,
-          1833.1,
-          1830.92,
-          1831.42,
-          1891.77
+          1972.77,
+          1963.41,
+          1965.83,
+          1967.07,
+          1957.41
         ]
       },
       "rust": {
-        "compress_median_mb_s": 321.93,
-        "compress_iqr_mb_s": 11.8305,
-        "decompress_median_mb_s": 1009.44,
-        "decompress_iqr_mb_s": 36.4433,
+        "compress_median_mb_s": 400.51,
+        "compress_iqr_mb_s": 17.1066,
+        "decompress_median_mb_s": 1606.96,
+        "decompress_iqr_mb_s": 45.8076,
         "compress_samples": [
-          315.99,
-          317.55,
-          322.75,
-          321.93,
-          334.46
+          401.66,
+          396.51,
+          406.01,
+          376.94,
+          400.51
         ],
         "decompress_samples": [
-          998.01,
-          998.91,
-          1031.58,
-          1009.44,
-          1038.23
+          1627.33,
+          1635.69,
+          1606.96,
+          1565.7,
+          1605.7
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 454.83,
-        "compress_iqr_mb_s": 11.0792,
-        "decompress_median_mb_s": 1833.75,
-        "decompress_iqr_mb_s": 48.0951,
+        "compress_median_mb_s": 475.72,
+        "compress_iqr_mb_s": 2.5892,
+        "decompress_median_mb_s": 1966.73,
+        "decompress_iqr_mb_s": 19.7671,
         "compress_samples": [
-          453.71,
-          448.1,
-          454.83,
-          457.15,
-          466.82
+          473.84,
+          475.85,
+          473.79,
+          476.96,
+          475.72
         ],
         "decompress_samples": [
-          1858.86,
-          1820.65,
-          1833.75,
-          1832.13,
-          1890.12
+          1962.22,
+          1976.36,
+          1978.2,
+          1966.73,
+          1952.81
         ]
       }
     },
@@ -2366,63 +2371,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 321.3,
-        "compress_iqr_mb_s": 12.9646,
-        "decompress_median_mb_s": 1896.35,
-        "decompress_iqr_mb_s": 54.0973,
+        "compress_median_mb_s": 342.48,
+        "compress_iqr_mb_s": 2.1997,
+        "decompress_median_mb_s": 2023.16,
+        "decompress_iqr_mb_s": 16.7191,
         "compress_samples": [
-          326.68,
-          321.3,
-          317.47,
-          334.28,
-          317.56
+          339.81,
+          342.54,
+          341.21,
+          342.89,
+          342.48
         ],
         "decompress_samples": [
-          1890.8,
-          1896.35,
-          1901.23,
-          1985.96,
-          1888.19
+          2032.19,
+          2016.02,
+          2025.88,
+          2008.61,
+          2023.16
         ]
       },
       "rust": {
-        "compress_median_mb_s": 228.42,
-        "compress_iqr_mb_s": 5.3298,
-        "decompress_median_mb_s": 1030.17,
-        "decompress_iqr_mb_s": 91.4297,
+        "compress_median_mb_s": 280.99,
+        "compress_iqr_mb_s": 3.7257,
+        "decompress_median_mb_s": 1651.64,
+        "decompress_iqr_mb_s": 24.777,
         "compress_samples": [
-          226.56,
-          232.28,
-          229.82,
-          224.88,
-          228.42
+          280.99,
+          279.74,
+          280.04,
+          282.87,
+          284.36
         ],
         "decompress_samples": [
-          1030.17,
-          1046.25,
-          1059.8,
-          1029.82,
-          893.37
+          1626.87,
+          1663.6,
+          1652.5,
+          1639.68,
+          1651.64
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 318.61,
-        "compress_iqr_mb_s": 37.7361,
-        "decompress_median_mb_s": 1900.49,
-        "decompress_iqr_mb_s": 53.0501,
+        "compress_median_mb_s": 343.68,
+        "compress_iqr_mb_s": 2.0777,
+        "decompress_median_mb_s": 2017.39,
+        "decompress_iqr_mb_s": 16.3913,
         "compress_samples": [
-          318.61,
-          315.94,
-          322.3,
-          250.12,
-          319.22
+          342.54,
+          341.25,
+          344.16,
+          343.68,
+          343.79
         ],
         "decompress_samples": [
-          1900.49,
-          1886.36,
-          1901.7,
-          1828.22,
-          1918.98
+          2007.35,
+          2020.74,
+          2035.16,
+          2017.39,
+          2015.77
         ]
       }
     },
@@ -2433,73 +2438,73 @@
       "workers": 0,
       "ldm": false,
       "dictionary": null,
-      "raw_bytes": 2787831,
-      "c_compressed_bytes": 653975,
-      "rust_compressed_bytes": 653975,
-      "c_ratio": 4.2629,
-      "rust_ratio": 4.2629,
+      "raw_bytes": 2881038,
+      "c_compressed_bytes": 672816,
+      "rust_compressed_bytes": 672816,
+      "c_ratio": 4.2821,
+      "rust_ratio": 4.2821,
       "byte_diff": 0,
       "bit_identical": true,
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 486.58,
-        "compress_iqr_mb_s": 19.2001,
-        "decompress_median_mb_s": 1625.73,
-        "decompress_iqr_mb_s": 21.2401,
+        "compress_median_mb_s": 517.26,
+        "compress_iqr_mb_s": 2.9355,
+        "decompress_median_mb_s": 1718.41,
+        "decompress_iqr_mb_s": 11.7811,
         "compress_samples": [
-          486.58,
-          451.13,
-          487.32,
-          487.01,
-          484.8
+          516.06,
+          517.26,
+          516.14,
+          520.15,
+          517.92
         ],
         "decompress_samples": [
-          1637.99,
-          1634.08,
-          1624.89,
-          1625.73,
-          1604.69
+          1714.75,
+          1728.06,
+          1718.41,
+          1722.26,
+          1712.02
         ]
       },
       "rust": {
-        "compress_median_mb_s": 297.87,
-        "compress_iqr_mb_s": 6.7901,
-        "decompress_median_mb_s": 935.34,
-        "decompress_iqr_mb_s": 19.6363,
+        "compress_median_mb_s": 408.54,
+        "compress_iqr_mb_s": 4.2215,
+        "decompress_median_mb_s": 1408.54,
+        "decompress_iqr_mb_s": 15.9682,
         "compress_samples": [
-          303.06,
-          301.82,
-          297.87,
-          296.96,
-          294.34
+          408.54,
+          406.67,
+          409.89,
+          413.73,
+          408.51
         ],
         "decompress_samples": [
-          936.51,
-          941.9,
-          935.34,
-          920.39,
-          918.75
+          1408.54,
+          1396.42,
+          1406.42,
+          1415.98,
+          1418.81
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 484.72,
-        "compress_iqr_mb_s": 3.2019,
-        "decompress_median_mb_s": 1604.09,
-        "decompress_iqr_mb_s": 34.415,
+        "compress_median_mb_s": 519.3,
+        "compress_iqr_mb_s": 1.0311,
+        "decompress_median_mb_s": 1725.12,
+        "decompress_iqr_mb_s": 27.1278,
         "compress_samples": [
-          487.01,
-          485.48,
-          482.39,
-          483.7,
-          484.72
+          519.03,
+          519.3,
+          519.05,
+          519.58,
+          520.56
         ],
         "decompress_samples": [
-          1630.58,
-          1624.88,
-          1586.28,
-          1600.35,
-          1604.09
+          1725.12,
+          1696.3,
+          1727.46,
+          1725.47,
+          1702.37
         ]
       }
     },
@@ -2510,73 +2515,73 @@
       "workers": 0,
       "ldm": false,
       "dictionary": null,
-      "raw_bytes": 2787831,
-      "c_compressed_bytes": 588366,
-      "rust_compressed_bytes": 588366,
-      "c_ratio": 4.7383,
-      "rust_ratio": 4.7383,
+      "raw_bytes": 2881038,
+      "c_compressed_bytes": 605786,
+      "rust_compressed_bytes": 605786,
+      "c_ratio": 4.7559,
+      "rust_ratio": 4.7559,
       "byte_diff": 0,
       "bit_identical": true,
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 403.73,
-        "compress_iqr_mb_s": 13.442,
-        "decompress_median_mb_s": 1625.72,
-        "decompress_iqr_mb_s": 100.311,
+        "compress_median_mb_s": 434.38,
+        "compress_iqr_mb_s": 5.0639,
+        "decompress_median_mb_s": 1713.42,
+        "decompress_iqr_mb_s": 31.9083,
         "compress_samples": [
-          393.07,
-          395.46,
-          403.73,
-          405.95,
-          409.46
+          434.31,
+          435.81,
+          425.86,
+          434.38,
+          434.48
         ],
         "decompress_samples": [
-          1567.26,
-          1512.86,
-          1625.72,
-          1629.41,
-          1651.33
+          1687.15,
+          1724.63,
+          1691.67,
+          1713.42,
+          1718.01
         ]
       },
       "rust": {
-        "compress_median_mb_s": 268.84,
-        "compress_iqr_mb_s": 10.8528,
-        "decompress_median_mb_s": 856.24,
-        "decompress_iqr_mb_s": 51.907,
+        "compress_median_mb_s": 360.87,
+        "compress_iqr_mb_s": 7.518,
+        "decompress_median_mb_s": 1423.83,
+        "decompress_iqr_mb_s": 18.1617,
         "compress_samples": [
-          269.64,
-          265.5,
-          268.84,
-          258.69,
-          276.25
+          360.72,
+          366.61,
+          355.56,
+          364.7,
+          360.87
         ],
         "decompress_samples": [
-          856.24,
-          854.81,
-          858.26,
-          861.43,
-          761.07
+          1423.83,
+          1435.9,
+          1416.68,
+          1438.45,
+          1421.35
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 402.65,
-        "compress_iqr_mb_s": 17.2997,
-        "decompress_median_mb_s": 1620.6,
-        "decompress_iqr_mb_s": 35.0419,
+        "compress_median_mb_s": 435.25,
+        "compress_iqr_mb_s": 8.6103,
+        "decompress_median_mb_s": 1710.53,
+        "decompress_iqr_mb_s": 22.5139,
         "compress_samples": [
-          394.48,
-          389.06,
-          402.65,
-          405.36,
-          412.79
+          423.48,
+          435.62,
+          435.25,
+          432.14,
+          437.22
         ],
         "decompress_samples": [
-          1602.39,
-          1624.84,
-          1620.6,
-          1614.12,
-          1661.74
+          1693.1,
+          1710.53,
+          1723.01,
+          1722.88,
+          1707.76
         ]
       }
     },
@@ -2587,73 +2592,73 @@
       "workers": 0,
       "ldm": false,
       "dictionary": null,
-      "raw_bytes": 2787831,
-      "c_compressed_bytes": 485248,
-      "rust_compressed_bytes": 485248,
-      "c_ratio": 5.7452,
-      "rust_ratio": 5.7452,
+      "raw_bytes": 2881038,
+      "c_compressed_bytes": 500507,
+      "rust_compressed_bytes": 500507,
+      "c_ratio": 5.7562,
+      "rust_ratio": 5.7562,
       "byte_diff": 0,
       "bit_identical": true,
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 88.57,
-        "compress_iqr_mb_s": 9.1181,
-        "decompress_median_mb_s": 1878.84,
-        "decompress_iqr_mb_s": 181.2223,
+        "compress_median_mb_s": 101.22,
+        "compress_iqr_mb_s": 3.262,
+        "decompress_median_mb_s": 1973.23,
+        "decompress_iqr_mb_s": 18.7822,
         "compress_samples": [
-          72.82,
-          88.57,
-          87.75,
-          88.91,
-          89.89
+          97.29,
+          102.05,
+          99.81,
+          101.22,
+          101.59
         ],
         "decompress_samples": [
-          1864.55,
-          1878.84,
-          1888.43,
-          1541.78,
-          1880.34
+          1983.4,
+          1973.23,
+          1969.9,
+          1966.81,
+          1990.88
         ]
       },
       "rust": {
-        "compress_median_mb_s": 54.78,
-        "compress_iqr_mb_s": 15.5255,
-        "decompress_median_mb_s": 944.56,
-        "decompress_iqr_mb_s": 115.1154,
+        "compress_median_mb_s": 81.52,
+        "compress_iqr_mb_s": 1.5795,
+        "decompress_median_mb_s": 1559.46,
+        "decompress_iqr_mb_s": 25.109,
         "compress_samples": [
-          55.54,
-          54.78,
-          56.23,
-          36.07,
-          44.65
+          81.9,
+          81.66,
+          80.15,
+          81.52,
+          80.25
         ],
         "decompress_samples": [
-          934.88,
-          949.86,
-          955.61,
-          740.35,
-          944.56
+          1587.76,
+          1559.46,
+          1568.96,
+          1558.69,
+          1547.81
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 87.16,
-        "compress_iqr_mb_s": 5.0812,
-        "decompress_median_mb_s": 1879.69,
-        "decompress_iqr_mb_s": 123.3328,
+        "compress_median_mb_s": 101.37,
+        "compress_iqr_mb_s": 3.0352,
+        "decompress_median_mb_s": 1983.45,
+        "decompress_iqr_mb_s": 28.0974,
         "compress_samples": [
-          88.93,
-          87.16,
-          84.99,
-          90.73,
-          84.5
+          98.09,
+          99.19,
+          101.98,
+          101.37,
+          101.37
         ],
         "decompress_samples": [
-          1904.07,
-          1879.69,
-          1899.29,
-          1791.71,
-          1764.98
+          1937.08,
+          1983.79,
+          1990.88,
+          1981.39,
+          1983.45
         ]
       }
     },
@@ -2664,73 +2669,73 @@
       "workers": 4,
       "ldm": false,
       "dictionary": null,
-      "raw_bytes": 2787831,
-      "c_compressed_bytes": 588353,
-      "rust_compressed_bytes": 588353,
-      "c_ratio": 4.7384,
-      "rust_ratio": 4.7384,
+      "raw_bytes": 2881038,
+      "c_compressed_bytes": 605786,
+      "rust_compressed_bytes": 605786,
+      "c_ratio": 4.7559,
+      "rust_ratio": 4.7559,
       "byte_diff": 0,
       "bit_identical": true,
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 294.64,
-        "compress_iqr_mb_s": 200.9165,
-        "decompress_median_mb_s": 1530.96,
-        "decompress_iqr_mb_s": 383.4759,
+        "compress_median_mb_s": 410.02,
+        "compress_iqr_mb_s": 11.4608,
+        "decompress_median_mb_s": 1708.8,
+        "decompress_iqr_mb_s": 31.2543,
         "compress_samples": [
-          391.88,
-          219.96,
-          294.64,
-          134.23,
-          364.15
+          398.38,
+          402.7,
+          411.43,
+          410.02,
+          412.58
         ],
         "decompress_samples": [
-          1629.34,
-          1107.11,
-          1530.96,
-          1344.52,
-          1589.23
+          1678.84,
+          1696.85,
+          1728.16,
+          1708.8,
+          1710.04
         ]
       },
       "rust": {
-        "compress_median_mb_s": 199.8,
-        "compress_iqr_mb_s": 136.5337,
-        "decompress_median_mb_s": 773.73,
-        "decompress_iqr_mb_s": 445.3441,
+        "compress_median_mb_s": 358.04,
+        "compress_iqr_mb_s": 15.9828,
+        "decompress_median_mb_s": 1416.17,
+        "decompress_iqr_mb_s": 15.7955,
         "compress_samples": [
-          276.52,
-          112.76,
-          160.39,
-          199.8,
-          269.71
+          337.13,
+          361.39,
+          357.11,
+          364.82,
+          358.04
         ],
         "decompress_samples": [
-          773.73,
-          136.9,
-          657.64,
-          830.89,
-          854.34
+          1391.89,
+          1416.98,
+          1414.46,
+          1416.17,
+          1420.95
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 344.07,
-        "compress_iqr_mb_s": 89.4188,
-        "decompress_median_mb_s": 1558.52,
-        "decompress_iqr_mb_s": 330.4157,
+        "compress_median_mb_s": 412.02,
+        "compress_iqr_mb_s": 7.3851,
+        "decompress_median_mb_s": 1703.65,
+        "decompress_iqr_mb_s": 19.1686,
         "compress_samples": [
-          401.55,
-          344.07,
-          310.36,
-          301.46,
-          389.11
+          405.99,
+          410.9,
+          412.02,
+          418.13,
+          413.52
         ],
         "decompress_samples": [
-          1633.35,
-          1558.52,
-          1459.38,
-          1106.08,
-          1592.94
+          1684.05,
+          1703.61,
+          1709.48,
+          1703.65,
+          1716.52
         ]
       }
     },
@@ -2751,63 +2756,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 1621.73,
-        "compress_iqr_mb_s": 250.1728,
-        "decompress_median_mb_s": 4613.12,
-        "decompress_iqr_mb_s": 568.4369,
+        "compress_median_mb_s": 1852.05,
+        "compress_iqr_mb_s": 33.2147,
+        "decompress_median_mb_s": 5477.0,
+        "decompress_iqr_mb_s": 90.8807,
         "compress_samples": [
-          1621.73,
-          1793.34,
-          1563.48,
-          1394.75,
-          1665.25
+          1840.8,
+          1871.84,
+          1852.05,
+          1842.49,
+          1877.88
         ],
         "decompress_samples": [
-          4613.12,
-          5240.17,
-          4355.31,
-          4821.16,
-          4569.15
+          5478.01,
+          5477.0,
+          5353.69,
+          5427.22,
+          5484.67
         ]
       },
       "rust": {
-        "compress_median_mb_s": 700.11,
-        "compress_iqr_mb_s": 180.8182,
-        "decompress_median_mb_s": 2764.88,
-        "decompress_iqr_mb_s": 373.1304,
+        "compress_median_mb_s": 1081.59,
+        "compress_iqr_mb_s": 45.8096,
+        "decompress_median_mb_s": 4161.52,
+        "decompress_iqr_mb_s": 143.6866,
         "compress_samples": [
-          728.46,
-          625.16,
-          700.11,
-          564.88,
-          823.21
+          1087.41,
+          1081.59,
+          1057.85,
+          1085.14,
+          1023.09
         ],
         "decompress_samples": [
-          2764.88,
-          2799.62,
-          2597.19,
-          2250.19,
-          2794.02
+          4320.58,
+          4146.51,
+          4161.52,
+          4271.57,
+          4158.27
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 1677.61,
-        "compress_iqr_mb_s": 203.846,
-        "decompress_median_mb_s": 4456.69,
-        "decompress_iqr_mb_s": 1615.2576,
+        "compress_median_mb_s": 1865.95,
+        "compress_iqr_mb_s": 54.4928,
+        "decompress_median_mb_s": 5461.38,
+        "decompress_iqr_mb_s": 177.88,
         "compress_samples": [
-          1790.63,
-          1640.61,
-          1694.86,
-          1437.19,
-          1677.61
+          1865.95,
+          1892.47,
+          1822.61,
+          1887.23,
+          1848.11
         ],
         "decompress_samples": [
-          5244.57,
-          3401.51,
-          4456.69,
-          3836.27,
-          5223.73
+          5461.38,
+          5499.08,
+          5353.2,
+          5492.25,
+          5282.37
         ]
       }
     },
@@ -2828,63 +2833,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 1374.44,
-        "compress_iqr_mb_s": 45.9778,
-        "decompress_median_mb_s": 5176.48,
-        "decompress_iqr_mb_s": 100.5833,
+        "compress_median_mb_s": 1453.36,
+        "compress_iqr_mb_s": 28.502,
+        "decompress_median_mb_s": 5342.71,
+        "decompress_iqr_mb_s": 67.698,
         "compress_samples": [
-          1398.0,
-          1369.65,
-          1376.12,
-          1312.51,
-          1374.44
+          1468.32,
+          1444.71,
+          1439.52,
+          1472.91,
+          1453.36
         ],
         "decompress_samples": [
-          5193.3,
-          5176.48,
-          5183.87,
-          5001.45,
-          5174.55
+          5304.87,
+          5319.76,
+          5353.16,
+          5406.87,
+          5342.71
         ]
       },
       "rust": {
-        "compress_median_mb_s": 628.81,
-        "compress_iqr_mb_s": 94.1326,
-        "decompress_median_mb_s": 2775.1,
-        "decompress_iqr_mb_s": 340.0759,
+        "compress_median_mb_s": 815.67,
+        "compress_iqr_mb_s": 32.0193,
+        "decompress_median_mb_s": 4169.47,
+        "decompress_iqr_mb_s": 71.9012,
         "compress_samples": [
-          628.81,
-          647.47,
-          534.2,
-          629.74,
-          554.74
+          789.43,
+          799.79,
+          815.67,
+          827.12,
+          826.13
         ],
         "decompress_samples": [
-          2791.81,
-          2775.1,
-          2692.82,
-          2790.14,
-          2208.98
+          4127.59,
+          4158.35,
+          4169.47,
+          4225.11,
+          4204.63
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 1386.7,
-        "compress_iqr_mb_s": 117.2121,
-        "decompress_median_mb_s": 5037.43,
-        "decompress_iqr_mb_s": 622.5226,
+        "compress_median_mb_s": 1441.25,
+        "compress_iqr_mb_s": 29.0787,
+        "decompress_median_mb_s": 5362.27,
+        "decompress_iqr_mb_s": 66.5544,
         "compress_samples": [
-          1386.7,
-          1263.04,
-          1317.5,
-          1409.39,
-          1405.57
+          1441.25,
+          1431.53,
+          1474.09,
+          1455.86,
+          1440.27
         ],
         "decompress_samples": [
-          5080.93,
-          5230.85,
-          4245.81,
-          5037.43,
-          4820.92
+          5348.68,
+          5298.88,
+          5387.79,
+          5392.88,
+          5362.27
         ]
       }
     },
@@ -2905,63 +2910,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 254.1,
-        "compress_iqr_mb_s": 19.5793,
-        "decompress_median_mb_s": 6448.43,
-        "decompress_iqr_mb_s": 396.0471,
+        "compress_median_mb_s": 326.09,
+        "compress_iqr_mb_s": 9.2785,
+        "decompress_median_mb_s": 6838.33,
+        "decompress_iqr_mb_s": 49.6851,
         "compress_samples": [
-          247.95,
-          272.48,
-          266.94,
-          254.1,
-          252.31
+          328.37,
+          319.95,
+          326.09,
+          320.12,
+          330.26
         ],
         "decompress_samples": [
-          6448.43,
-          5858.01,
-          6430.89,
-          6540.45,
-          6540.55
+          6855.54,
+          6809.67,
+          6825.5,
+          6838.33,
+          6879.0
         ]
       },
       "rust": {
-        "compress_median_mb_s": 156.99,
-        "compress_iqr_mb_s": 12.5775,
-        "decompress_median_mb_s": 3642.81,
-        "decompress_iqr_mb_s": 230.8481,
+        "compress_median_mb_s": 293.97,
+        "compress_iqr_mb_s": 5.7611,
+        "decompress_median_mb_s": 5959.3,
+        "decompress_iqr_mb_s": 238.9214,
         "compress_samples": [
-          151.51,
-          156.99,
-          162.34,
-          159.8,
-          145.48
+          293.97,
+          293.4,
+          286.3,
+          294.85,
+          296.37
         ],
         "decompress_samples": [
-          3297.84,
-          3577.6,
-          3642.81,
-          3645.73,
-          3691.41
+          5758.47,
+          5932.8,
+          6060.31,
+          5959.3,
+          6108.81
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 261.05,
-        "compress_iqr_mb_s": 15.3163,
-        "decompress_median_mb_s": 6495.22,
-        "decompress_iqr_mb_s": 1122.3892,
+        "compress_median_mb_s": 329.24,
+        "compress_iqr_mb_s": 10.7379,
+        "decompress_median_mb_s": 6885.19,
+        "decompress_iqr_mb_s": 93.841,
         "compress_samples": [
-          262.34,
-          261.05,
-          275.54,
-          256.37,
-          250.88
+          320.79,
+          318.58,
+          329.93,
+          329.24,
+          330.91
         ],
         "decompress_samples": [
-          5515.7,
-          6650.11,
-          5482.48,
-          6592.84,
-          6495.22
+          6857.65,
+          6806.56,
+          6904.2,
+          6885.19,
+          6947.68
         ]
       }
     },
@@ -2982,63 +2987,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 1210.75,
-        "compress_iqr_mb_s": 230.5008,
-        "decompress_median_mb_s": 5172.41,
-        "decompress_iqr_mb_s": 59.6459,
+        "compress_median_mb_s": 1309.23,
+        "compress_iqr_mb_s": 3.3115,
+        "decompress_median_mb_s": 5471.23,
+        "decompress_iqr_mb_s": 26.7297,
         "compress_samples": [
-          1210.75,
-          1035.19,
-          1226.51,
-          1230.7,
-          961.03
+          1304.86,
+          1309.23,
+          1310.07,
+          1310.64,
+          1309.23
         ],
         "decompress_samples": [
-          5199.22,
-          5117.47,
-          5172.41,
-          5180.6,
-          5143.06
+          5471.23,
+          5464.01,
+          5477.23,
+          5492.93,
+          5452.7
         ]
       },
       "rust": {
-        "compress_median_mb_s": 671.04,
-        "compress_iqr_mb_s": 27.9469,
-        "decompress_median_mb_s": 2745.54,
-        "decompress_iqr_mb_s": 245.024,
+        "compress_median_mb_s": 869.84,
+        "compress_iqr_mb_s": 10.6367,
+        "decompress_median_mb_s": 4283.46,
+        "decompress_iqr_mb_s": 26.9182,
         "compress_samples": [
-          665.01,
-          642.69,
-          686.88,
-          676.7,
-          671.04
+          869.84,
+          854.8,
+          872.99,
+          872.48,
+          869.38
         ],
         "decompress_samples": [
-          2707.94,
-          2745.54,
-          2812.13,
-          2396.84,
-          2782.7
+          4303.78,
+          4283.46,
+          4262.43,
+          4287.72,
+          4275.23
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 1257.27,
-        "compress_iqr_mb_s": 40.072,
-        "decompress_median_mb_s": 5163.98,
-        "decompress_iqr_mb_s": 26.4318,
+        "compress_median_mb_s": 1310.01,
+        "compress_iqr_mb_s": 9.0148,
+        "decompress_median_mb_s": 5465.73,
+        "decompress_iqr_mb_s": 38.8822,
         "compress_samples": [
-          1261.63,
-          1215.67,
-          1273.1,
-          1257.27,
-          1238.91
+          1316.31,
+          1309.52,
+          1312.34,
+          1301.09,
+          1310.01
         ],
         "decompress_samples": [
-          5163.98,
-          5185.07,
-          5161.06,
-          5175.97,
-          5147.11
+          5461.92,
+          5443.07,
+          5477.46,
+          5465.73,
+          5505.3
         ]
       }
     },
@@ -3059,63 +3064,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 2692.75,
-        "compress_iqr_mb_s": 74.1094,
-        "decompress_median_mb_s": 7511.04,
-        "decompress_iqr_mb_s": 440.0398,
+        "compress_median_mb_s": 2866.55,
+        "compress_iqr_mb_s": 33.3057,
+        "decompress_median_mb_s": 7911.67,
+        "decompress_iqr_mb_s": 170.1251,
         "compress_samples": [
-          2695.79,
-          2702.92,
-          2570.29,
-          2680.2,
-          2692.75
+          2887.7,
+          2836.67,
+          2881.23,
+          2866.55,
+          2865.65
         ],
         "decompress_samples": [
-          7511.04,
-          7555.32,
-          6825.83,
-          7447.1,
-          7597.68
+          8053.07,
+          7905.02,
+          7986.29,
+          7911.67,
+          7794.09
         ]
       },
       "rust": {
-        "compress_median_mb_s": 1491.34,
-        "compress_iqr_mb_s": 91.2178,
-        "decompress_median_mb_s": 5009.74,
-        "decompress_iqr_mb_s": 221.0756,
+        "compress_median_mb_s": 1958.93,
+        "compress_iqr_mb_s": 6.6548,
+        "decompress_median_mb_s": 5691.12,
+        "decompress_iqr_mb_s": 97.8529,
         "compress_samples": [
-          1491.34,
-          1534.41,
-          1518.54,
-          1489.42,
-          1381.09
+          1961.2,
+          1955.56,
+          1958.93,
+          1957.63,
+          1965.3
         ],
         "decompress_samples": [
-          5037.34,
-          4992.28,
-          5009.74,
-          5035.7,
-          4638.6
+          5590.88,
+          5702.14,
+          5703.1,
+          5691.12,
+          5618.65
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 2658.23,
-        "compress_iqr_mb_s": 20.2542,
-        "decompress_median_mb_s": 7467.5,
-        "decompress_iqr_mb_s": 93.5674,
+        "compress_median_mb_s": 2871.98,
+        "compress_iqr_mb_s": 31.9721,
+        "decompress_median_mb_s": 7976.02,
+        "decompress_iqr_mb_s": 102.7037,
         "compress_samples": [
-          2658.23,
-          2655.6,
-          2663.64,
-          2657.7,
-          2690.17
+          2871.98,
+          2867.26,
+          2887.27,
+          2881.78,
+          2837.85
         ],
         "decompress_samples": [
-          7466.9,
-          7415.61,
-          7528.44,
-          7467.5,
-          7541.2
+          8019.13,
+          7959.69,
+          8030.72,
+          7976.02,
+          7884.75
         ]
       }
     },
@@ -3136,63 +3141,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 755.32,
-        "compress_iqr_mb_s": 5.7199,
-        "decompress_median_mb_s": 8276.99,
-        "decompress_iqr_mb_s": 109.0518,
+        "compress_median_mb_s": 817.37,
+        "compress_iqr_mb_s": 3.416,
+        "decompress_median_mb_s": 8758.56,
+        "decompress_iqr_mb_s": 100.365,
         "compress_samples": [
-          752.99,
-          755.32,
-          758.16,
-          760.61,
-          754.33
+          817.37,
+          819.93,
+          818.51,
+          817.05,
+          814.56
         ],
         "decompress_samples": [
-          8343.57,
-          8276.99,
-          8165.76,
-          8239.6,
-          8279.89
+          8664.26,
+          8827.32,
+          8739.95,
+          8758.56,
+          8777.62
         ]
       },
       "rust": {
-        "compress_median_mb_s": 473.91,
-        "compress_iqr_mb_s": 8.1002,
-        "decompress_median_mb_s": 5794.38,
-        "decompress_iqr_mb_s": 406.1099,
+        "compress_median_mb_s": 551.23,
+        "compress_iqr_mb_s": 7.9916,
+        "decompress_median_mb_s": 6385.31,
+        "decompress_iqr_mb_s": 136.1308,
         "compress_samples": [
-          473.56,
-          473.91,
-          486.65,
-          476.01,
-          472.91
+          555.47,
+          543.1,
+          547.92,
+          551.53,
+          551.23
         ],
         "decompress_samples": [
-          5821.29,
-          5768.35,
-          5836.96,
-          5077.68,
-          5794.38
+          6422.43,
+          6211.1,
+          6336.48,
+          6397.41,
+          6385.31
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 759.94,
-        "compress_iqr_mb_s": 5.2913,
-        "decompress_median_mb_s": 8263.73,
-        "decompress_iqr_mb_s": 224.1352,
+        "compress_median_mb_s": 817.41,
+        "compress_iqr_mb_s": 10.1823,
+        "decompress_median_mb_s": 8702.31,
+        "decompress_iqr_mb_s": 226.2697,
         "compress_samples": [
-          768.03,
-          758.15,
-          760.19,
-          759.94,
-          759.48
+          817.41,
+          823.62,
+          815.73,
+          817.85,
+          805.38
         ],
         "decompress_samples": [
-          8345.45,
-          8233.57,
-          8522.52,
-          8263.73,
-          8186.14
+          8702.31,
+          8829.45,
+          8609.92,
+          8803.64,
+          8570.63
         ]
       }
     },
@@ -3213,63 +3218,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 5965.55,
-        "compress_iqr_mb_s": 365.8274,
-        "decompress_median_mb_s": 11408.29,
-        "decompress_iqr_mb_s": 511.4914,
+        "compress_median_mb_s": 5990.22,
+        "compress_iqr_mb_s": 283.603,
+        "decompress_median_mb_s": 12052.8,
+        "decompress_iqr_mb_s": 130.4451,
         "compress_samples": [
-          6075.67,
-          5979.91,
-          5838.93,
-          5965.55,
-          5484.99
+          6141.15,
+          5905.55,
+          6207.69,
+          5990.22,
+          5876.08
         ],
         "decompress_samples": [
-          11277.83,
-          11709.6,
-          11229.29,
-          11408.29,
-          11820.5
+          12052.8,
+          11921.39,
+          12104.9,
+          12077.67,
+          12000.3
         ]
       },
       "rust": {
-        "compress_median_mb_s": 2618.87,
-        "compress_iqr_mb_s": 71.2982,
-        "decompress_median_mb_s": 11208.75,
-        "decompress_iqr_mb_s": 176.8936,
+        "compress_median_mb_s": 3099.01,
+        "compress_iqr_mb_s": 63.4651,
+        "decompress_median_mb_s": 12615.85,
+        "decompress_iqr_mb_s": 161.4889,
         "compress_samples": [
-          2595.08,
-          2656.3,
-          2623.03,
-          2618.87,
-          2541.65
+          3099.01,
+          3098.27,
+          3125.9,
+          3002.18,
+          3101.48
         ],
         "decompress_samples": [
-          11078.92,
-          11247.8,
-          11208.75,
-          11359.19,
-          11174.28
+          12649.7,
+          12621.56,
+          12615.85,
+          12455.0,
+          12493.29
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 5652.32,
-        "compress_iqr_mb_s": 101.8242,
-        "decompress_median_mb_s": 11513.02,
-        "decompress_iqr_mb_s": 625.5155,
+        "compress_median_mb_s": 5858.89,
+        "compress_iqr_mb_s": 182.48,
+        "decompress_median_mb_s": 11812.38,
+        "decompress_iqr_mb_s": 591.4563,
         "compress_samples": [
-          5778.34,
-          5652.32,
-          5669.58,
-          5631.04,
-          5613.23
+          5933.43,
+          5734.92,
+          5858.89,
+          5751.78,
+          5918.24
         ],
         "decompress_samples": [
-          11534.8,
-          11824.24,
-          11072.29,
-          11513.02,
-          11035.71
+          12071.07,
+          11233.21,
+          12072.98,
+          11727.93,
+          11812.38
         ]
       }
     },
@@ -3290,63 +3295,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 5547.61,
-        "compress_iqr_mb_s": 77.4361,
-        "decompress_median_mb_s": 11417.11,
-        "decompress_iqr_mb_s": 203.5742,
+        "compress_median_mb_s": 5724.01,
+        "compress_iqr_mb_s": 227.7094,
+        "decompress_median_mb_s": 12014.36,
+        "decompress_iqr_mb_s": 349.9333,
         "compress_samples": [
-          5474.23,
-          5554.68,
-          5547.61,
-          5515.61,
-          5590.03
+          5809.87,
+          5644.36,
+          5513.82,
+          5803.73,
+          5724.01
         ],
         "decompress_samples": [
-          11462.14,
-          11497.28,
-          11417.11,
-          11154.32,
-          11397.94
+          11868.63,
+          11723.74,
+          12109.34,
+          12182.9,
+          12014.36
         ]
       },
       "rust": {
-        "compress_median_mb_s": 4136.86,
-        "compress_iqr_mb_s": 203.8768,
-        "decompress_median_mb_s": 11177.03,
-        "decompress_iqr_mb_s": 461.566,
+        "compress_median_mb_s": 4862.41,
+        "compress_iqr_mb_s": 102.765,
+        "decompress_median_mb_s": 12596.46,
+        "decompress_iqr_mb_s": 79.2726,
         "compress_samples": [
-          4136.86,
-          4208.21,
-          3981.7,
-          4278.71,
-          4097.47
+          4778.93,
+          4924.64,
+          4913.95,
+          4862.41,
+          4854.13
         ],
         "decompress_samples": [
-          11177.03,
-          11433.11,
-          11105.21,
-          11107.6,
-          11702.83
+          12495.26,
+          12611.96,
+          12596.46,
+          12559.16,
+          12601.0
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 5568.48,
-        "compress_iqr_mb_s": 218.9538,
-        "decompress_median_mb_s": 11223.68,
-        "decompress_iqr_mb_s": 462.0489,
+        "compress_median_mb_s": 5785.92,
+        "compress_iqr_mb_s": 112.9057,
+        "decompress_median_mb_s": 11948.99,
+        "decompress_iqr_mb_s": 235.7995,
         "compress_samples": [
-          5663.6,
-          5403.46,
-          5568.48,
-          5744.47,
-          5566.71
+          5758.34,
+          5605.21,
+          5802.24,
+          5785.92,
+          5787.12
         ],
         "decompress_samples": [
-          11497.56,
-          10994.2,
-          11328.22,
-          11223.68,
-          10907.49
+          11863.12,
+          11948.99,
+          12100.97,
+          11856.8,
+          12090.55
         ]
       }
     },
@@ -3367,63 +3372,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 613.97,
-        "compress_iqr_mb_s": 15.3746,
-        "decompress_median_mb_s": 1665.11,
-        "decompress_iqr_mb_s": 38.0926,
+        "compress_median_mb_s": 663.03,
+        "compress_iqr_mb_s": 7.04,
+        "decompress_median_mb_s": 1790.63,
+        "decompress_iqr_mb_s": 23.5444,
         "compress_samples": [
-          619.82,
-          608.19,
-          633.04,
-          613.93,
-          613.97
+          663.03,
+          660.26,
+          665.32,
+          663.28,
+          654.25
         ],
         "decompress_samples": [
-          1665.11,
-          1654.75,
-          1717.06,
-          1677.59,
-          1663.71
+          1816.01,
+          1784.97,
+          1785.31,
+          1790.63,
+          1801.35
         ]
       },
       "rust": {
-        "compress_median_mb_s": 418.53,
-        "compress_iqr_mb_s": 6.8734,
-        "decompress_median_mb_s": 576.4,
-        "decompress_iqr_mb_s": 3.2168,
+        "compress_median_mb_s": 493.48,
+        "compress_iqr_mb_s": 4.71,
+        "decompress_median_mb_s": 690.45,
+        "decompress_iqr_mb_s": 4.9879,
         "compress_samples": [
-          416.05,
-          416.1,
-          418.53,
-          420.14,
-          425.76
+          491.3,
+          492.52,
+          496.12,
+          493.48,
+          497.11
         ],
         "decompress_samples": [
-          574.35,
-          574.1,
-          576.92,
-          577.96,
-          576.4
+          691.11,
+          688.17,
+          690.92,
+          683.88,
+          690.45
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 614.42,
-        "compress_iqr_mb_s": 14.8042,
-        "decompress_median_mb_s": 1667.65,
-        "decompress_iqr_mb_s": 14.5678,
+        "compress_median_mb_s": 657.98,
+        "compress_iqr_mb_s": 4.6795,
+        "decompress_median_mb_s": 1783.49,
+        "decompress_iqr_mb_s": 24.0103,
         "compress_samples": [
-          612.87,
-          612.41,
-          633.75,
-          621.14,
-          614.42
+          656.96,
+          657.98,
+          651.9,
+          658.59,
+          659.63
         ],
         "decompress_samples": [
-          1660.2,
-          1663.37,
-          1674.25,
-          1678.46,
-          1667.65
+          1804.99,
+          1783.49,
+          1782.52,
+          1791.13,
+          1765.59
         ]
       }
     }
@@ -3446,63 +3451,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 348.25,
-        "compress_iqr_mb_s": 15.1583,
-        "decompress_median_mb_s": 1438.57,
-        "decompress_iqr_mb_s": 36.231,
+        "compress_median_mb_s": 368.76,
+        "compress_iqr_mb_s": 1.2685,
+        "decompress_median_mb_s": 1476.63,
+        "decompress_iqr_mb_s": 10.0226,
         "compress_samples": [
-          348.25,
-          350.87,
-          342.34,
-          365.23,
-          343.44
+          368.76,
+          369.01,
+          370.01,
+          368.46,
+          368.02
         ],
         "decompress_samples": [
-          1423.92,
-          1457.68,
-          1438.57,
-          1462.06,
-          1423.35
+          1476.63,
+          1482.55,
+          1477.56,
+          1468.48,
+          1471.59
         ]
       },
       "rust": {
-        "compress_median_mb_s": 227.04,
-        "compress_iqr_mb_s": 4.5316,
-        "decompress_median_mb_s": 829.8,
-        "decompress_iqr_mb_s": 11.9539,
+        "compress_median_mb_s": 255.61,
+        "compress_iqr_mb_s": 1.9072,
+        "decompress_median_mb_s": 1100.88,
+        "decompress_iqr_mb_s": 6.6273,
         "compress_samples": [
-          227.04,
-          226.53,
-          231.43,
-          224.89,
-          229.05
+          256.5,
+          256.77,
+          254.54,
+          255.61,
+          254.91
         ],
         "decompress_samples": [
-          826.55,
-          826.2,
-          843.48,
-          833.18,
-          829.8
+          1097.99,
+          1096.16,
+          1100.88,
+          1101.23,
+          1106.17
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 347.12,
-        "compress_iqr_mb_s": 10.6321,
-        "decompress_median_mb_s": 1406.83,
-        "decompress_iqr_mb_s": 17.7819,
+        "compress_median_mb_s": 368.71,
+        "compress_iqr_mb_s": 5.7936,
+        "decompress_median_mb_s": 1481.61,
+        "decompress_iqr_mb_s": 23.6083,
         "compress_samples": [
-          346.22,
-          350.98,
-          347.12,
-          334.39,
-          350.91
+          362.6,
+          369.94,
+          367.98,
+          368.71,
+          372.23
         ],
         "decompress_samples": [
-          1387.85,
-          1414.58,
-          1406.83,
-          1402.47,
-          1411.3
+          1481.61,
+          1487.84,
+          1483.16,
+          1464.86,
+          1458.91
         ]
       },
       "dict_bytes": 112640,
@@ -3525,63 +3530,63 @@
       "c_decodes_rust": true,
       "rust_decodes_c": true,
       "c_opt": {
-        "compress_median_mb_s": 333.65,
-        "compress_iqr_mb_s": 94.9598,
-        "decompress_median_mb_s": 1335.69,
-        "decompress_iqr_mb_s": 554.5329,
+        "compress_median_mb_s": 368.91,
+        "compress_iqr_mb_s": 1.7226,
+        "decompress_median_mb_s": 1481.55,
+        "decompress_iqr_mb_s": 11.5642,
         "compress_samples": [
-          322.08,
-          201.17,
-          333.65,
-          355.97,
-          357.2
+          368.91,
+          368.85,
+          371.36,
+          368.08,
+          369.01
         ],
         "decompress_samples": [
-          482.45,
-          1270.41,
-          1335.69,
-          1412.67,
-          1449.26
+          1482.32,
+          1476.29,
+          1481.55,
+          1485.75,
+          1468.65
         ]
       },
       "rust": {
-        "compress_median_mb_s": 220.13,
-        "compress_iqr_mb_s": 49.2713,
-        "decompress_median_mb_s": 837.81,
-        "decompress_iqr_mb_s": 373.8622,
+        "compress_median_mb_s": 255.73,
+        "compress_iqr_mb_s": 9.523,
+        "decompress_median_mb_s": 1104.52,
+        "decompress_iqr_mb_s": 9.1411,
         "compress_samples": [
-          146.73,
-          211.16,
-          220.13,
-          227.8,
-          228.64
+          257.24,
+          255.73,
+          250.99,
+          256.77,
+          243.97
         ],
         "decompress_samples": [
-          147.09,
-          788.26,
-          841.69,
-          837.81,
-          841.37
+          1104.52,
+          1110.03,
+          1098.26,
+          1106.47,
+          1099.95
         ]
       },
       "c_scalar": {
-        "compress_median_mb_s": 310.75,
-        "compress_iqr_mb_s": 115.8443,
-        "decompress_median_mb_s": 1322.06,
-        "decompress_iqr_mb_s": 615.3546,
+        "compress_median_mb_s": 368.64,
+        "compress_iqr_mb_s": 4.9971,
+        "decompress_median_mb_s": 1477.24,
+        "decompress_iqr_mb_s": 18.248,
         "compress_samples": [
-          198.21,
-          310.75,
-          270.2,
-          348.54,
-          351.56
+          371.34,
+          371.12,
+          368.41,
+          368.64,
+          364.06
         ],
         "decompress_samples": [
-          404.19,
-          1322.06,
-          1186.03,
-          1416.18,
-          1404.76
+          1487.57,
+          1484.22,
+          1477.16,
+          1477.24,
+          1458.12
         ]
       },
       "dict_bytes": 112640,
@@ -3598,22 +3603,22 @@
       "rust_compressed_bytes": 643817,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 322.9,
-        "compress_iqr_mb_s": 12.1275,
-        "decompress_median_mb_s": 504.79,
-        "decompress_iqr_mb_s": 22.6362
+        "compress_median_mb_s": 348.88,
+        "compress_iqr_mb_s": 15.3289,
+        "decompress_median_mb_s": 565.12,
+        "decompress_iqr_mb_s": 37.7417
       },
       "rust": {
-        "compress_median_mb_s": 226.44,
-        "compress_iqr_mb_s": 13.4116,
-        "decompress_median_mb_s": 383.87,
-        "decompress_iqr_mb_s": 26.9556
+        "compress_median_mb_s": 279.41,
+        "compress_iqr_mb_s": 12.3397,
+        "decompress_median_mb_s": 469.66,
+        "decompress_iqr_mb_s": 18.6083
       },
       "c_scalar": {
-        "compress_median_mb_s": 320.01,
-        "compress_iqr_mb_s": 71.8699,
-        "decompress_median_mb_s": 520.6,
-        "decompress_iqr_mb_s": 32.0611
+        "compress_median_mb_s": 353.54,
+        "compress_iqr_mb_s": 77.4826,
+        "decompress_median_mb_s": 575.44,
+        "decompress_iqr_mb_s": 91.0803
       }
     },
     {
@@ -3625,22 +3630,22 @@
       "rust_compressed_bytes": 570172,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 268.68,
-        "compress_iqr_mb_s": 6.9941,
-        "decompress_median_mb_s": 465.97,
-        "decompress_iqr_mb_s": 31.8984
+        "compress_median_mb_s": 306.95,
+        "compress_iqr_mb_s": 3.0648,
+        "decompress_median_mb_s": 577.79,
+        "decompress_iqr_mb_s": 13.4632
       },
       "rust": {
-        "compress_median_mb_s": 187.76,
-        "compress_iqr_mb_s": 5.8992,
-        "decompress_median_mb_s": 348.96,
-        "decompress_iqr_mb_s": 26.6894
+        "compress_median_mb_s": 241.06,
+        "compress_iqr_mb_s": 4.0195,
+        "decompress_median_mb_s": 432.27,
+        "decompress_iqr_mb_s": 19.3788
       },
       "c_scalar": {
-        "compress_median_mb_s": 261.83,
-        "compress_iqr_mb_s": 18.118,
-        "decompress_median_mb_s": 462.88,
-        "decompress_iqr_mb_s": 55.8703
+        "compress_median_mb_s": 304.91,
+        "compress_iqr_mb_s": 9.1743,
+        "decompress_median_mb_s": 574.49,
+        "decompress_iqr_mb_s": 22.6659
       }
     },
     {
@@ -3652,22 +3657,22 @@
       "rust_compressed_bytes": 473000,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 86.02,
-        "compress_iqr_mb_s": 2.59,
-        "decompress_median_mb_s": 432.33,
-        "decompress_iqr_mb_s": 17.7897
+        "compress_median_mb_s": 99.89,
+        "compress_iqr_mb_s": 4.0138,
+        "decompress_median_mb_s": 523.74,
+        "decompress_iqr_mb_s": 74.7144
       },
       "rust": {
-        "compress_median_mb_s": 52.42,
-        "compress_iqr_mb_s": 2.8453,
-        "decompress_median_mb_s": 346.86,
-        "decompress_iqr_mb_s": 21.3186
+        "compress_median_mb_s": 79.03,
+        "compress_iqr_mb_s": 4.1539,
+        "decompress_median_mb_s": 417.83,
+        "decompress_iqr_mb_s": 42.6796
       },
       "c_scalar": {
-        "compress_median_mb_s": 86.23,
-        "compress_iqr_mb_s": 1.9742,
-        "decompress_median_mb_s": 449.34,
-        "decompress_iqr_mb_s": 37.2118
+        "compress_median_mb_s": 99.1,
+        "compress_iqr_mb_s": 3.2727,
+        "decompress_median_mb_s": 564.87,
+        "decompress_iqr_mb_s": 77.9756
       }
     },
     {
@@ -3679,22 +3684,22 @@
       "rust_compressed_bytes": 416258,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 4.64,
-        "compress_iqr_mb_s": 0.5326,
-        "decompress_median_mb_s": 443.8,
-        "decompress_iqr_mb_s": 122.3139
+        "compress_median_mb_s": 5.83,
+        "compress_iqr_mb_s": 0.5262,
+        "decompress_median_mb_s": 479.99,
+        "decompress_iqr_mb_s": 45.7186
       },
       "rust": {
-        "compress_median_mb_s": 2.77,
-        "compress_iqr_mb_s": 0.064,
-        "decompress_median_mb_s": 358.01,
-        "decompress_iqr_mb_s": 24.8644
+        "compress_median_mb_s": 3.41,
+        "compress_iqr_mb_s": 0.4082,
+        "decompress_median_mb_s": 401.86,
+        "decompress_iqr_mb_s": 39.3853
       },
       "c_scalar": {
-        "compress_median_mb_s": 4.64,
-        "compress_iqr_mb_s": 0.4542,
-        "decompress_median_mb_s": 428.86,
-        "decompress_iqr_mb_s": 34.4802
+        "compress_median_mb_s": 6.0,
+        "compress_iqr_mb_s": 0.9335,
+        "decompress_median_mb_s": 501.8,
+        "decompress_iqr_mb_s": 23.7902
       }
     },
     {
@@ -3706,22 +3711,22 @@
       "rust_compressed_bytes": 568920,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 264.33,
-        "compress_iqr_mb_s": 11.7062,
-        "decompress_median_mb_s": 464.47,
-        "decompress_iqr_mb_s": 46.0685
+        "compress_median_mb_s": 301.66,
+        "compress_iqr_mb_s": 10.9126,
+        "decompress_median_mb_s": 578.58,
+        "decompress_iqr_mb_s": 25.6282
       },
       "rust": {
-        "compress_median_mb_s": 196.37,
-        "compress_iqr_mb_s": 11.1548,
-        "decompress_median_mb_s": 360.11,
-        "decompress_iqr_mb_s": 19.9653
+        "compress_median_mb_s": 248.26,
+        "compress_iqr_mb_s": 9.6721,
+        "decompress_median_mb_s": 439.02,
+        "decompress_iqr_mb_s": 6.3044
       },
       "c_scalar": {
-        "compress_median_mb_s": 269.0,
-        "compress_iqr_mb_s": 9.4985,
-        "decompress_median_mb_s": 489.04,
-        "decompress_iqr_mb_s": 26.9376
+        "compress_median_mb_s": 302.85,
+        "compress_iqr_mb_s": 11.8717,
+        "decompress_median_mb_s": 591.61,
+        "decompress_iqr_mb_s": 37.7559
       }
     },
     {
@@ -3733,22 +3738,22 @@
       "rust_compressed_bytes": 553307,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 209.87,
-        "compress_iqr_mb_s": 14.7064,
-        "decompress_median_mb_s": 481.48,
-        "decompress_iqr_mb_s": 21.0632
+        "compress_median_mb_s": 240.21,
+        "compress_iqr_mb_s": 10.7879,
+        "decompress_median_mb_s": 593.26,
+        "decompress_iqr_mb_s": 68.3448
       },
       "rust": {
-        "compress_median_mb_s": 152.27,
-        "compress_iqr_mb_s": 9.246,
-        "decompress_median_mb_s": 378.38,
-        "decompress_iqr_mb_s": 26.0491
+        "compress_median_mb_s": 184.17,
+        "compress_iqr_mb_s": 2.533,
+        "decompress_median_mb_s": 452.24,
+        "decompress_iqr_mb_s": 29.9761
       },
       "c_scalar": {
-        "compress_median_mb_s": 215.58,
-        "compress_iqr_mb_s": 7.1409,
-        "decompress_median_mb_s": 477.26,
-        "decompress_iqr_mb_s": 32.1101
+        "compress_median_mb_s": 237.49,
+        "compress_iqr_mb_s": 3.3005,
+        "decompress_median_mb_s": 595.48,
+        "decompress_iqr_mb_s": 64.2693
       }
     },
     {
@@ -3760,22 +3765,22 @@
       "rust_compressed_bytes": 459009,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 486.62,
-        "compress_iqr_mb_s": 15.3156,
-        "decompress_median_mb_s": 777.33,
-        "decompress_iqr_mb_s": 36.679
+        "compress_median_mb_s": 576.44,
+        "compress_iqr_mb_s": 34.4235,
+        "decompress_median_mb_s": 899.75,
+        "decompress_iqr_mb_s": 34.8436
       },
       "rust": {
-        "compress_median_mb_s": 305.67,
-        "compress_iqr_mb_s": 21.5526,
-        "decompress_median_mb_s": 565.32,
-        "decompress_iqr_mb_s": 40.0102
+        "compress_median_mb_s": 378.26,
+        "compress_iqr_mb_s": 1.9564,
+        "decompress_median_mb_s": 732.6,
+        "decompress_iqr_mb_s": 7.5205
       },
       "c_scalar": {
-        "compress_median_mb_s": 498.2,
-        "compress_iqr_mb_s": 18.1169,
-        "decompress_median_mb_s": 777.93,
-        "decompress_iqr_mb_s": 47.5068
+        "compress_median_mb_s": 579.78,
+        "compress_iqr_mb_s": 8.6317,
+        "decompress_median_mb_s": 888.58,
+        "decompress_iqr_mb_s": 19.3764
       }
     },
     {
@@ -3787,22 +3792,22 @@
       "rust_compressed_bytes": 458573,
       "bit_identical": true,
       "c_opt": {
-        "compress_median_mb_s": 520.56,
-        "compress_iqr_mb_s": 12.2819,
-        "decompress_median_mb_s": 768.35,
-        "decompress_iqr_mb_s": 73.1992
+        "compress_median_mb_s": 601.24,
+        "compress_iqr_mb_s": 22.1198,
+        "decompress_median_mb_s": 887.27,
+        "decompress_iqr_mb_s": 63.5124
       },
       "rust": {
-        "compress_median_mb_s": 346.2,
-        "compress_iqr_mb_s": 20.1897,
-        "decompress_median_mb_s": 593.13,
-        "decompress_iqr_mb_s": 55.6797
+        "compress_median_mb_s": 443.01,
+        "compress_iqr_mb_s": 12.5165,
+        "decompress_median_mb_s": 737.14,
+        "decompress_iqr_mb_s": 53.1986
       },
       "c_scalar": {
-        "compress_median_mb_s": 518.94,
-        "compress_iqr_mb_s": 24.2274,
-        "decompress_median_mb_s": 747.77,
-        "decompress_iqr_mb_s": 93.1825
+        "compress_median_mb_s": 606.73,
+        "compress_iqr_mb_s": 27.2003,
+        "decompress_median_mb_s": 908.83,
+        "decompress_iqr_mb_s": 32.3575
       }
     }
   ]
