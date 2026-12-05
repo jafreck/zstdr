@@ -73,12 +73,23 @@ Additional generated documentation lives in [`docs/`](./docs):
 | **Upstream Reference** | [facebook/zstd](https://github.com/facebook/zstd) `v1.5.7` (114 C/H files) |
 | **Output** | 5 Rust crates, 91 `.rs` files (75,533 LOC), 734 tests, **0 `unsafe`** |
 | **Migration Tasks** | 140 / 140 completed across 28 sync-epochs |
-| **Models Used** | `gpt-6.2-sol` (874 invocations) & `gpt-6.2-astra` (73 invocations) via Copilot CLI |
-| **Total Agent Invocations** | 947 |
-| **Token Usage (checkpoint)** | **586,367,665 total tokens** (`533,711,108` cached input; `594,322,226` across all invocations including retries/rollbacks: `587,550,360` input + `6,771,866` output) |
-| **Estimated Cost** | `$389.28` |
+| **Total Agent Invocations** | 947 (`gpt-6.2-sol` & `gpt-6.2-astra` via Copilot CLI) |
+| **Migration Cost (Tokens)** | **594,322,226 total tokens** across all invocations (`53,839,252` uncached input · `533,711,108` cached input · `6,771,866` output; 90.8% input cache hit rate) |
+| **Estimated Public API Cost** | `~$323` *(estimated from token counts at $2.00 / 1M uncached input, $0.20 / 1M cached input, $16.00 / 1M output)* |
 | **Cumulative Wall Time** | `24h 26m 14s` across resumable checkpoints |
 | **Black-Box Verification** | Passed `--policy` (0 safety/FFI violations) and `--differential` (bidirectional C ↔ Rust interop) on first attempt |
+
+### Migration Cost (Token Breakdown by Model)
+
+All token counts below include every agent invocation across Phases 2–6 (including retries and rolled-back transactions):
+
+| Model | Invocations | Uncached Input | Cached Input | Output | Total Tokens |
+|-------|------------:|---------------:|-------------:|-------:|-------------:|
+| `gpt-6.2-sol` | 874 | 48,846,653 | 487,571,387 | 5,661,286 | 542,079,326 |
+| `gpt-6.2-astra` | 73 | 4,992,599 | 46,139,721 | 1,110,580 | 52,242,900 |
+| **Total** | **947** | **53,839,252** | **533,711,108** | **6,771,866** | **594,322,226** |
+
+> *Estimated total cost assuming public API pricing ($2.00 / 1M uncached input, $0.20 / 1M cached input, $16.00 / 1M output): **~$323** (`~$286` `gpt-6.2-sol` + `~$37` `gpt-6.2-astra`). Accepted-checkpoint total excluding rolled-back attempts: 586,367,665 tokens.*
 
 ### Agents Used
 
