@@ -467,41 +467,47 @@ impl Job<'_> {
         }
 
         let bound = CompressionParameters::compress_bound(source.len().min(CHUNK_SIZE))?;
-        let mut scratch = Vec::new();
-        scratch.try_reserve_exact(bound)?;
-        scratch.resize(bound, 0);
-        let mut header_size = 0;
-        if !first {
-            encoder.compress_continue_public(&mut scratch, &[])?;
-            encoder.invalidate_rep_codes()?;
-        } else if self.last && self.options.frame.write_checksum {
-            // Keep the flag on the wire, but let the coordinator supply the trailer.
-            header_size = encoder.compress_continue_public(&mut scratch, &[])?;
-            let applied = encoder
-                .applied_parameters
-                .as_mut()
-                .ok_or(CodecError::WrongStage)?;
-            applied.options.frame.write_checksum = false;
+        let mut scratch = std::mem::take(&mut encoder.output_buffer);
+        if scratch.len() < bound {
+            scratch.try_reserve_exact(bound - scratch.len())?;
+            scratch.resize(bound, 0);
         }
+        let result = (|| -> Result<()> {
+            let mut header_size = 0;
+            if !first {
+                encoder.compress_continue_public(&mut scratch[..bound], &[])?;
+                encoder.invalidate_rep_codes()?;
+            } else if self.last && self.options.frame.write_checksum {
+                // Keep the flag on the wire, but let the coordinator supply the trailer.
+                header_size = encoder.compress_continue_public(&mut scratch[..bound], &[])?;
+                let applied = encoder
+                    .applied_parameters
+                    .as_mut()
+                    .ok_or(CodecError::WrongStage)?;
+                applied.options.frame.write_checksum = false;
+            }
 
-        let mut consumed = 0;
-        for chunk in source.chunks(CHUNK_SIZE) {
-            consumed += chunk.len();
-            let output = &mut scratch[header_size..];
-            let written = if self.last && consumed == source.len() {
-                encoder.compress_end_public(output, chunk)?
-            } else {
-                encoder.compress_continue_public(output, chunk)?
-            };
-            publish(consumed, &scratch[..header_size + written])?;
-            header_size = 0;
-        }
-        if self.last && source.is_empty() {
-            let written = encoder.compress_end_public(&mut scratch[header_size..], &[])?;
-            publish(0, &scratch[..header_size + written])?;
-        }
-        encoder.cctx_trace(0);
-        Ok(())
+            let mut consumed = 0;
+            for chunk in source.chunks(CHUNK_SIZE) {
+                consumed += chunk.len();
+                let output = &mut scratch[header_size..bound];
+                let written = if self.last && consumed == source.len() {
+                    encoder.compress_end_public(output, chunk)?
+                } else {
+                    encoder.compress_continue_public(output, chunk)?
+                };
+                publish(consumed, &scratch[..header_size + written])?;
+                header_size = 0;
+            }
+            if self.last && source.is_empty() {
+                let written = encoder.compress_end_public(&mut scratch[header_size..bound], &[])?;
+                publish(0, &scratch[..header_size + written])?;
+            }
+            encoder.cctx_trace(0);
+            Ok(())
+        })();
+        encoder.output_buffer = scratch;
+        result
     }
 }
 
