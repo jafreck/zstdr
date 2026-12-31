@@ -2032,7 +2032,10 @@ impl Decoder {
                 else {
                     return Err(CodecError::WrongStage);
                 };
-                let (past, dst) = output.split_at_mut(position);
+                let (before, rest) = output.split_at_mut(position);
+                let dst_len = block_size_max.min(rest.len());
+                let (dst, after) = rest.split_at_mut(dst_len);
+                let after_base = position + dst_len;
                 let decoded = match self.frame.block_type {
                     Some(BlockType::Raw) => {
                         let decoded = copy_raw_block(dst, src)?;
@@ -2053,12 +2056,27 @@ impl Decoder {
                             if segment.bytes.is_empty() {
                                 return Some(&[][..]);
                             }
-                            let bytes = if Arc::ptr_eq(id, output_id) {
-                                &*past
+                            if Arc::ptr_eq(id, output_id) {
+                                if segment.bytes.end <= position {
+                                    before.get(segment.bytes.clone())
+                                } else if segment.bytes.end >= after_base {
+                                    let start = segment.bytes.start.max(after_base);
+                                    if start >= segment.bytes.end {
+                                        Some(&[][..])
+                                    } else {
+                                        after.get(
+                                            (start - after_base)..(segment.bytes.end - after_base),
+                                        )
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
-                                previous.filter(|out| Arc::ptr_eq(id, &out.id))?.written()
-                            };
-                            bytes.get(segment.bytes.clone())
+                                previous
+                                    .filter(|out| Arc::ptr_eq(id, &out.id))?
+                                    .written()
+                                    .get(segment.bytes.clone())
+                            }
                         };
                         let mut prefix = &[][..];
                         let mut external = &[][..];
@@ -2586,18 +2604,44 @@ impl Decoder {
             return;
         };
         let end = self.stream.pending_output.end;
+        let window_usize = usize::try_from(window_size).unwrap_or(usize::MAX);
+        // Once the contiguous prefix covers the full window, wrapped tail
+        // history in the same ring buffer is no longer needed.
+        if let Some(prefix) = &self.frame.history.prefix {
+            if matches!(&prefix.buffer, HistoryBuffer::Output(id) if Arc::ptr_eq(id, &self.stream.output_id))
+                && prefix.bytes.len() >= window_usize
+            {
+                self.frame.history.external = None;
+            }
+        }
         let capacity = self.stream.output.len();
         if content_size.is_none_or(|size| (capacity as u64) < size)
             && capacity - end < block_size_max
         {
-            // Compact the live window so input history and the next output remain disjoint.
-            let retained = end.min(window_size as usize);
-            self.stream.output.copy_within(end - retained..end, 0);
-            self.frame.history.external = None;
-            if let Some(prefix) = &mut self.frame.history.prefix {
-                prefix.bytes = 0..retained;
+            let retained = end.min(window_usize);
+            if end >= retained.saturating_add(block_size_max) {
+                // Wrap to offset 0 with zero memmove: the trailing window stays
+                // in place as `external` history, strictly disjoint from the
+                // next block's `[0..block_size_max]` destination slice.
+                let id = Arc::clone(&self.stream.output_id);
+                self.frame.history.external = Some(HistorySegment {
+                    buffer: HistoryBuffer::Output(Arc::clone(&id)),
+                    bytes: (end - retained)..end,
+                });
+                self.frame.history.prefix = Some(HistorySegment {
+                    buffer: HistoryBuffer::Output(id),
+                    bytes: 0..0,
+                });
+                self.stream.pending_output = 0..0;
+            } else {
+                // Fallback compaction when the ring buffer is smaller than window + block.
+                self.stream.output.copy_within(end - retained..end, 0);
+                self.frame.history.external = None;
+                if let Some(prefix) = &mut self.frame.history.prefix {
+                    prefix.bytes = 0..retained;
+                }
+                self.stream.pending_output = retained..retained;
             }
-            self.stream.pending_output = retained..retained;
         }
     }
 }

@@ -2241,6 +2241,7 @@ pub struct Encoder {
     input_to_compress: usize,
     input_target: usize,
     output_buffer: Vec<u8>,
+    output_valid: usize,
     output_flushed: usize,
     stream_stage: StreamStage,
     frame_ended: bool,
@@ -2435,8 +2436,12 @@ impl Encoder {
         self.input_buffer.try_reserve_exact(layout.input_buffer)?;
         self.input_to_compress = 0;
         self.input_target = layout.block_size;
-        self.output_buffer.clear();
-        self.output_buffer.try_reserve_exact(layout.output_buffer)?;
+        self.output_buffer.try_reserve_exact(
+            layout
+                .output_buffer
+                .saturating_sub(self.output_buffer.len()),
+        )?;
+        self.output_valid = 0;
         self.output_flushed = 0;
         self.frame_ended = false;
         self.applied_producer = if params.use_sequence_producer {
@@ -3208,6 +3213,7 @@ impl Encoder {
             input_to_compress: 0,
             input_target: 0,
             output_buffer: Vec::new(),
+            output_valid: 0,
             output_flushed: 0,
             stream_stage: StreamStage::Init,
             frame_ended: false,
@@ -3940,7 +3946,7 @@ impl Encoder {
             }
         } else {
             self.compress_stream_generic(src, input_pos, dst, output_pos, directive)?;
-            let remaining = self.output_buffer.len() - self.output_flushed;
+            let remaining = self.output_valid - self.output_flushed;
             if self.frame_ended && self.stream_stage == StreamStage::Init {
                 EncodeStatus::FrameFinished
             } else if directive == EndDirective::Flush && remaining == 0 {
@@ -7471,6 +7477,7 @@ mod context_parameter_tests {
             input_to_compress: 0,
             input_target: 0,
             output_buffer: Vec::new(),
+            output_valid: 0,
             output_flushed: 0,
             stream_stage: StreamStage::Init,
             frame_ended: false,
@@ -11005,12 +11012,11 @@ impl Encoder {
                         encode(self, &mut dst[op..], input)
                     } else {
                         let mut buffer = std::mem::take(&mut self.output_buffer);
-                        buffer.resize(layout.output_buffer, 0);
-                        let written = encode(self, &mut buffer, input);
-                        match written {
-                            Ok(size) => buffer.truncate(size),
-                            Err(_) => buffer.clear(),
+                        if buffer.len() < layout.output_buffer {
+                            buffer.resize(layout.output_buffer, 0);
                         }
+                        let written = encode(self, &mut buffer[..layout.output_buffer], input);
+                        self.output_valid = written.unwrap_or(0);
                         self.output_buffer = buffer;
                         written
                     };
@@ -11040,7 +11046,7 @@ impl Encoder {
                     }
                 }
                 StreamStage::Flush => {
-                    let pending = &self.output_buffer[self.output_flushed..];
+                    let pending = &self.output_buffer[self.output_flushed..self.output_valid];
                     let flush = pending.len().min(dst.len() - op);
                     dst[op..op + flush].copy_from_slice(&pending[..flush]);
                     op += flush;
@@ -11048,7 +11054,7 @@ impl Encoder {
                     if flush != pending.len() {
                         break;
                     }
-                    self.output_buffer.clear();
+                    self.output_valid = 0;
                     self.output_flushed = 0;
                     if self.frame_ended {
                         self.reset(ResetDirective::Session)?;
