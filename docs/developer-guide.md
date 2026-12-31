@@ -1,6 +1,6 @@
 # Developer guide
 
-**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.0` · **MSRV:** Rust `1.97`
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.1` · **MSRV:** Rust `1.97`
 
 Use Rust `>= 1.97` (2021 edition) with Cargo on Unix/macOS. There are three local workspace members (`zstdr-accel`, `zstdr`, `zstdr-cli`), zero external runtime dependencies, and no C compiler, native Zstandard library, or build-time configuration required. By default, `unsafe-accel` enables audited pointer/SIMD hot-path kernels in the leaf crate `zstdr-accel`; pass `--no-default-features` to build with 0 `unsafe` across the entire dependency graph.
 
