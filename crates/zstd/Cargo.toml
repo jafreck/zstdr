@@ -2,11 +2,14 @@
 name = "zstdr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr"
 readme.workspace = true
-description = "Native Rust Zstandard CLI and file streaming with zero FFI"
+keywords.workspace = true
+categories = ["compression", "command-line-utilities"]
+description = "Native Rust Zstandard 1.5.7 CLI and file streaming with zero FFI"
 publish = ["crates-io"]
 
 [lib]
@@ -24,3 +27,6 @@ path = "src/main.rs"
 zstd-codec = { package = "zstdr-codec", version = "0.1.0", path = "../zstd-codec", default-features = false }
 zstd-core = { package = "zstdr-core", version = "0.1.0", path = "../zstd-core" }
 zstd-train = { package = "zstdr-train", version = "0.1.0", path = "../zstd-train", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true

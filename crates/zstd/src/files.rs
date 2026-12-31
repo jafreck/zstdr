@@ -5117,14 +5117,18 @@ mod aio_tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
 
     fn scratch_file() -> io::Result<File> {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("system clock before Unix epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("zstd-aio-{}-{unique}", process::id()));
+        let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("zstd-aio-{}-{unique}-{sequence}", process::id()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)

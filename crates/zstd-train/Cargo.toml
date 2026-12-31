@@ -2,11 +2,14 @@
 name = "zstdr-train"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr-train"
 readme.workspace = true
-description = "Native Rust Zstandard dictionary training"
+keywords.workspace = true
+categories.workspace = true
+description = "Native Rust Zstandard dictionary training (COVER, fastCover, and divsufsort)"
 publish = ["crates-io"]
 
 [lib]
@@ -19,3 +22,6 @@ unsafe-accel = ["zstd-codec/unsafe-accel"]
 [dependencies]
 zstd-codec = { package = "zstdr-codec", version = "0.1.0", path = "../zstd-codec", default-features = false }
 zstd-core = { package = "zstdr-core", version = "0.1.0", path = "../zstd-core" }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -2,10 +2,13 @@
 name = "zstdr-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr-core"
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Native Rust Zstandard wire types, entropy codecs, and shared primitives"
 publish = ["crates-io"]
 
@@ -13,3 +16,6 @@ publish = ["crates-io"]
 name = "zstd_core"
 
 [dependencies]
+
+[package.metadata.docs.rs]
+all-features = true

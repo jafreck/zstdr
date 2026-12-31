@@ -2,11 +2,14 @@
 name = "zstdr-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr-codec"
 readme.workspace = true
-description = "Native Rust Zstandard compression and decompression with zero FFI"
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-dependency native Rust Zstandard 1.5.7 compression and decompression with zero FFI"
 publish = ["crates-io"]
 
 [lib]
@@ -20,3 +23,6 @@ unsafe-accel = ["dep:zstd-accel"]
 zstd-accel = { package = "zstdr-accel", version = "0.1.0", path = "../zstd-accel", optional = true }
 zstd-core = { package = "zstdr-core", version = "0.1.0", path = "../zstd-core" }
 zstd-legacy = { package = "zstdr-legacy", version = "0.1.0", path = "../zstd-legacy" }
+
+[package.metadata.docs.rs]
+all-features = true
