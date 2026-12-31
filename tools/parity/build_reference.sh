@@ -152,7 +152,8 @@ build_from_source() {
     exit 1
   fi
 
-  if [[ ! -d "${src_dir}" ]]; then
+  if [[ ! -f "${src_dir}/lib/Makefile" || ! -f "${src_dir}/programs/Makefile" ]]; then
+    rm -rf "${src_dir}"
     tar -xzf "${tarball}" -C "${OUT_DIR}"
   fi
 

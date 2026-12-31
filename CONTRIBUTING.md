@@ -10,7 +10,7 @@ Thank you for your interest in contributing to `zstdr`.
 ## Engineering Standards
 
 - **Zero FFI and zero external runtime dependencies:** Do not introduce `extern "C"`, C `-sys` wrappers, or third-party dependencies.
-- **Quarantined `unsafe`:** All five main crates (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) must unconditionally keep `#![forbid(unsafe_code)]`. Any audited pointer or SIMD optimization belongs strictly in `crates/zstd-accel` behind the optional `unsafe-accel` feature, and `--no-default-features` must remain 100% safe and passing.
+- **Quarantined `unsafe`:** Both main crates (`zstdr` and `zstdr-cli`) must unconditionally keep `#![forbid(unsafe_code)]`. Any audited pointer or SIMD optimization belongs strictly in `crates/zstdr-accel` behind the optional `unsafe-accel` feature, and `--no-default-features` must remain 100% safe and passing.
 - **Zstandard 1.5.7 wire compatibility:** Preserve bidirectional C ↔ Rust interoperability and bit-for-bit compressed output parity against pinned upstream C `zstd` `1.5.7`.
 - **Formatting and lints:** Every change must pass `cargo fmt`, `cargo clippy`, `cargo doc`, `cargo test`, and the safety/zero-FFI policy check with zero warnings.
 

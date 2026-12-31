@@ -22,20 +22,20 @@ zstdr is distributed under the 3-Clause BSD License.
 xxHash & FiniteStateEntropy (FSE / Huffman) Attribution
 ================================================================================
 
-The XXH32/XXH64 checksum implementation (crates/zstd-core/src/xxhash.rs) and
-FSE/Huffman entropy codecs (crates/zstd-core/src/fse.rs,
-crates/zstd-core/src/huffman.rs) are ported from the implementations bundled in
+The XXH32/XXH64 checksum implementation (crates/zstdr/src/xxhash.rs) and
+FSE/Huffman entropy codecs (crates/zstdr/src/fse.rs,
+crates/zstdr/src/huffman.rs) are ported from the implementations bundled in
 upstream Zstandard 1.5.7, originally created by Yann Collet under the 2-Clause
 BSD License:
 
   Copyright (c) Yann Collet. All rights reserved.
 
 ================================================================================
-libdivsufsort Attribution (crates/zstd-train/src/divsufsort.rs)
+libdivsufsort Attribution (crates/zstdr/src/train/divsufsort.rs)
 ================================================================================
 
 The suffix-array construction algorithm used by legacy dictionary training in
-crates/zstd-train/src/divsufsort.rs is ported from the divsufsort
+crates/zstdr/src/train/divsufsort.rs is ported from the divsufsort
 implementation bundled in upstream Zstandard 1.5.7
 (lib/dictBuilder/divsufsort.c), originally created by Yuta Mori under the MIT
 License:

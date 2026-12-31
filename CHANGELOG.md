@@ -5,20 +5,30 @@ All notable changes to `zstdr` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Workspace crate versions follow independent SemVer decoupled from the upstream
-Zstandard reference version (`zstd_core::VERSION_STRING`, currently `1.5.7`).
+Zstandard reference version (`zstdr::VERSION_STRING`, currently `1.5.7`).
 
 ## [Unreleased]
 
+> Target release: **0.2.0** (workspace consolidation and breaking crate layout change from `0.1.0`).
+
+### Breaking Changes
+- **Consolidated 6 crates into 3 crates (`0.2.0`):**
+  - `zstdr` (`crates/zstdr`) is now the unified `#![forbid(unsafe_code)]` Rust library combining modern encoding/decoding, streaming, multithreaded compression, prepared dictionaries, legacy (`v0.5`–`v0.7`) readers (`zstdr::legacy`), dictionary training (`zstdr::train`), and wire/entropy primitives (`cargo add zstdr` + `use zstdr::{compress, decompress, ...};`).
+  - `zstdr-cli` (`crates/zstdr-cli`) now provides the `zstd` CLI binary (`cargo install zstdr-cli --locked`).
+  - `zstdr-accel` (`crates/zstdr-accel`) remains the optional zero-dependency leaf crate quarantining audited pointer/SIMD hot paths.
+  - The internal `0.1.0` crates (`zstdr-core`, `zstdr-legacy`, `zstdr-codec`, `zstdr-train`) are folded into `zstdr` and are no longer published separately.
+
 ### Added
+- Prebuilt CLI binary archives (`x86_64`/`aarch64` Linux & macOS) and `SHA256SUMS.txt` in GitHub Releases via `.github/workflows/release.yml`.
 - `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md`, and upstream attribution `NOTICE`.
 - GitHub Actions CI workflow (`Format`, `Clippy` default and `--no-default-features`, `Docs`, `MSRV 1.97`, macOS check, and `Cargo Package`), Dependabot configuration, and issue/PR templates.
 - Declared workspace MSRV (`rust-version = "1.97"`), crates.io metadata (`documentation`, `keywords`, `categories`), and crate-level quickstart doctests.
 
 ### Changed
-- Streamlined `README.md` with badges, Rust library quickstart, concise migration provenance, and inline benchmark highlights, moving maintainer release steps into `docs/developer-guide.md`.
+- Streamlined `README.md` with badges, Rust library and CLI quickstarts, concise migration provenance, and inline benchmark highlights, moving maintainer release steps into `docs/developer-guide.md`.
 - Removed duplicate `license-file` manifest field (eliminating Cargo manifest warnings) while bundling `LICENSE` in each published crate.
-- Fixed broken rustdoc intra-doc link in `zstdr`, removed unused private `todo!()` scaffolding stubs in `zstd-codec`, and fixed a parallel temp-file naming race in `zstdr` async I/O unit tests.
-- Updated `docs/` (`architecture-guide.md`, `developer-guide.md`, `known-issues.md`) to reflect the 6-crate workspace with optional `zstd-accel` and MSRV 1.97.
+- Fixed broken rustdoc intra-doc link in `zstdr-cli`, removed unused private `todo!()` scaffolding stubs in `zstdr`, and fixed a parallel temp-file naming race in `zstdr-cli` async I/O unit tests.
+- Updated `docs/` (`architecture-guide.md`, `api-reference.md`, `developer-guide.md`, `known-issues.md`) to reflect the 3-crate `0.2.0` workspace and MSRV `1.97`.
 
 ## [0.1.0] - 2026-12-05
 

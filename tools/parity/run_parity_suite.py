@@ -105,11 +105,11 @@ def run_policy_check() -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     total_loc = 0
 
-    # All unsafe code is strictly quarantined inside the minimal leaf crate `crates/zstd-accel`.
-    # All 5 main crates (`zstd-core`, `zstd-legacy`, `zstd-codec`, `zstd-train`, `zstd`) enforce
-    # `#![forbid(unsafe_code)]` unconditionally and must have 0 unsafe / 0 raw pointers.
+    # All unsafe code is strictly quarantined inside the minimal leaf crate `crates/zstdr-accel`.
+    # Both main crates (`zstdr`, `zstdr-cli`) enforce `#![forbid(unsafe_code)]`
+    # unconditionally and must have 0 unsafe / 0 raw pointers.
     audited_unsafe_files = {
-        "crates/zstd-accel/src/lib.rs",
+        "crates/zstdr-accel/src/lib.rs",
     }
 
     banned_crates = {"zstd-sys", "zstd-safe", "libc", "bindgen", "cc", "cxx"}
@@ -170,7 +170,8 @@ def run_policy_check() -> dict[str, Any]:
 
 
 def ensure_rust_release_binaries() -> tuple[Path, Path]:
-    run_cmd(["cargo", "build", "--release", "-p", "zstdr", "--bin", "zstd", "--example", "parity_driver"])
+    run_cmd(["cargo", "build", "--release", "-p", "zstdr-cli", "--bin", "zstd"])
+    run_cmd(["cargo", "build", "--release", "-p", "zstdr", "--example", "parity_driver"])
     rust_cli = REPO_ROOT / "target" / "release" / "zstd"
     rust_drv = REPO_ROOT / "target" / "release" / "examples" / "parity_driver"
     if not rust_cli.is_file() or not rust_drv.is_file():
@@ -823,8 +824,8 @@ def main() -> int:
 
     if args.mode in ("smoke", "full"):
         print("[parity] Running Rust workspace parity tests (parity_lib + parity_cli)...")
-        run_cmd(["cargo", "test", "--release", "-p", "zstdr-codec", "--test", "parity_lib"], env=test_env)
-        run_cmd(["cargo", "test", "--release", "-p", "zstdr", "--test", "parity_cli"], env=test_env)
+        run_cmd(["cargo", "test", "--release", "-p", "zstdr", "--test", "parity_lib"], env=test_env)
+        run_cmd(["cargo", "test", "--release", "-p", "zstdr-cli", "--test", "parity_cli"], env=test_env)
         print("[parity] parity_lib and parity_cli PASS.")
 
     if args.mode == "smoke":

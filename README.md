@@ -1,7 +1,7 @@
 # zstdr
 
 [![Crates.io](https://img.shields.io/crates/v/zstdr.svg)](https://crates.io/crates/zstdr)
-[![docs.rs](https://docs.rs/zstdr-codec/badge.svg)](https://docs.rs/zstdr-codec)
+[![docs.rs](https://docs.rs/zstdr/badge.svg)](https://docs.rs/zstdr)
 [![CI](https://github.com/jafreck/zstdr/actions/workflows/ci.yml/badge.svg)](https://github.com/jafreck/zstdr/actions/workflows/ci.yml)
 [![Parity](https://github.com/jafreck/zstdr/actions/workflows/parity.yml/badge.svg)](https://github.com/jafreck/zstdr/actions/workflows/parity.yml)
 [![Release](https://github.com/jafreck/zstdr/actions/workflows/release.yml/badge.svg)](https://github.com/jafreck/zstdr/actions/workflows/release.yml)
@@ -10,7 +10,7 @@
 
 A zero-dependency, native Rust port of the **[Zstandard (`zstd`)](https://github.com/facebook/zstd) 1.5.7** compression library and CLI, with zero FFI and zero C wrapper crates.
 
-- **Zero FFI & quarantined `unsafe`:** Built on Rust `std` alone with 0 `extern "C"` and 0 external runtime dependencies. All five main crates (`zstdr-core`, `zstdr-legacy`, `zstdr-codec`, `zstdr-train`, `zstdr`) unconditionally enforce `#![forbid(unsafe_code)]`; audited pointer and NEON/SSE2 SIMD hot-path kernels are isolated in the optional [`crates/zstd-accel`](crates/zstd-accel) leaf crate (`--no-default-features` builds with 0 `unsafe` across the entire dependency graph).
+- **Zero FFI & quarantined `unsafe`:** Built on Rust `std` alone with 0 `extern "C"` and 0 external runtime dependencies. Both main crates (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`; audited pointer and NEON/SSE2 SIMD hot-path kernels are isolated in the optional [`crates/zstdr-accel`](crates/zstdr-accel) leaf crate (`--no-default-features` builds with 0 `unsafe` across the entire dependency graph).
 - **Full Zstandard 1.5.7 codec & CLI:** Supports all compression levels (`-131072..=22`), all match-finding strategies (fast, double-fast, lazy, lazy2, binary-tree lazy2, optimal/ultra), FSE and Huffman entropy coding (1-stream and 4-stream), XXH64 checksums, streaming I/O, multithreaded compression (`-T`), long-distance matching (`--long`), dictionary training (`COVER`, `fastCover`, `divsufsort` via `--train`) and prepared dictionaries (`-D`), and read-only legacy frame decoding (`v0.5`–`v0.7`).
 - **Bit-for-bit C `zstd` 1.5.7 parity:** Produces bit-for-bit identical compressed frames to upstream C `zstd` `1.5.7` across all positive levels (`1..=22`), negative fast levels, multithreaded (`-T4`), LDM (`--long`), and dictionary workflows, with full bidirectional C ↔ Rust interoperability.
 - **Fast native performance:** Reaches **~83–92% of C `zstd`** compression throughput across levels `-5..=12` and **~80–85%** decompression throughput on Apple Silicon.
@@ -19,37 +19,18 @@ A zero-dependency, native Rust port of the **[Zstandard (`zstd`)](https://github
 
 Requires Rust `>= 1.97` (2021 edition).
 
-### CLI
-
-Install the native Rust `zstd` CLI from crates.io or build from source:
-
-```sh
-cargo install zstdr --locked
-# or build from source:
-cargo build --release --locked
-```
-
-Compress, decompress, verify, or train dictionaries:
-
-```sh
-zstd -3 input.txt -o input.txt.zst
-zstd -d input.txt.zst -o restored.txt
-zstd --test input.txt.zst
-zstd --train -o corpus.dict samples/*
-```
-
 ### Library
 
-Compression and decompression APIs live in `zstdr-codec` (imported as `zstd_codec` — not the unrelated C-binding `zstd` crate):
+Add `zstdr` to your project:
 
 ```sh
-cargo add zstdr-codec --rename zstd-codec
+cargo add zstdr
 ```
 
 ```rust
-use zstd_codec::{compress, compress_bound, decompress, DEFAULT_COMPRESSION_LEVEL};
+use zstdr::{compress, compress_bound, decompress, DEFAULT_COMPRESSION_LEVEL};
 
-fn main() -> zstd_codec::Result<()> {
+fn main() -> zstdr::Result<()> {
     let input = b"Zstandard compression in pure native Rust with zero FFI.";
     let mut compressed = vec![0u8; compress_bound(input.len())?];
     let written = compress(input, &mut compressed, DEFAULT_COMPRESSION_LEVEL)?;
@@ -65,31 +46,47 @@ For a 100% safe build with zero `unsafe` anywhere in the dependency graph, disab
 
 ```toml
 [dependencies]
-zstd-codec = { package = "zstdr-codec", version = "0.1.0", default-features = false }
+zstdr = { version = "0.2.0", default-features = false }
 ```
 
-See [docs.rs/zstdr-codec](https://docs.rs/zstdr-codec) and [`docs/api-reference.md`](docs/api-reference.md) for streaming, dictionaries, and training APIs.
+See [docs.rs/zstdr](https://docs.rs/zstdr) and [`docs/api-reference.md`](docs/api-reference.md) for streaming, prepared dictionaries, dictionary training (`zstdr::train`), and legacy frame decoding (`zstdr::legacy`).
+
+### CLI
+
+Download a prebuilt `zstd` binary from [GitHub Releases](https://github.com/jafreck/zstdr/releases) (`x86_64`/`aarch64` Linux & macOS), install from crates.io, or build from source:
+
+```sh
+cargo install zstdr-cli --locked
+# or build from source:
+cargo build --release --locked -p zstdr-cli --bin zstd
+```
+
+Compress, decompress, verify, or train dictionaries:
+
+```sh
+zstd -3 input.txt -o input.txt.zst
+zstd -d input.txt.zst -o restored.txt
+zstd --test input.txt.zst
+zstd --train -o corpus.dict samples/*
+```
 
 ## Workspace Layout
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `zstdr-accel` | [`crates/zstd-accel`](crates/zstd-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
-| `zstdr-core` | [`crates/zstd-core`](crates/zstd-core) | Shared wire types, error codes, bitstreams, xxHash32/64, scalar FSE & Huffman codecs, and worker job queues |
-| `zstdr-legacy` | [`crates/zstd-legacy`](crates/zstd-legacy) | Read-only historical Zstandard frame dispatcher and `v0.5`–`v0.7` decoders |
-| `zstdr-codec` | [`crates/zstd-codec`](crates/zstd-codec) | Modern frame encoder/decoder, match finders, prepared dictionaries, multithreaded worker coordinator, and ZBUFF adapters |
-| `zstdr-train` | [`crates/zstd-train`](crates/zstd-train) | In-memory dictionary training (`COVER`, `fastCover`, and `divsufsort`) |
-| `zstdr` | [`crates/zstd`](crates/zstd) | `zstd` CLI binary, file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
+| `zstdr-accel` | [`crates/zstdr-accel`](crates/zstdr-accel) | Optional zero-dependency leaf crate quarantining audited pointer & NEON/SSE2 SIMD hot-path kernels |
+| `zstdr` | [`crates/zstdr`](crates/zstdr) | Unified `#![forbid(unsafe_code)]` library: encoder/decoder, streaming, MT, LDM, dictionaries, `train`, `legacy`, wire/entropy primitives |
+| `zstdr-cli` | [`crates/zstdr-cli`](crates/zstdr-cli) | `zstd` CLI binary, file/stdio streaming I/O, benchmarking, synthetic data generators, and trace logging |
 
 ## Migration Provenance
 
-`zstdr` was migrated autonomously from upstream C [facebook/zstd](https://github.com/facebook/zstd) `v1.5.7` (114 C/header files across `lib/` and `programs/`) using **[AAMF — Autonomous Agent Migration Framework](https://github.com/jafreck/AAMF)** with SCIP-based code intelligence, then tuned with quarantined acceleration kernels in `zstdr-accel`.
+`zstdr` was migrated autonomously from upstream C [facebook/zstd](https://github.com/facebook/zstd) `v1.5.7` (114 C/header files across `lib/` and `programs/`) using **[AAMF — Autonomous Agent Migration Framework](https://github.com/jafreck/AAMF)** with SCIP-based code intelligence, then tuned with quarantined acceleration kernels in `zstdr-accel` and consolidated into 3 crates.
 
 | Metric | Value |
 | --- | --- |
 | Upstream baseline | [facebook/zstd](https://github.com/facebook/zstd) `v1.5.7` (114 C/H files) |
 | Initial AAMF migration output | 5 crates, 91 `.rs` files (75,533 LOC), 734 tests, `0` `unsafe` |
-| Current workspace | 6 crates, 101 `.rs` files (~82k LOC), 752 tests (`5` crates `#![forbid(unsafe_code)]`, optional `zstdr-accel`) |
+| Current workspace | 3 crates, 100 `.rs` files (~82k LOC), 752 tests (`zstdr` & `zstdr-cli` `#![forbid(unsafe_code)]`, optional `zstdr-accel`) |
 | Migration execution | 140 / 140 tasks across 28 sync-epochs, 947 agent calls (`gpt-6.2-sol` & `gpt-6.2-astra`), 24h 26m wall time |
 | Token usage | 594.3M total (533.7M cached input / 53.8M uncached input / 6.8M output; ~$323 est. public API cost) |
 | Verification | 752 Rust tests (including doctests) + **131,095-level** exhaustive sweep (`-131072..=22`) + 18 pairwise configs + 50 seeded randomized C ↔ Rust checks |
@@ -112,7 +109,7 @@ See [docs.rs/zstdr-codec](https://docs.rs/zstdr-codec) and [`docs/api-reference.
 | Agent | Phase(s) | Invocations | Total Tokens | Role |
 | --- | --- | ---: | ---: | --- |
 | `knowledge-builder` | 2 | 29 | 27,613,000 | Built chunked architectural & module documentation from the SCIP index |
-| `migration-planner` | 3 | 1 | 614,049 | Designed the 5-crate workspace topology and migration strategy |
+| `migration-planner` | 3 | 1 | 614,049 | Designed the initial 5-crate workspace topology and migration strategy |
 | `adjudicator` | 3 | 1 | 81,521 | Evaluated competing architecture strategies and finalized layering |
 | `interface-contract-designer` | 3 | 5 | 3,938,712 | Authored and compiled cross-crate Rust API contracts |
 | `code-migrator` | 4, 5 | 263 | 232,543,248 | Translated all 140 dependency-ordered C tasks into safe Rust |

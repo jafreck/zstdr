@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest published `zstdr` workspace release on `main` (currently `0.1.x`, tracking Zstandard `1.5.7`).
+Security fixes are applied to the latest published `zstdr` workspace release on `main` (tracking Zstandard `1.5.7`).
 
 ## Security Architecture
 
 - **Zero FFI & zero third-party dependencies:** `zstdr` compiles from Rust `std` alone with no C/C++ toolchain, FFI bindings, or external runtime crates.
-- **Quarantined `unsafe`:** All five main crates (`zstdr-core`, `zstdr-legacy`, `zstdr-codec`, `zstdr-train`, `zstdr`) unconditionally enforce `#![forbid(unsafe_code)]`. Audited pointer and NEON/SSE2 SIMD hot-path kernels are isolated in the minimal leaf crate `zstdr-accel` and can be disabled completely with `--no-default-features` for 0 `unsafe` across the entire dependency graph.
+- **Quarantined `unsafe`:** Both main crates (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`. Audited pointer and NEON/SSE2 SIMD hot-path kernels are isolated in the minimal leaf crate `zstdr-accel` and can be disabled completely with `--no-default-features` for 0 `unsafe` across the entire dependency graph.
 - **Bounded decoding:** Frame headers, window sizes (`DecoderOptions::max_window_size`), entropy tables, and legacy `v0.5`–`v0.7` readers validate bounds and reject malformed or oversized inputs without panicking.
 
 ## Reporting a Vulnerability

@@ -1,8 +1,8 @@
 # Developer guide
 
-**Zstandard reference:** `1.5.7` · **Workspace version:** `0.1.0` · **MSRV:** Rust `1.97`
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.0` · **MSRV:** Rust `1.97`
 
-Use Rust `>= 1.97` (2021 edition) with Cargo on Unix/macOS. There are six local workspace members, zero external runtime dependencies, and no C compiler, native Zstandard library, or build-time configuration required. By default, `unsafe-accel` enables audited pointer/SIMD hot-path kernels in the leaf crate `zstd-accel`; pass `--no-default-features` to build with 0 `unsafe` across the entire dependency graph.
+Use Rust `>= 1.97` (2021 edition) with Cargo on Unix/macOS. There are three local workspace members (`zstdr-accel`, `zstdr`, `zstdr-cli`), zero external runtime dependencies, and no C compiler, native Zstandard library, or build-time configuration required. By default, `unsafe-accel` enables audited pointer/SIMD hot-path kernels in the leaf crate `zstdr-accel`; pass `--no-default-features` to build with 0 `unsafe` across the entire dependency graph.
 
 ## Build and test
 
@@ -14,11 +14,11 @@ cargo build --locked
 cargo test --workspace --locked
 ```
 
-Build with `cargo build --release --locked` for performance work (`target/release/zstd`). Use `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked` for Rust API docs. To focus on library streaming and CLI frame tests:
+Build with `cargo build --release --locked -p zstdr-cli --bin zstd` for performance work (`target/release/zstd`). Use `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked` for Rust API docs. To focus on library streaming and CLI frame tests:
 
 ```sh
-cargo test -p zstdr-codec --test e2e_public_streams
-cargo test -p zstdr --test e2e_cli_files --test e2e_modern_frames \
+cargo test -p zstdr --test e2e_public_streams
+cargo test -p zstdr-cli --test e2e_cli_files --test e2e_modern_frames \
   --test e2e_legacy_frames --test e2e_dictionaries --test e2e_worker_frames
 ```
 
@@ -49,7 +49,7 @@ Use `--help` for more options, with the exceptions listed in [known issues](know
 
 ## Development workflow
 
-Registry package names are `zstdr` and `zstdr-*`; source directories, Rust library names (`zstd`, `zstd_codec`, etc.), and the `zstd` executable are unchanged.
+The three workspace packages are `zstdr-accel`, `zstdr` (unified library), and `zstdr-cli` (shipping the `zstd` executable).
 
 Before opening a pull request, run the full local verification suite:
 
@@ -64,7 +64,7 @@ python3 tools/parity/run_parity_suite.py --mode policy
 
 Private helpers used only by parity tests are gated with `#[cfg(test)]`. Intentionally retained upstream compatibility scaffolding has scoped, reasoned lint allowances; allocation-sensitive public results and CLI resources are not boxed just to satisfy size/style lints.
 
-Keep wire and entropy changes in `zstd-core`, frame behavior in `zstd-codec` or `zstd-legacy`, audited pointer/SIMD hot paths strictly in `zstd-accel`, and filesystem policy in `zstd`. For new frame behavior, use focused tests in the owning crate and include fragmented input, short output, or checked error cases where relevant. Keep the local path dependency graph acyclic and do not add FFI, C wrappers, external codec dependencies, or `unsafe` code outside `zstd-accel`.
+Keep codec, wire, entropy, legacy, and training changes in `zstdr`, audited pointer/SIMD hot paths strictly in `zstdr-accel`, and filesystem/process policy in `zstdr-cli`. For new frame behavior, use focused tests in the owning crate and include fragmented input, short output, or checked error cases where relevant. Keep the local path dependency graph acyclic and do not add FFI, C wrappers, external codec dependencies, or `unsafe` code outside `zstdr-accel`.
 
 When comparing wire behavior, use a separately built C reference outside the target build (`tools/parity/build_reference.sh --from-source`). Verify both C encode → Rust decode and Rust encode → C decode, comparing restored bytes, compressed output parity, and frame metadata. Keep the reference executable distinct from `target/debug/zstd`; the port never invokes it as a fallback.
 
@@ -72,11 +72,13 @@ When comparing wire behavior, use a separately built C reference outside the tar
 
 `main` requires pull requests, passing **Policy, Workspace Tests & Differential Smoke** with an up-to-date branch, and resolved review conversations. Force pushes and branch deletion are disabled.
 
-The [release workflow](../.github/workflows/release.yml) is manually dispatched from `main` and deploys through the main-only `crates-io` environment using crates.io Trusted Publishing (short-lived OIDC credentials; no long-lived token is stored in GitHub). It verifies formatting, clippy, docs, policy, workspace tests, and registry-ready packages, publishes missing versions in dependency order via [`tools/release.py`](../tools/release.py), and creates a GitHub release `v<workspace version>` with generated release notes and all six `.crate` source archives.
+The [release workflow](../.github/workflows/release.yml) is manually dispatched from `main` and deploys through the main-only `crates-io` environment using crates.io Trusted Publishing (short-lived OIDC credentials; no long-lived token is stored in GitHub). It verifies formatting, clippy, docs, policy, workspace tests, and registry-ready packages, builds prebuilt `zstd` CLI archives for `x86_64`/`aarch64` Linux & macOS, publishes missing versions in dependency order via [`tools/release.py`](../tools/release.py), and creates a GitHub release `v<workspace version>` with generated release notes, `.crate` archives, CLI `.tar.gz` archives, and `SHA256SUMS.txt`.
+
+> **First-time `zstdr-cli` bootstrap (`0.2.0`):** Because `zstdr-cli` is a new crate name on crates.io, publish `zstdr-cli` once from an authenticated Cargo account (or `python3 tools/release.py publish`) and register the GitHub Trusted Publisher (`jafreck` / `zstdr` / `release.yml` / `crates-io`) in its crates.io settings before dispatching `release.yml`.
 
 To cut a new release:
 
-1. Update `[workspace.package].version` in root `Cargo.toml`, update every internal dependency `version` requirement across `crates/*/Cargo.toml`, update [`CHANGELOG.md`](../CHANGELOG.md), and regenerate `Cargo.lock` with `cargo generate-lockfile`.
+1. Update `[workspace.package].version` in root `Cargo.toml`, update internal dependency `version` requirements across `crates/*/Cargo.toml`, update [`CHANGELOG.md`](../CHANGELOG.md), and regenerate `Cargo.lock` with `cargo generate-lockfile`.
 2. Validate locally before opening the release PR:
 
    ```sh
