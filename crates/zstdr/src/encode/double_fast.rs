@@ -701,8 +701,62 @@ fn compress_block_double_fast_ext_dict_generic<const MLS: u32>(
 
     let segment = Segment::ending_at(&state.window.external_dictionary, u64::from(boundary))?
         .from(low as usize);
-    let dictionary = DictionarySearch::External(segment);
     let prefix = Segment::for_block(&state.window, &source)?.from(boundary as usize);
+
+    #[cfg(feature = "unsafe-accel")]
+    {
+        let block_start = source.start as usize;
+        if block_start >= prefix.start
+            && segment.end() == prefix.start
+            && store.long_length == super::LongLength::None
+        {
+            let block_len = prefix.end() - block_start;
+            let seq_avail = store.max_sequences.saturating_sub(store.sequences.len());
+            let lit_avail = store.max_literals.saturating_sub(store.literals.len());
+            let hlog = parameters.hash_log;
+            let clog = parameters.chain_log;
+            if block_len <= super::MAX_BLOCK_SIZE
+                && seq_avail >= block_len / 4
+                && lit_avail >= block_len
+                && state.hash_table.len() >= (1usize << hlog)
+                && state.chain_table.len() >= (1usize << clog)
+            {
+                let seq_need = block_len / 4;
+                if store.sequences.capacity() - store.sequences.len() < seq_need {
+                    store.sequences.try_reserve(seq_need)?;
+                }
+                let lit_need = block_len + 16;
+                if store.literals.capacity() - store.literals.len() < lit_need {
+                    store.literals.try_reserve(lit_need)?;
+                }
+                let mut offsets = [reps[0] as usize, reps[1] as usize];
+                let (trailing, long_length) = zstdr_accel::compress_block_double_fast_ext_dict::<MLS>(
+                    prefix.bytes,
+                    prefix.start,
+                    segment.bytes,
+                    segment.start,
+                    block_start,
+                    hlog,
+                    clog,
+                    &mut state.hash_table,
+                    &mut state.chain_table,
+                    &mut offsets,
+                    &mut store.sequences,
+                    &mut store.literals,
+                );
+                store.long_length = match long_length {
+                    zstdr_accel::RawLongLength::None => super::LongLength::None,
+                    zstdr_accel::RawLongLength::Literal(idx) => super::LongLength::Literal(idx),
+                    zstdr_accel::RawLongLength::Match(idx) => super::LongLength::Match(idx),
+                };
+                reps[0] = offsets[0] as u32;
+                reps[1] = offsets[1] as u32;
+                return Ok(trailing);
+            }
+        }
+    }
+
+    let dictionary = DictionarySearch::External(segment);
     let tables = Tables {
         long: &mut state.hash_table,
         short: &mut state.chain_table,

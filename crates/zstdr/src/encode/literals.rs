@@ -56,7 +56,8 @@ fn min_literals_to_compress(strategy: Strategy, valid_repeat: bool) -> usize {
     }
 }
 
-pub(super) fn compress_literals(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compress_literals_or_skip_raw(
     dst: &mut [u8],
     src: &[u8],
     previous: &HuffmanEncodingTables,
@@ -64,11 +65,16 @@ pub(super) fn compress_literals(
     strategy: Strategy,
     disable_literal_compression: bool,
     suspect_incompressible: bool,
-) -> Result<usize> {
+    skip_raw_copy: bool,
+) -> Result<Option<usize>> {
     next.clone_from(previous);
     let valid_repeat = matches!(&previous.table, RepeatTable::Valid(_));
     if disable_literal_compression || src.len() < min_literals_to_compress(strategy, valid_repeat) {
-        return no_compress_literals(dst, src);
+        return if skip_raw_copy {
+            Ok(None)
+        } else {
+            no_compress_literals(dst, src).map(Some)
+        };
     }
 
     let streams = if src.len() < 256 || (valid_repeat && src.len() < 1024) {
@@ -99,7 +105,11 @@ pub(super) fn compress_literals(
     let (size, new_table) = match huffman::compress(src, payload, streams, repeat, options) {
         // A failed Huffman trial also falls back to a raw section.
         Ok(CompressionOutcome::NotCompressed) | Err(_) => {
-            return no_compress_literals(dst, src);
+            return if skip_raw_copy {
+                Ok(None)
+            } else {
+                no_compress_literals(dst, src).map(Some)
+            };
         }
         Ok(CompressionOutcome::Rle(_)) => (1, None),
         Ok(CompressionOutcome::Reused { written }) => (written, None),
@@ -107,11 +117,15 @@ pub(super) fn compress_literals(
     };
 
     if size >= src.len() - min_gain(src.len(), strategy) {
-        return no_compress_literals(dst, src);
+        return if skip_raw_copy {
+            Ok(None)
+        } else {
+            no_compress_literals(dst, src).map(Some)
+        };
     }
     // A reused tree can fit fewer than eight nonidentical literals in one byte.
     if size == 1 && (src.len() >= 8 || all_bytes_identical(src)) {
-        return compress_rle_literals_block(dst, src);
+        return compress_rle_literals_block(dst, src).map(Some);
     }
 
     let encoding = if let Some(table) = new_table {
@@ -125,7 +139,30 @@ pub(super) fn compress_literals(
         | ((src.len() as u64) << 4)
         | ((size as u64) << (4 + size_bits));
     dst[..header_len].copy_from_slice(&header.to_le_bytes()[..header_len]);
-    Ok(header_len + size)
+    Ok(Some(header_len + size))
+}
+
+#[cfg(test)]
+pub(super) fn compress_literals(
+    dst: &mut [u8],
+    src: &[u8],
+    previous: &HuffmanEncodingTables,
+    next: &mut HuffmanEncodingTables,
+    strategy: Strategy,
+    disable_literal_compression: bool,
+    suspect_incompressible: bool,
+) -> Result<usize> {
+    Ok(compress_literals_or_skip_raw(
+        dst,
+        src,
+        previous,
+        next,
+        strategy,
+        disable_literal_compression,
+        suspect_incompressible,
+        false,
+    )?
+    .expect("raw fallback always returns Some when skip_raw_copy is false"))
 }
 
 #[cfg(test)]

@@ -36,9 +36,7 @@ pub fn xxh64(src: &[u8], seed: u64) -> u64 {
         seed.wrapping_add(Xxh64::PRIME5)
     } else {
         let mut lanes = Xxh64::initial_lanes(seed);
-        for stripe in stripes {
-            Xxh64::accumulate(&mut lanes, stripe);
-        }
+        Xxh64::accumulate_stripes(&mut lanes, stripes);
         Xxh64::combine_lanes(lanes)
     };
     Xxh64::finalize(hash.wrapping_add(src.len() as u64), tail)
@@ -236,8 +234,8 @@ impl Xxh64 {
         }
 
         let (stripes, tail) = src.as_chunks::<32>();
-        for stripe in stripes {
-            Self::accumulate(&mut self.v, stripe);
+        if !stripes.is_empty() {
+            Self::accumulate_stripes(&mut self.v, stripes);
         }
         self.mem64[..tail.len()].copy_from_slice(tail);
         self.memsize = tail.len();
@@ -310,15 +308,36 @@ impl Xxh64 {
         hash ^ (hash >> 32)
     }
 
+    #[inline(always)]
     fn round(acc: u64, word: u64) -> u64 {
         acc.wrapping_add(word.wrapping_mul(Self::PRIME2))
             .rotate_left(31)
             .wrapping_mul(Self::PRIME1)
     }
 
+    #[inline(always)]
     fn accumulate(lanes: &mut [u64; 4], stripe: &[u8; 32]) {
-        for (acc, &word) in lanes.iter_mut().zip(stripe.as_chunks::<8>().0) {
-            *acc = Self::round(*acc, u64::from_le_bytes(word));
+        let [w0, w1, w2, w3] = stripe.as_chunks::<8>().0 else {
+            unreachable!()
+        };
+        lanes[0] = Self::round(lanes[0], u64::from_le_bytes(*w0));
+        lanes[1] = Self::round(lanes[1], u64::from_le_bytes(*w1));
+        lanes[2] = Self::round(lanes[2], u64::from_le_bytes(*w2));
+        lanes[3] = Self::round(lanes[3], u64::from_le_bytes(*w3));
+    }
+
+    #[inline(never)]
+    fn accumulate_stripes(lanes: &mut [u64; 4], stripes: &[[u8; 32]]) {
+        let [mut v0, mut v1, mut v2, mut v3] = *lanes;
+        for stripe in stripes {
+            let [w0, w1, w2, w3] = stripe.as_chunks::<8>().0 else {
+                unreachable!()
+            };
+            v0 = Self::round(v0, u64::from_le_bytes(*w0));
+            v1 = Self::round(v1, u64::from_le_bytes(*w1));
+            v2 = Self::round(v2, u64::from_le_bytes(*w2));
+            v3 = Self::round(v3, u64::from_le_bytes(*w3));
         }
+        *lanes = [v0, v1, v2, v3];
     }
 }

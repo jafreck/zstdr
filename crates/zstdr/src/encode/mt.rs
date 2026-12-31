@@ -1108,7 +1108,21 @@ impl MtContext {
             && (!self.input.is_empty() || self.try_input_range())
         {
             let point = self.sync_point(src);
-            self.input.try_reserve(point.to_load)?;
+            if self.input.is_empty()
+                && action == EndDirective::Continue
+                && point.to_load < self.target_section_size
+            {
+                let target = self
+                    .frame_content_size
+                    .filter(|&size| size != u64::MAX)
+                    .and_then(|size| usize::try_from(size.saturating_sub(self.consumed)).ok())
+                    .map_or(self.target_section_size, |rem| {
+                        rem.min(self.target_section_size)
+                    });
+                self.input.try_reserve(target.max(point.to_load))?;
+            } else {
+                self.input.try_reserve(point.to_load)?;
+            }
             self.input.extend_from_slice(&src[..point.to_load]);
             *loaded = point.to_load;
             if point.flush && action == EndDirective::Continue {
