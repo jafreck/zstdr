@@ -10,6 +10,9 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   validate:
     name: Validate release packages
@@ -23,10 +26,13 @@ jobs:
             echo "::error::Releases must be dispatched from main."
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Validate release version and tag
         id: version
         run: |
@@ -39,6 +45,16 @@ jobs:
               exit 1
             fi
           fi
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features --locked
       - name: Test release tooling
         run: python3 -m unittest discover -s tools -p test_release.py
       - name: Verify zero-unsafe / zero-FFI policy
@@ -47,7 +63,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Verify packaged registry builds without uploading
         run: cargo package --workspace --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-crates
           path: target/package/*.crate
@@ -74,10 +90,11 @@ jobs:
             native: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
         run: cargo build --release --locked -p zstdr-cli --bin zstd --target "${{ matrix.target }}"
       - name: Smoke-test native CLI binary
@@ -93,7 +110,7 @@ jobs:
           cp "target/${TARGET}/release/zstd" "dist/${stage}/zstd"
           cp LICENSE README.md "dist/${stage}/"
           tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -108,13 +125,13 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-crates
           path: release-assets
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: cli-*
           merge-multiple: true

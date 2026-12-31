@@ -1,24 +1,24 @@
 # Architecture guide
 
-**Date:** 2026-12-05 (UTC) · **Migration version:** `0.1.0` (Zstandard reference `1.5.7`)
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.0`
 
-The workspace implements Zstandard in safe, native Rust. The codec owns frame state; the caller owns I/O. The `zstd` executable uses the same codec as library consumers and adds file, pipe, and process policy.
+The workspace implements Zstandard in native Rust with zero FFI and zero external runtime dependencies. The codec owns frame state; the caller owns I/O. The `zstd` executable in `zstdr-cli` uses the same `zstdr` library as library consumers and adds file, pipe, and process policy. Both main crates (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`; optional pointer and NEON/SSE2 SIMD hot-path kernels are quarantined in the minimal `zstdr-accel` leaf crate (disable with `--no-default-features` for zero `unsafe` across the entire dependency graph).
 
 ## Workspace boundaries
 
 ```mermaid
 graph TD
-    CLI["zstdr-cli: zstd CLI and file/stdio I/O"] --> Lib["zstdr: unified safe Rust library"]
-    Lib -. "optional unsafe-accel" .-> Accel["zstdr-accel: audited pointer & SIMD kernels"]
+    CLI["zstdr-cli: zstd CLI binary and I/O"] --> Lib["zstdr: unified library (codec, wire, train, legacy)"]
+    Lib -. "optional (unsafe-accel)" .-> Accel["zstdr-accel: quarantined SIMD/pointer kernels"]
 ```
 
-Arrows point to dependencies. The library crate names in Rust use underscores.
+Arrows point to dependencies.
 
 | Member | Where to look |
 | --- | --- |
-| [`zstdr-accel`](../crates/zstdr-accel/src/lib.rs) | Minimal zero-dependency leaf crate quarantining audited pointer and NEON/SSE2 SIMD hot-path kernels. Optional via `default = ["unsafe-accel"]`. |
-| [`zstdr`](../crates/zstdr/src/lib.rs) | Unified `#![forbid(unsafe_code)]` library: `encode` (parameter resolution, match finding, block selection, encoder jobs), `decode` (frame dispatch, window/history management, block reconstruction), `dictionary` (prepared immutable state), `compat` (ZBUFF adapters), `legacy` (v0.5–v0.7 historical readers), `train` (COVER, fastCover, divsufsort dictionary training), and low-level wire/entropy primitives (`wire`, `fse`, `huffman`, `xxhash`, `bitstream`, `bytes`, `histogram`, `pool`). |
-| [`zstdr-cli`](../crates/zstdr-cli/src/lib.rs) | `zstd` executable (`#![forbid(unsafe_code)]`): `args` selects the operation, `files` and `stdio` manage data and diagnostics, and `training`, `bench`, and `trace` handle the associated CLI operations. |
+| [`zstdr-accel`](../crates/zstdr-accel/src/lib.rs) | Optional zero-dependency leaf crate quarantining audited pointer and NEON/SSE2 SIMD hot-path kernels for match finding and sequence execution. Omitted when `--no-default-features` is set. |
+| [`zstdr`](../crates/zstdr/src/lib.rs) | Unified `#![forbid(unsafe_code)]` library: wire types, errors, bitstreams, histograms, FSE, Huffman, XXH32/64, bounded worker pool, modern `encode` / `decode` / `dictionary` / `compat`, read-only `legacy` (`v0.5`–`v0.7`) readers, and dictionary `train` (`COVER`, `fastCover`, `divsufsort`). |
+| [`zstdr-cli`](../crates/zstdr-cli/src/lib.rs) | `zstd` CLI binary: `args` selects the operation, `files` and `stdio` manage data and diagnostics, and `training`, `bench`, and `trace` handle the associated CLI operations. |
 
 ## Frame data flow
 

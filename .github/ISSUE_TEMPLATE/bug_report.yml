@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, Zstandard compatibility issue, or crash in zstdr
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of the bug and expected behavior (including any difference from C zstd 1.5.7).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal Rust code snippet, CLI flags, or sample input used to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/arch, Rust version, zstdr crate(s) & version/commit, and whether default features (`unsafe-accel`) are enabled.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output / Error Details
+      description: Relevant error messages, stderr output, or test failure logs.
+      render: text

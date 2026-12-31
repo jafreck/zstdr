@@ -69,7 +69,7 @@ impl Error for CliError {
     }
 }
 
-/// Dispatches one invocation, including argv[0]. A quiet failure is still a nonzero exit.
+/// Dispatches one invocation, including `argv[0]`. A quiet failure is still a nonzero exit.
 pub fn run(argv: impl IntoIterator<Item = OsString>, stdio: &mut stdio::Stdio<'_>) -> ExitCode {
     args::run(argv, stdio)
 }

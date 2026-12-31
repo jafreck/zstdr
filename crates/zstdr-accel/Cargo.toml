@@ -2,11 +2,17 @@
 name = "zstdr-accel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr-accel"
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Minimal audited pointer and SIMD hot-path kernels for zstdr"
 publish = ["crates-io"]
 
 [dependencies]
+
+[package.metadata.docs.rs]
+all-features = true

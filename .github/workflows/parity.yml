@@ -19,15 +19,27 @@ on:
           - full
           - bench
 
+permissions:
+  contents: read
+
+concurrency:
+  group: parity-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   pr-parity:
     name: Policy, Workspace Tests & Differential Smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Test release tooling and validate crate packaging
         run: |
@@ -45,7 +57,7 @@ jobs:
         run: |
           source target/parity-ref/reference.env
           export ZSTD_REF_BIN ZSTD_REF_DRIVER
-          cargo test --workspace
+          cargo test --workspace --locked
 
       - name: Run differential smoke suite (release)
         run: python3 tools/parity/run_parity_suite.py --mode smoke
@@ -55,10 +67,12 @@ jobs:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'full')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build pinned C zstd 1.5.7 reference (opt + scalar)
         run: tools/parity/build_reference.sh --from-source --build-scalar
@@ -71,10 +85,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'bench'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build pinned C zstd 1.5.7 reference (opt + scalar)
         run: tools/parity/build_reference.sh --from-source --build-scalar
@@ -83,7 +99,7 @@ jobs:
         run: python3 tools/parity/run_parity_suite.py --mode bench --iters 5 --min-ms 150
 
       - name: Upload benchmark artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zstdr-benchmark-results
           path: |

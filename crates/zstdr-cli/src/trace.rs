@@ -125,18 +125,21 @@ fn csv_float(value: f64) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TracePaths(PathBuf);
 
     impl TracePaths {
         fn new() -> io::Result<Self> {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?
                 .as_nanos();
-            let directory =
-                std::env::temp_dir().join(format!("zstd-trace-{}-{nonce}", std::process::id()));
+            let directory = std::env::temp_dir()
+                .join(format!("zstd-trace-{}-{nonce}-{id}", std::process::id()));
             fs::create_dir(&directory)?;
             Ok(Self(directory))
         }

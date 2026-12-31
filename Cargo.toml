@@ -9,10 +9,12 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.97"
 license = "BSD-3-Clause"
-license-file = "LICENSE"
 repository = "https://github.com/jafreck/zstdr"
 readme = "README.md"
+keywords = ["zstd", "zstandard", "compression", "pure-rust", "codec"]
+categories = ["compression"]
 
 [profile.release]
 lto = "thin"
