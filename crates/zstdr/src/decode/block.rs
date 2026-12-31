@@ -518,7 +518,9 @@ pub(super) fn decode_literals_block(
                     .map_err(entropy_error)?;
             } else {
                 let (weights, consumed) = huffman::read_weights(payload).map_err(entropy_error)?;
-                let table = huffman::DecodeTable::from_weights(&weights).map_err(entropy_error)?;
+                let use_double = huffman::prefer_double(literals.len(), payload.len());
+                let table = huffman::DecodeTable::from_weights_with_mode(&weights, use_double)
+                    .map_err(entropy_error)?;
                 table
                     .decode_payload(streams, &payload[consumed..], literals)
                     .map_err(entropy_error)?;
@@ -1226,7 +1228,7 @@ fn run_fast_sequences_accel(
     };
     let src_payload = state.bits.payload();
     loop {
-        match zstdr_accel::run_fast_sequences(
+        match zstdr_accel::run_fast_sequences_with_prefix(
             &mut exec,
             src_payload,
             state.ll_table,
@@ -1234,6 +1236,7 @@ fn run_fast_sequences_accel(
             state.ml_table,
             literals,
             lit_limit,
+            output.prefix,
             output.destination,
             last_idx,
         ) {

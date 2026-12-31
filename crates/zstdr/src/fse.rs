@@ -486,7 +486,11 @@ impl SymbolTransform {
     }
 }
 
+#[cfg(feature = "unsafe-accel")]
+pub use zstdr_accel::FlatSymbolTransform;
+
 /// Flat FSE symbol transform for branch-free sequence encoding.
+#[cfg(not(feature = "unsafe-accel"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FlatSymbolTransform {
     pub delta_find_state: i32,

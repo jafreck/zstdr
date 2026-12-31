@@ -260,6 +260,7 @@ pub(super) fn build_ctable(
     }
 }
 
+#[cfg(not(feature = "unsafe-accel"))]
 const LL_BITS_64: [u8; 64] = {
     let mut t = [0u8; 64];
     let mut i = 0;
@@ -270,6 +271,7 @@ const LL_BITS_64: [u8; 64] = {
     t
 };
 
+#[cfg(not(feature = "unsafe-accel"))]
 const ML_BITS_64: [u8; 64] = {
     let mut t = [0u8; 64];
     let mut i = 0;
@@ -280,6 +282,7 @@ const ML_BITS_64: [u8; 64] = {
     t
 };
 
+#[cfg(not(feature = "unsafe-accel"))]
 #[inline(always)]
 fn mask_low_bits(val: u64, width: u32) -> u64 {
     val & ((1u64 << width) - 1)
@@ -300,6 +303,7 @@ fn step_flat_fse(
     (u64::from(s), width)
 }
 
+#[cfg(not(feature = "unsafe-accel"))]
 #[inline(never)]
 fn validate_sequence_codes(
     ll_codes: &[u8],
@@ -476,134 +480,202 @@ pub(super) fn encode_sequences(
     let of_valid = of_flat.valid_mask & ((1u64 << (usize::from(MAX_OFFSET_SYMBOL) + 1)) - 1);
     let ml_valid = ml_flat.valid_mask & ((1u64 << ML_BITS.len()) - 1);
 
-    if dst.len() < 32
-        || !validate_sequence_codes(ll_codes, of_codes, ml_codes, ll_valid, of_valid, ml_valid)
+    #[cfg(feature = "unsafe-accel")]
     {
-        return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
-    }
-
-    let last_idx = n - 1;
-    let last = sequences[last_idx];
-    let last_ll = ll_codes[last_idx];
-    let last_of = of_codes[last_idx];
-    let last_ml = ml_codes[last_idx];
-
-    let mut ml_state = ml_table.start_value(last_ml)?;
-    let mut of_state = of_table.start_value(last_of)?;
-    let mut ll_state = ll_table.start_value(last_ll)?;
-
-    let dst_len = dst.len();
-    let mut out = &mut dst[..];
-    let mut container = 0u64;
-    let mut bit_pos = 0u32;
-
-    // Emit last sequence's extra bits first (`out.len() >= 32`).
-    {
-        let ll_b = u32::from(LL_BITS_64[usize::from(last_ll & 63)]);
-        let ml_b = u32::from(ML_BITS_64[usize::from(last_ml & 63)]);
-        let of_b = u32::from(last_of & 31);
-        container |= mask_low_bits(u64::from(last.literal_length), ll_b) << bit_pos;
-        bit_pos += ll_b;
-        container |= mask_low_bits(u64::from(last.match_length_base), ml_b) << bit_pos;
-        bit_pos += ml_b;
-        out[..8].copy_from_slice(&container.to_le_bytes());
-        let b = ((bit_pos >> 3) & 7) as usize;
-        out = &mut out[b..];
-        container >>= b * 8;
-        bit_pos &= 7;
-        container |= mask_low_bits(u64::from(last.offset_base), of_b) << bit_pos;
-        bit_pos += of_b;
-        out[..8].copy_from_slice(&container.to_le_bytes());
-        let b = ((bit_pos >> 3) & 7) as usize;
-        out = &mut out[b..];
-        container >>= b * 8;
-        bit_pos &= 7;
-    }
-
-    let ll_states = ll_flat.states;
-    let of_states = of_flat.states;
-    let ml_states = ml_flat.states;
-    let ll_tr = ll_flat.transforms;
-    let of_tr = of_flat.transforms;
-    let ml_tr = ml_flat.transforms;
-
-    let mut remaining = last_idx;
-    let mut iter = sequences[..last_idx]
-        .iter()
-        .zip(&ll_codes[..last_idx])
-        .zip(&of_codes[..last_idx])
-        .zip(&ml_codes[..last_idx])
-        .rev();
-
-    while out.len() >= 32 {
-        let Some((((&seq, &ll), &of), &ml)) = iter.next() else {
-            let written = dst_len - out.len();
-            let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
-            bits.write_bits_fast(u64::from(ml_state), ml_flat.table_log)?;
-            bits.write_bits_fast(u64::from(of_state), of_flat.table_log)?;
-            bits.write_bits_fast(u64::from(ll_state), ll_flat.table_log)?;
-            return bits.finish();
+        if dst.len() < 32 {
+            return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
+        }
+        let last_idx = n - 1;
+        let last_ll = ll_codes[last_idx];
+        let last_of = of_codes[last_idx];
+        let last_ml = ml_codes[last_idx];
+        let (Ok(ml_state), Ok(of_state), Ok(ll_state)) = (
+            ml_table.start_value(last_ml),
+            of_table.start_value(last_of),
+            ll_table.start_value(last_ll),
+        ) else {
+            return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
         };
-        remaining -= 1;
 
-        let (of_v, of_w) = step_flat_fse(&mut of_state, of, of_tr, of_states);
-        let (ml_v, ml_w) = step_flat_fse(&mut ml_state, ml, ml_tr, ml_states);
-        let (ll_v, ll_w) = step_flat_fse(&mut ll_state, ll, ll_tr, ll_states);
+        let out = zstdr_accel::encode_sequences_fast(
+            dst,
+            sequences,
+            ll_codes,
+            of_codes,
+            ml_codes,
+            ll_flat.transforms,
+            ll_flat.states,
+            ll_valid,
+            of_flat.transforms,
+            of_flat.states,
+            of_valid,
+            ml_flat.transforms,
+            ml_flat.states,
+            ml_valid,
+            ll_state,
+            of_state,
+            ml_state,
+        );
+        if out.invalid {
+            return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
+        }
+        if out.remaining == 0 {
+            let mut bits = BitWriter::from_raw(dst, out.written, out.container, out.bit_pos);
+            bits.write_bits_fast(u64::from(out.ml_state), ml_flat.table_log)?;
+            bits.write_bits_fast(u64::from(out.of_state), of_flat.table_log)?;
+            bits.write_bits_fast(u64::from(out.ll_state), ll_flat.table_log)?;
+            return bits.finish();
+        }
+        encode_sequences_tail(
+            dst,
+            out.written,
+            out.container,
+            out.bit_pos,
+            sequences,
+            ll_table,
+            of_table,
+            ml_table,
+            ll_codes,
+            of_codes,
+            ml_codes,
+            out.ll_state,
+            out.of_state,
+            out.ml_state,
+            out.remaining,
+        )
+    }
 
-        // bit_pos <= 7 and of_w + ml_w + ll_w <= 8 + 9 + 9 = 26 -> total <= 33 < 64.
-        container |= mask_low_bits(of_v, of_w) << bit_pos;
-        bit_pos += of_w;
-        container |= mask_low_bits(ml_v, ml_w) << bit_pos;
-        bit_pos += ml_w;
-        container |= mask_low_bits(ll_v, ll_w) << bit_pos;
-        bit_pos += ll_w;
-
-        let ll_b = u32::from(LL_BITS_64[usize::from(ll & 63)]);
-        let ml_b = u32::from(ML_BITS_64[usize::from(ml & 63)]);
-        let of_b = u32::from(of & 31);
-
-        if bit_pos + ll_b + ml_b + of_b <= 63 {
-            container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
-            bit_pos += ll_b;
-            container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
-            bit_pos += ml_b;
-            container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
-            bit_pos += of_b;
-        } else {
-            if bit_pos + ll_b + ml_b > 63 {
-                out[..8].copy_from_slice(&container.to_le_bytes());
-                let b = ((bit_pos >> 3) & 7) as usize;
-                out = &mut out[b..];
-                container >>= b * 8;
-                bit_pos &= 7;
-            }
-            container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
-            bit_pos += ll_b;
-            container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
-            bit_pos += ml_b;
-            if bit_pos + of_b > 63 {
-                out[..8].copy_from_slice(&container.to_le_bytes());
-                let b = ((bit_pos >> 3) & 7) as usize;
-                out = &mut out[b..];
-                container >>= b * 8;
-                bit_pos &= 7;
-            }
-            container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
-            bit_pos += of_b;
+    #[cfg(not(feature = "unsafe-accel"))]
+    {
+        if dst.len() < 32
+            || !validate_sequence_codes(ll_codes, of_codes, ml_codes, ll_valid, of_valid, ml_valid)
+        {
+            return encode_sequences_slow(dst, sequences, literal_lengths, offsets, match_lengths);
         }
 
-        out[..8].copy_from_slice(&container.to_le_bytes());
-        let b = ((bit_pos >> 3) & 7) as usize;
-        out = &mut out[b..];
-        container >>= b * 8;
-        bit_pos &= 7;
-    }
+        let last_idx = n - 1;
+        let last = sequences[last_idx];
+        let last_ll = ll_codes[last_idx];
+        let last_of = of_codes[last_idx];
+        let last_ml = ml_codes[last_idx];
 
-    let written = dst_len - out.len();
-    encode_sequences_tail(
-        dst, written, container, bit_pos, sequences, ll_table, of_table, ml_table, ll_codes,
-        of_codes, ml_codes, ll_state, of_state, ml_state, remaining,
-    )
+        let mut ml_state = ml_table.start_value(last_ml)?;
+        let mut of_state = of_table.start_value(last_of)?;
+        let mut ll_state = ll_table.start_value(last_ll)?;
+
+        let dst_len = dst.len();
+        let mut out = &mut dst[..];
+        let mut container = 0u64;
+        let mut bit_pos = 0u32;
+
+        // Emit last sequence's extra bits first (`out.len() >= 32`).
+        {
+            let ll_b = u32::from(LL_BITS_64[usize::from(last_ll & 63)]);
+            let ml_b = u32::from(ML_BITS_64[usize::from(last_ml & 63)]);
+            let of_b = u32::from(last_of & 31);
+            container |= mask_low_bits(u64::from(last.literal_length), ll_b) << bit_pos;
+            bit_pos += ll_b;
+            container |= mask_low_bits(u64::from(last.match_length_base), ml_b) << bit_pos;
+            bit_pos += ml_b;
+            out[..8].copy_from_slice(&container.to_le_bytes());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out = &mut out[b..];
+            container >>= b * 8;
+            bit_pos &= 7;
+            container |= mask_low_bits(u64::from(last.offset_base), of_b) << bit_pos;
+            bit_pos += of_b;
+            out[..8].copy_from_slice(&container.to_le_bytes());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out = &mut out[b..];
+            container >>= b * 8;
+            bit_pos &= 7;
+        }
+
+        let ll_states = ll_flat.states;
+        let of_states = of_flat.states;
+        let ml_states = ml_flat.states;
+        let ll_tr = ll_flat.transforms;
+        let of_tr = of_flat.transforms;
+        let ml_tr = ml_flat.transforms;
+
+        let mut remaining = last_idx;
+        let mut iter = sequences[..last_idx]
+            .iter()
+            .zip(&ll_codes[..last_idx])
+            .zip(&of_codes[..last_idx])
+            .zip(&ml_codes[..last_idx])
+            .rev();
+
+        while out.len() >= 32 {
+            let Some((((&seq, &ll), &of), &ml)) = iter.next() else {
+                let written = dst_len - out.len();
+                let mut bits = BitWriter::from_raw(dst, written, container, bit_pos);
+                bits.write_bits_fast(u64::from(ml_state), ml_flat.table_log)?;
+                bits.write_bits_fast(u64::from(of_state), of_flat.table_log)?;
+                bits.write_bits_fast(u64::from(ll_state), ll_flat.table_log)?;
+                return bits.finish();
+            };
+            remaining -= 1;
+
+            let (of_v, of_w) = step_flat_fse(&mut of_state, of, of_tr, of_states);
+            let (ml_v, ml_w) = step_flat_fse(&mut ml_state, ml, ml_tr, ml_states);
+            let (ll_v, ll_w) = step_flat_fse(&mut ll_state, ll, ll_tr, ll_states);
+
+            // bit_pos <= 7 and of_w + ml_w + ll_w <= 8 + 9 + 9 = 26 -> total <= 33 < 64.
+            container |= mask_low_bits(of_v, of_w) << bit_pos;
+            bit_pos += of_w;
+            container |= mask_low_bits(ml_v, ml_w) << bit_pos;
+            bit_pos += ml_w;
+            container |= mask_low_bits(ll_v, ll_w) << bit_pos;
+            bit_pos += ll_w;
+
+            let ll_b = u32::from(LL_BITS_64[usize::from(ll & 63)]);
+            let ml_b = u32::from(ML_BITS_64[usize::from(ml & 63)]);
+            let of_b = u32::from(of & 31);
+
+            if bit_pos + ll_b + ml_b + of_b <= 63 {
+                container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
+                bit_pos += ll_b;
+                container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
+                bit_pos += ml_b;
+                container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
+                bit_pos += of_b;
+            } else {
+                if bit_pos + ll_b + ml_b > 63 {
+                    out[..8].copy_from_slice(&container.to_le_bytes());
+                    let b = ((bit_pos >> 3) & 7) as usize;
+                    out = &mut out[b..];
+                    container >>= b * 8;
+                    bit_pos &= 7;
+                }
+                container |= mask_low_bits(u64::from(seq.literal_length), ll_b) << bit_pos;
+                bit_pos += ll_b;
+                container |= mask_low_bits(u64::from(seq.match_length_base), ml_b) << bit_pos;
+                bit_pos += ml_b;
+                if bit_pos + of_b > 63 {
+                    out[..8].copy_from_slice(&container.to_le_bytes());
+                    let b = ((bit_pos >> 3) & 7) as usize;
+                    out = &mut out[b..];
+                    container >>= b * 8;
+                    bit_pos &= 7;
+                }
+                container |= mask_low_bits(u64::from(seq.offset_base), of_b) << bit_pos;
+                bit_pos += of_b;
+            }
+
+            out[..8].copy_from_slice(&container.to_le_bytes());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out = &mut out[b..];
+            container >>= b * 8;
+            bit_pos &= 7;
+        }
+
+        let written = dst_len - out.len();
+        encode_sequences_tail(
+            dst, written, container, bit_pos, sequences, ll_table, of_table, ml_table, ll_codes,
+            of_codes, ml_codes, ll_state, of_state, ml_state, remaining,
+        )
+    }
 }
 
 #[cfg(test)]

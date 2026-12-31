@@ -287,6 +287,37 @@ pub fn run_fast_sequences(
     dst: &mut [u8],
     last_idx: usize,
 ) -> SeqExecOutcome {
+    run_fast_sequences_with_prefix(
+        state,
+        src_payload,
+        ll_table,
+        of_table,
+        ml_table,
+        literals,
+        lit_limit,
+        &[],
+        dst,
+        last_idx,
+    )
+}
+
+/// Decodes and executes sequences in the fast interior region (`ptr >= 16`,
+/// `match_end + 16 <= dst.len()`), handling both intra-`dst` matches and
+/// matches wholly contained inside `prefix` without exiting to the slow path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_fast_sequences_with_prefix(
+    state: &mut SeqExecState,
+    src_payload: &[u8],
+    ll_table: &SeqFseTable,
+    of_table: &SeqFseTable,
+    ml_table: &SeqFseTable,
+    literals: &[u8],
+    lit_limit: usize,
+    prefix: &[u8],
+    dst: &mut [u8],
+    last_idx: usize,
+) -> SeqExecOutcome {
     if state.ptr < 16
         || state.bits_consumed > 64
         || src_payload.len() < 8
@@ -315,6 +346,8 @@ pub fn run_fast_sequences(
     let ml_ptr = ml_table.entries.as_ptr();
     let src_base = src_payload.as_ptr();
     let lit_base = literals.as_ptr();
+    let prefix_len = prefix.len();
+    let prefix_end = prefix.as_ptr().wrapping_add(prefix_len);
     let dst_len = dst.len();
     let dst_base = dst.as_mut_ptr();
 
@@ -447,7 +480,8 @@ pub fn run_fast_sequences(
             {
                 let o_lit_end = op.add(lit_len);
                 let o_match_end = o_lit_end.add(match_len);
-                if offset != 0 && offset <= o_lit_end.offset_from(dst_base) as usize {
+                let in_dst_pos = o_lit_end.offset_from(dst_base) as usize;
+                if offset != 0 && offset <= in_dst_pos {
                     std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
                     if lit_len > 16 {
                         let mut src = lit_ptr.add(16);
@@ -509,6 +543,54 @@ pub fn run_fast_sequences(
                     op = o_match_end;
                     remaining -= 1;
                     continue;
+                } else if offset > in_dst_pos {
+                    let prefix_dist = offset - in_dst_pos;
+                    if prefix_dist <= prefix_len && match_len <= prefix_dist {
+                        std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
+                        if lit_len > 16 {
+                            let mut src = lit_ptr.add(16);
+                            let mut dst_p = op.add(16);
+                            loop {
+                                let w0 = src.cast::<u64>().read_unaligned();
+                                let w1 = src.add(8).cast::<u64>().read_unaligned();
+                                dst_p.cast::<u64>().write_unaligned(w0);
+                                dst_p.add(8).cast::<u64>().write_unaligned(w1);
+                                src = src.add(16);
+                                dst_p = dst_p.add(16);
+                                if dst_p >= o_lit_end {
+                                    break;
+                                }
+                            }
+                        }
+                        lit_ptr = lit_ptr.add(lit_len);
+
+                        let match_ptr = prefix_end.sub(prefix_dist);
+                        if match_len <= 16 && prefix_dist >= 16 {
+                            std::ptr::copy_nonoverlapping(match_ptr, o_lit_end, 16);
+                        } else if match_len <= 64 && prefix_dist >= 16 {
+                            let mut s = match_ptr;
+                            let mut d = o_lit_end;
+                            let s_end = match_ptr.add(match_len);
+                            while s.add(16) <= s_end {
+                                std::ptr::copy_nonoverlapping(s, d, 16);
+                                s = s.add(16);
+                                d = d.add(16);
+                            }
+                            let rem = s_end.offset_from(s) as usize;
+                            if rem != 0 {
+                                std::ptr::copy_nonoverlapping(
+                                    s_end.sub(16),
+                                    o_match_end.sub(16),
+                                    16,
+                                );
+                            }
+                        } else {
+                            std::ptr::copy_nonoverlapping(match_ptr, o_lit_end, match_len);
+                        }
+                        op = o_match_end;
+                        remaining -= 1;
+                        continue;
+                    }
                 }
             }
 
@@ -1040,6 +1122,850 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
     (trailing, long_length)
 }
 
+const HUF_FAST_LOG: u8 = 11;
+const HUF_FAST_TABLE_LEN: usize = 1 << HUF_FAST_LOG;
+
+/// Single-symbol Huffman decode table entry (2 bytes, 2-byte aligned).
+#[repr(C, align(2))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HufSingleEntry {
+    pub symbol: u8,
+    pub bits: u8,
+}
+
+/// Double-symbol (X2) Huffman decode table entry (4 bytes, 4-byte aligned).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HufDoubleEntry {
+    pub seq: u16,
+    pub bits: u8,
+    pub emitted: u8,
+}
+
+/// Pre-validated 11-bit (`2048`-entry) single-symbol Huffman decode table.
+///
+/// Guarantees:
+/// - `entries.len() == 2048`.
+/// - Every entry satisfies `bits <= 11`.
+#[derive(Clone, Debug)]
+pub struct HufFastSingleTable {
+    entries: Vec<HufSingleEntry>,
+}
+
+impl HufFastSingleTable {
+    /// Validates `entries` (`len == 2048`, all `bits <= 11`) and wraps them.
+    pub fn from_vec(entries: Vec<HufSingleEntry>) -> Option<Self> {
+        if entries.len() != HUF_FAST_TABLE_LEN {
+            return None;
+        }
+        if entries.iter().any(|e| e.bits > HUF_FAST_LOG) {
+            return None;
+        }
+        Some(Self { entries })
+    }
+
+    /// Builds a validated 11-bit X1 table directly from Huffman symbol weights.
+    ///
+    /// Returns `None` if `depth == 0`, `depth > 11`, `weights.len() > 256`,
+    /// or the weight distribution is invalid.
+    pub fn from_weights(depth: u8, weights: &[u8]) -> Option<Self> {
+        if depth == 0
+            || depth > HUF_FAST_LOG
+            || weights.len() > 256
+            || weights.last().is_none_or(|&w| w == 0)
+        {
+            return None;
+        }
+        let mut counts = [0usize; HUF_FAST_LOG as usize + 1];
+        for &w in weights {
+            if w > depth {
+                return None;
+            }
+            counts[usize::from(w)] += 1;
+        }
+        if counts[1] < 2 || counts[1] % 2 != 0 {
+            return None;
+        }
+        let scale = HUF_FAST_LOG - depth;
+        let mut starts = [0usize; HUF_FAST_LOG as usize + 1];
+        let mut end = 0usize;
+        for w in 1..=usize::from(depth) {
+            starts[w] = end;
+            end += counts[w] << (w - 1 + usize::from(scale));
+        }
+        if end != HUF_FAST_TABLE_LEN {
+            return None;
+        }
+        let mut entries = vec![HufSingleEntry::default(); HUF_FAST_TABLE_LEN];
+        for (symbol, &w) in weights.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let bits = depth + 1 - w;
+            let start = &mut starts[usize::from(w)];
+            let next = *start + (1usize << (HUF_FAST_LOG - bits));
+            entries[*start..next].fill(HufSingleEntry {
+                symbol: symbol as u8,
+                bits,
+            });
+            *start = next;
+        }
+        Some(Self { entries })
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[HufSingleEntry] {
+        &self.entries
+    }
+}
+
+/// Pre-validated 11-bit (`2048`-entry) double-symbol (X2) Huffman decode table.
+///
+/// Guarantees:
+/// - `entries.len() == 2048`.
+/// - Every entry satisfies `bits <= 11` and `emitted <= 2`.
+#[derive(Clone, Debug)]
+pub struct HufFastDoubleTable {
+    entries: Vec<HufDoubleEntry>,
+}
+
+impl HufFastDoubleTable {
+    /// Builds a validated X2 table directly from a validated X1 table.
+    pub fn from_single(single: &HufFastSingleTable) -> Self {
+        let mut entries = Vec::with_capacity(HUF_FAST_TABLE_LEN);
+        let s_ptr = single.entries.as_ptr();
+        let d_ptr: *mut HufDoubleEntry = entries.as_mut_ptr();
+        const MASK: usize = HUF_FAST_TABLE_LEN - 1;
+        // SAFETY:
+        // - `single.entries.len() == 2048` and every `first.bits <= 11`.
+        // - `entries` has capacity `2048` and every slot `0..2048` is initialized before `set_len`.
+        // - `(i << first.bits) & 2047` is strictly `< 2048`.
+        unsafe {
+            let mut i = 0usize;
+            while i < HUF_FAST_TABLE_LEN {
+                let first = *s_ptr.add(i);
+                let second = *s_ptr.add((i << first.bits) & MASK);
+                let sum = first.bits + second.bits;
+                let entry = if sum <= HUF_FAST_LOG {
+                    HufDoubleEntry {
+                        seq: u16::from_le_bytes([first.symbol, second.symbol]),
+                        bits: sum,
+                        emitted: 2,
+                    }
+                } else {
+                    HufDoubleEntry {
+                        seq: u16::from(first.symbol),
+                        bits: first.bits,
+                        emitted: 1,
+                    }
+                };
+                d_ptr.add(i).write(entry);
+                i += 1;
+            }
+            entries.set_len(HUF_FAST_TABLE_LEN);
+        }
+        Self { entries }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[HufDoubleEntry] {
+        &self.entries
+    }
+}
+
+/// Decodes 4 interleaved Huffman streams in 5-step batches using a validated 11-bit X2 table.
+///
+/// Updates `ptrs`, `containers`, and `bits_consumed` in place and returns the number of
+/// bytes written into each of the 4 output slices.
+#[inline(never)]
+pub fn huf_decompress_4x2_fast(
+    table: &HufFastDoubleTable,
+    srcs: [&[u8]; 4],
+    ptrs: &mut [usize; 4],
+    containers: &mut [u64; 4],
+    bits_consumed: &mut [u32; 4],
+    dsts: [&mut [u8]; 4],
+) -> [usize; 4] {
+    if table.entries.len() != HUF_FAST_TABLE_LEN {
+        return [0; 4];
+    }
+    for i in 0..4 {
+        if srcs[i].len() < 8
+            || ptrs[i] + 8 > srcs[i].len()
+            || bits_consumed[i] > 64
+            || dsts[i].len() < 10
+        {
+            return [0; 4];
+        }
+    }
+
+    let tbl = table.entries.as_ptr();
+    let [s0_base, s1_base, s2_base, s3_base] = srcs.map(|s| s.as_ptr());
+    let [o0_base, o1_base, o2_base, o3_base] = [
+        dsts[0].as_mut_ptr(),
+        dsts[1].as_mut_ptr(),
+        dsts[2].as_mut_ptr(),
+        dsts[3].as_mut_ptr(),
+    ];
+    let [d0_len, d1_len, d2_len, d3_len] =
+        [dsts[0].len(), dsts[1].len(), dsts[2].len(), dsts[3].len()];
+    let [mut b0, mut b1, mut b2, mut b3] = *bits_consumed;
+
+    // SAFETY:
+    // - Entry checks guarantee `srcs[i].len() >= 8`, `ptrs[i] + 8 <= srcs[i].len()`,
+    //   `bits_consumed[i] <= 64`, and `dsts[i].len() >= 10`.
+    // - Loop guard `s >= s_base + 8` ensures `s - (b >> 3) >= s_base` (on entry `b <= 64`,
+    //   so `b >> 3 <= 8`; on later iterations `b <= 7 + 5 * 11 = 62`, so `b >> 3 <= 7`)
+    //   and `s <= s_base + srcs[i].len() - 8` so `read_u64_le(s)` stays strictly in bounds.
+    // - `HufFastDoubleTable` enforces `len == 2048`, `bits <= 11`, `emitted <= 2`.
+    //   `(w >> 53) < 2048` indexes strictly within `tbl`.
+    // - Loop guard `o <= o_base + dsts[i].len() - 10` ensures 5 steps writing 2 bytes each
+    //   and advancing by `<= 2` stay strictly within `dsts[i]` (`o + 8 + 2 <= o_end`).
+    unsafe {
+        let s0_lim = s0_base.add(8);
+        let s1_lim = s1_base.add(8);
+        let s2_lim = s2_base.add(8);
+        let s3_lim = s3_base.add(8);
+
+        let mut s0 = s0_base.add(ptrs[0]);
+        let mut s1 = s1_base.add(ptrs[1]);
+        let mut s2 = s2_base.add(ptrs[2]);
+        let mut s3 = s3_base.add(ptrs[3]);
+
+        let mut o0 = o0_base;
+        let mut o1 = o1_base;
+        let mut o2 = o2_base;
+        let mut o3 = o3_base;
+
+        let o0_lim = o0_base.add(d0_len - 10);
+        let o1_lim = o1_base.add(d1_len - 10);
+        let o2_lim = o2_base.add(d2_len - 10);
+        let o3_lim = o3_base.add(d3_len - 10);
+
+        while o0 <= o0_lim
+            && o1 <= o1_lim
+            && o2 <= o2_lim
+            && o3 <= o3_lim
+            && s0 >= s0_lim
+            && s1 >= s1_lim
+            && s2 >= s2_lim
+            && s3 >= s3_lim
+        {
+            s0 = s0.sub((b0 >> 3) as usize);
+            b0 &= 7;
+            let mut w0 = read_u64_le(s0) << b0;
+
+            s1 = s1.sub((b1 >> 3) as usize);
+            b1 &= 7;
+            let mut w1 = read_u64_le(s1) << b1;
+
+            s2 = s2.sub((b2 >> 3) as usize);
+            b2 &= 7;
+            let mut w2 = read_u64_le(s2) << b2;
+
+            s3 = s3.sub((b3 >> 3) as usize);
+            b3 &= 7;
+            let mut w3 = read_u64_le(s3) << b3;
+
+            macro_rules! step_x2 {
+                (shift) => {
+                    let r0 = tbl.add((w0 >> 53) as usize).cast::<u32>().read();
+                    let r1 = tbl.add((w1 >> 53) as usize).cast::<u32>().read();
+                    let r2 = tbl.add((w2 >> 53) as usize).cast::<u32>().read();
+                    let r3 = tbl.add((w3 >> 53) as usize).cast::<u32>().read();
+                    let e0 = std::mem::transmute::<u32, HufDoubleEntry>(r0);
+                    let e1 = std::mem::transmute::<u32, HufDoubleEntry>(r1);
+                    let e2 = std::mem::transmute::<u32, HufDoubleEntry>(r2);
+                    let e3 = std::mem::transmute::<u32, HufDoubleEntry>(r3);
+                    o0.cast::<u16>().write_unaligned(e0.seq.to_le());
+                    o1.cast::<u16>().write_unaligned(e1.seq.to_le());
+                    o2.cast::<u16>().write_unaligned(e2.seq.to_le());
+                    o3.cast::<u16>().write_unaligned(e3.seq.to_le());
+                    o0 = o0.add(e0.emitted as usize);
+                    o1 = o1.add(e1.emitted as usize);
+                    o2 = o2.add(e2.emitted as usize);
+                    o3 = o3.add(e3.emitted as usize);
+                    w0 <<= e0.bits;
+                    w1 <<= e1.bits;
+                    w2 <<= e2.bits;
+                    w3 <<= e3.bits;
+                    b0 += u32::from(e0.bits);
+                    b1 += u32::from(e1.bits);
+                    b2 += u32::from(e2.bits);
+                    b3 += u32::from(e3.bits);
+                };
+                (last) => {
+                    let r0 = tbl.add((w0 >> 53) as usize).cast::<u32>().read();
+                    let r1 = tbl.add((w1 >> 53) as usize).cast::<u32>().read();
+                    let r2 = tbl.add((w2 >> 53) as usize).cast::<u32>().read();
+                    let r3 = tbl.add((w3 >> 53) as usize).cast::<u32>().read();
+                    let e0 = std::mem::transmute::<u32, HufDoubleEntry>(r0);
+                    let e1 = std::mem::transmute::<u32, HufDoubleEntry>(r1);
+                    let e2 = std::mem::transmute::<u32, HufDoubleEntry>(r2);
+                    let e3 = std::mem::transmute::<u32, HufDoubleEntry>(r3);
+                    o0.cast::<u16>().write_unaligned(e0.seq.to_le());
+                    o1.cast::<u16>().write_unaligned(e1.seq.to_le());
+                    o2.cast::<u16>().write_unaligned(e2.seq.to_le());
+                    o3.cast::<u16>().write_unaligned(e3.seq.to_le());
+                    o0 = o0.add(e0.emitted as usize);
+                    o1 = o1.add(e1.emitted as usize);
+                    o2 = o2.add(e2.emitted as usize);
+                    o3 = o3.add(e3.emitted as usize);
+                    b0 += u32::from(e0.bits);
+                    b1 += u32::from(e1.bits);
+                    b2 += u32::from(e2.bits);
+                    b3 += u32::from(e3.bits);
+                };
+            }
+
+            step_x2!(shift);
+            step_x2!(shift);
+            step_x2!(shift);
+            step_x2!(shift);
+            step_x2!(last);
+        }
+
+        *ptrs = [
+            s0.offset_from(s0_base) as usize,
+            s1.offset_from(s1_base) as usize,
+            s2.offset_from(s2_base) as usize,
+            s3.offset_from(s3_base) as usize,
+        ];
+        *containers = [
+            read_u64_le(s0),
+            read_u64_le(s1),
+            read_u64_le(s2),
+            read_u64_le(s3),
+        ];
+        *bits_consumed = [b0, b1, b2, b3];
+        [
+            o0.offset_from(o0_base) as usize,
+            o1.offset_from(o1_base) as usize,
+            o2.offset_from(o2_base) as usize,
+            o3.offset_from(o3_base) as usize,
+        ]
+    }
+}
+
+/// Decodes 4 interleaved Huffman streams in 5-step batches using a validated 11-bit X1 table.
+#[inline(never)]
+pub fn huf_decompress_4x1_fast(
+    table: &HufFastSingleTable,
+    srcs: [&[u8]; 4],
+    ptrs: &mut [usize; 4],
+    containers: &mut [u64; 4],
+    bits_consumed: &mut [u32; 4],
+    dsts: [&mut [u8]; 4],
+) -> [usize; 4] {
+    if table.entries.len() != HUF_FAST_TABLE_LEN {
+        return [0; 4];
+    }
+    for i in 0..4 {
+        if srcs[i].len() < 8
+            || ptrs[i] + 8 > srcs[i].len()
+            || bits_consumed[i] > 64
+            || dsts[i].len() < 5
+        {
+            return [0; 4];
+        }
+    }
+
+    let tbl = table.entries.as_ptr();
+    let [s0_base, s1_base, s2_base, s3_base] = srcs.map(|s| s.as_ptr());
+    let [o0_base, o1_base, o2_base, o3_base] = [
+        dsts[0].as_mut_ptr(),
+        dsts[1].as_mut_ptr(),
+        dsts[2].as_mut_ptr(),
+        dsts[3].as_mut_ptr(),
+    ];
+    let [d0_len, d1_len, d2_len, d3_len] =
+        [dsts[0].len(), dsts[1].len(), dsts[2].len(), dsts[3].len()];
+    let [mut b0, mut b1, mut b2, mut b3] = *bits_consumed;
+
+    // SAFETY:
+    // - Same source and table bounds invariants as `huf_decompress_4x2_fast`.
+    // - Loop guard `o <= o_base + dsts[i].len() - 5` guarantees writes at `o.add(0..5)`
+    //   stay strictly within `dsts[i]`.
+    unsafe {
+        let s0_lim = s0_base.add(8);
+        let s1_lim = s1_base.add(8);
+        let s2_lim = s2_base.add(8);
+        let s3_lim = s3_base.add(8);
+
+        let mut s0 = s0_base.add(ptrs[0]);
+        let mut s1 = s1_base.add(ptrs[1]);
+        let mut s2 = s2_base.add(ptrs[2]);
+        let mut s3 = s3_base.add(ptrs[3]);
+
+        let mut o0 = o0_base;
+        let mut o1 = o1_base;
+        let mut o2 = o2_base;
+        let mut o3 = o3_base;
+
+        let o0_lim = o0_base.add(d0_len - 5);
+        let o1_lim = o1_base.add(d1_len - 5);
+        let o2_lim = o2_base.add(d2_len - 5);
+        let o3_lim = o3_base.add(d3_len - 5);
+
+        while o0 <= o0_lim
+            && o1 <= o1_lim
+            && o2 <= o2_lim
+            && o3 <= o3_lim
+            && s0 >= s0_lim
+            && s1 >= s1_lim
+            && s2 >= s2_lim
+            && s3 >= s3_lim
+        {
+            s0 = s0.sub((b0 >> 3) as usize);
+            b0 &= 7;
+            let mut w0 = read_u64_le(s0) << b0;
+
+            s1 = s1.sub((b1 >> 3) as usize);
+            b1 &= 7;
+            let mut w1 = read_u64_le(s1) << b1;
+
+            s2 = s2.sub((b2 >> 3) as usize);
+            b2 &= 7;
+            let mut w2 = read_u64_le(s2) << b2;
+
+            s3 = s3.sub((b3 >> 3) as usize);
+            b3 &= 7;
+            let mut w3 = read_u64_le(s3) << b3;
+
+            macro_rules! step_x1 {
+                ($k:expr, shift) => {
+                    let e0 = *tbl.add((w0 >> 53) as usize);
+                    let e1 = *tbl.add((w1 >> 53) as usize);
+                    let e2 = *tbl.add((w2 >> 53) as usize);
+                    let e3 = *tbl.add((w3 >> 53) as usize);
+                    *o0.add($k) = e0.symbol;
+                    *o1.add($k) = e1.symbol;
+                    *o2.add($k) = e2.symbol;
+                    *o3.add($k) = e3.symbol;
+                    w0 <<= e0.bits;
+                    w1 <<= e1.bits;
+                    w2 <<= e2.bits;
+                    w3 <<= e3.bits;
+                    b0 += u32::from(e0.bits);
+                    b1 += u32::from(e1.bits);
+                    b2 += u32::from(e2.bits);
+                    b3 += u32::from(e3.bits);
+                };
+                ($k:expr, last) => {
+                    let e0 = *tbl.add((w0 >> 53) as usize);
+                    let e1 = *tbl.add((w1 >> 53) as usize);
+                    let e2 = *tbl.add((w2 >> 53) as usize);
+                    let e3 = *tbl.add((w3 >> 53) as usize);
+                    *o0.add($k) = e0.symbol;
+                    *o1.add($k) = e1.symbol;
+                    *o2.add($k) = e2.symbol;
+                    *o3.add($k) = e3.symbol;
+                    b0 += u32::from(e0.bits);
+                    b1 += u32::from(e1.bits);
+                    b2 += u32::from(e2.bits);
+                    b3 += u32::from(e3.bits);
+                };
+            }
+
+            step_x1!(0, shift);
+            step_x1!(1, shift);
+            step_x1!(2, shift);
+            step_x1!(3, shift);
+            step_x1!(4, last);
+
+            o0 = o0.add(5);
+            o1 = o1.add(5);
+            o2 = o2.add(5);
+            o3 = o3.add(5);
+        }
+
+        *ptrs = [
+            s0.offset_from(s0_base) as usize,
+            s1.offset_from(s1_base) as usize,
+            s2.offset_from(s2_base) as usize,
+            s3.offset_from(s3_base) as usize,
+        ];
+        *containers = [
+            read_u64_le(s0),
+            read_u64_le(s1),
+            read_u64_le(s2),
+            read_u64_le(s3),
+        ];
+        *bits_consumed = [b0, b1, b2, b3];
+        [
+            o0.offset_from(o0_base) as usize,
+            o1.offset_from(o1_base) as usize,
+            o2.offset_from(o2_base) as usize,
+            o3.offset_from(o3_base) as usize,
+        ]
+    }
+}
+
+/// Huffman encoding code entry matching `zstdr::huffman`'s layout.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HufCode {
+    pub value: u16,
+    pub bits: u8,
+}
+
+/// Result of [`huf_compress_1x_fast`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HufCompressStep {
+    Done {
+        written: usize,
+        container: u64,
+        bit_pos: u32,
+        remaining: usize,
+    },
+    MissingSymbol,
+}
+
+/// Unchecked pointer-based single-stream Huffman encoder (processes 5 symbols per
+/// 64-bit flush when `max_bits <= 11`, or 4 symbols per flush when `max_bits == 12`).
+#[inline(never)]
+pub fn huf_compress_1x_fast(codes: &[HufCode; 256], src: &[u8], dst: &mut [u8]) -> HufCompressStep {
+    let mut max_bits = 0u8;
+    for c in codes {
+        max_bits = max_bits.max(c.bits);
+    }
+    if max_bits > 12 || dst.len() < 16 || src.len() < 4 {
+        return HufCompressStep::Done {
+            written: 0,
+            container: 0,
+            bit_pos: 0,
+            remaining: src.len(),
+        };
+    }
+
+    let codes_ptr = codes.as_ptr();
+    let src_base = src.as_ptr();
+    let out_base = dst.as_mut_ptr();
+    let safe_limit = dst.len() - 16;
+
+    // SAFETY:
+    // - `codes` has length 256 and `src` bytes are `u8`, so `codes_ptr.add(byte)` is always in bounds.
+    // - Every `code.bits <= max_bits`:
+    //   - When `max_bits <= 11`, 5 codes add `<= 55` bits to `bit_pos <= 7`, total `<= 62 < 64`.
+    //   - When `max_bits == 12`, 4 codes add `<= 48` bits to `bit_pos <= 7`, total `<= 55 < 64`.
+    // - `out_ptr <= out_base + dst.len() - 16` ensures every 8-byte write stays strictly within `dst`.
+    unsafe {
+        let mut src_ptr = src_base.add(src.len());
+        let mut out_ptr = out_base;
+        let out_limit = out_base.add(safe_limit);
+        let mut container = 0u64;
+        let mut bit_pos = 0u32;
+
+        if max_bits <= 11 {
+            let src_stop = src_base.add(5);
+            while src_ptr >= src_stop && out_ptr <= out_limit {
+                let c0 = *codes_ptr.add(*src_ptr.sub(1) as usize);
+                let c1 = *codes_ptr.add(*src_ptr.sub(2) as usize);
+                let c2 = *codes_ptr.add(*src_ptr.sub(3) as usize);
+                let c3 = *codes_ptr.add(*src_ptr.sub(4) as usize);
+                let c4 = *codes_ptr.add(*src_ptr.sub(5) as usize);
+                if (c0.bits == 0)
+                    | (c1.bits == 0)
+                    | (c2.bits == 0)
+                    | (c3.bits == 0)
+                    | (c4.bits == 0)
+                {
+                    return HufCompressStep::MissingSymbol;
+                }
+                container |= u64::from(c0.value) << bit_pos;
+                bit_pos += u32::from(c0.bits);
+                container |= u64::from(c1.value) << bit_pos;
+                bit_pos += u32::from(c1.bits);
+                container |= u64::from(c2.value) << bit_pos;
+                bit_pos += u32::from(c2.bits);
+                container |= u64::from(c3.value) << bit_pos;
+                bit_pos += u32::from(c3.bits);
+                container |= u64::from(c4.value) << bit_pos;
+                bit_pos += u32::from(c4.bits);
+
+                out_ptr.cast::<u64>().write_unaligned(container.to_le());
+                let bytes = (bit_pos >> 3) as usize;
+                out_ptr = out_ptr.add(bytes);
+                container >>= bytes * 8;
+                bit_pos &= 7;
+                src_ptr = src_ptr.sub(5);
+            }
+        } else {
+            let src_stop = src_base.add(4);
+            while src_ptr >= src_stop && out_ptr <= out_limit {
+                let c0 = *codes_ptr.add(*src_ptr.sub(1) as usize);
+                let c1 = *codes_ptr.add(*src_ptr.sub(2) as usize);
+                let c2 = *codes_ptr.add(*src_ptr.sub(3) as usize);
+                let c3 = *codes_ptr.add(*src_ptr.sub(4) as usize);
+                if (c0.bits == 0) | (c1.bits == 0) | (c2.bits == 0) | (c3.bits == 0) {
+                    return HufCompressStep::MissingSymbol;
+                }
+                container |= u64::from(c0.value) << bit_pos;
+                bit_pos += u32::from(c0.bits);
+                container |= u64::from(c1.value) << bit_pos;
+                bit_pos += u32::from(c1.bits);
+                container |= u64::from(c2.value) << bit_pos;
+                bit_pos += u32::from(c2.bits);
+                container |= u64::from(c3.value) << bit_pos;
+                bit_pos += u32::from(c3.bits);
+
+                out_ptr.cast::<u64>().write_unaligned(container.to_le());
+                let bytes = (bit_pos >> 3) as usize;
+                out_ptr = out_ptr.add(bytes);
+                container >>= bytes * 8;
+                bit_pos &= 7;
+                src_ptr = src_ptr.sub(4);
+            }
+        }
+
+        HufCompressStep::Done {
+            written: out_ptr.offset_from(out_base) as usize,
+            container,
+            bit_pos,
+            remaining: src_ptr.offset_from(src_base) as usize,
+        }
+    }
+}
+
+/// Flat FSE symbol transform for branch-free sequence encoding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlatSymbolTransform {
+    pub delta_find_state: i32,
+    pub delta_nb_bits: u32,
+}
+
+/// Outcome of [`encode_sequences_fast`].
+#[derive(Clone, Copy, Debug)]
+pub struct SeqEncodeOutcome {
+    pub written: usize,
+    pub container: u64,
+    pub bit_pos: u32,
+    pub ll_state: u32,
+    pub of_state: u32,
+    pub ml_state: u32,
+    pub remaining: usize,
+    pub invalid: bool,
+}
+
+const LL_BITS_64: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0,
+];
+
+const ML_BITS_64: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0,
+];
+
+#[inline(always)]
+fn mask_low_bits_u64(val: u64, width: u32) -> u64 {
+    val & ((1u64 << width) - 1)
+}
+
+/// Unchecked pointer-based FSE sequence bitstream encoder.
+///
+/// Validates sequence codes on the fly (eliminating a separate pre-validation pass)
+/// and emits the reverse sequence bitstream with direct 8-byte unaligned stores.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sequences_fast(
+    dst: &mut [u8],
+    sequences: &[RawSeq],
+    ll_codes: &[u8],
+    of_codes: &[u8],
+    ml_codes: &[u8],
+    ll_tr: &[FlatSymbolTransform; 64],
+    ll_states: &[u16; 512],
+    ll_valid: u64,
+    of_tr: &[FlatSymbolTransform; 64],
+    of_states: &[u16; 512],
+    of_valid: u64,
+    ml_tr: &[FlatSymbolTransform; 64],
+    ml_states: &[u16; 512],
+    ml_valid: u64,
+    mut ll_state: u32,
+    mut of_state: u32,
+    mut ml_state: u32,
+) -> SeqEncodeOutcome {
+    let n = sequences.len();
+    if n == 0 || ll_codes.len() != n || of_codes.len() != n || ml_codes.len() != n || dst.len() < 32
+    {
+        return SeqEncodeOutcome {
+            written: 0,
+            container: 0,
+            bit_pos: 0,
+            ll_state,
+            of_state,
+            ml_state,
+            remaining: n,
+            invalid: true,
+        };
+    }
+
+    let last_idx = n - 1;
+    let last = sequences[last_idx];
+    let last_ll = ll_codes[last_idx];
+    let last_of = of_codes[last_idx];
+    let last_ml = ml_codes[last_idx];
+
+    let mut invalid = u64::from(last_ll >= 64)
+        | u64::from(last_of >= 64)
+        | u64::from(last_ml >= 64)
+        | (((ll_valid >> (last_ll & 63)) & 1) ^ 1)
+        | (((of_valid >> (last_of & 63)) & 1) ^ 1)
+        | (((ml_valid >> (last_ml & 63)) & 1) ^ 1);
+
+    let out_base = dst.as_mut_ptr();
+    let out_limit = out_base.wrapping_add(dst.len() - 32);
+    let seq_base = sequences.as_ptr();
+    let ll_c_base = ll_codes.as_ptr();
+    let of_c_base = of_codes.as_ptr();
+    let ml_c_base = ml_codes.as_ptr();
+
+    let ll_tr_ptr = ll_tr.as_ptr();
+    let of_tr_ptr = of_tr.as_ptr();
+    let ml_tr_ptr = ml_tr.as_ptr();
+    let ll_st_ptr = ll_states.as_ptr();
+    let of_st_ptr = of_states.as_ptr();
+    let ml_st_ptr = ml_states.as_ptr();
+
+    // SAFETY:
+    // - `dst.len() >= 32` and `out_limit = out_base + dst.len() - 32`.
+    // - Every flush advances `out_ptr` by `(bit_pos >> 3) & 7 <= 7` bytes, and each
+    //   iteration performs at most 3 flushes (total advance <= 21 bytes + 8-byte write = 29 <= 32).
+    // - All table lookups mask indices with `& 63` (into `[_; 64]`) or `& 511` (into `[_; 512]`).
+    // - FSE shift widths are masked to `& 15` (`<= 15`), and `LL_BITS_64`/`ML_BITS_64` are `<= 16`,
+    //   `of_b <= 31`, so shift counts remain `< 64` (checked by explicit flush guards before shifts).
+    unsafe {
+        let mut out_ptr = out_base;
+        let mut container = 0u64;
+        let mut bit_pos = 0u32;
+
+        // Emit last sequence's extra bits first (`dst.len() >= 32`).
+        {
+            let ll_b = u32::from(LL_BITS_64[usize::from(last_ll & 63)]);
+            let ml_b = u32::from(ML_BITS_64[usize::from(last_ml & 63)]);
+            let of_b = u32::from(last_of & 31);
+            container |= mask_low_bits_u64(u64::from(last.literal_length), ll_b) << bit_pos;
+            bit_pos += ll_b;
+            container |= mask_low_bits_u64(u64::from(last.match_length_base), ml_b) << bit_pos;
+            bit_pos += ml_b;
+            out_ptr.cast::<u64>().write_unaligned(container.to_le());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out_ptr = out_ptr.add(b);
+            container >>= b * 8;
+            bit_pos &= 7;
+            container |= mask_low_bits_u64(u64::from(last.offset_base), of_b) << bit_pos;
+            bit_pos += of_b;
+            out_ptr.cast::<u64>().write_unaligned(container.to_le());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out_ptr = out_ptr.add(b);
+            container >>= b * 8;
+            bit_pos &= 7;
+        }
+
+        let mut remaining = last_idx;
+        while remaining != 0 && out_ptr <= out_limit {
+            remaining -= 1;
+            let seq = *seq_base.add(remaining);
+            let ll = *ll_c_base.add(remaining);
+            let of = *of_c_base.add(remaining);
+            let ml = *ml_c_base.add(remaining);
+
+            let ll_i = usize::from(ll & 63);
+            let of_i = usize::from(of & 63);
+            let ml_i = usize::from(ml & 63);
+
+            invalid |= u64::from(ll >= 64)
+                | u64::from(of >= 64)
+                | u64::from(ml >= 64)
+                | (((ll_valid >> ll_i) & 1) ^ 1)
+                | (((of_valid >> of_i) & 1) ^ 1)
+                | (((ml_valid >> ml_i) & 1) ^ 1);
+
+            let t_of = *of_tr_ptr.add(of_i);
+            let s_of = of_state;
+            let of_w = (s_of.wrapping_add(t_of.delta_nb_bits) >> 16) & 15;
+            let idx_of = ((s_of >> of_w) as i32).wrapping_add(t_of.delta_find_state) as usize;
+            of_state = u32::from(*of_st_ptr.add(idx_of & 511));
+
+            let t_ml = *ml_tr_ptr.add(ml_i);
+            let s_ml = ml_state;
+            let ml_w = (s_ml.wrapping_add(t_ml.delta_nb_bits) >> 16) & 15;
+            let idx_ml = ((s_ml >> ml_w) as i32).wrapping_add(t_ml.delta_find_state) as usize;
+            ml_state = u32::from(*ml_st_ptr.add(idx_ml & 511));
+
+            let t_ll = *ll_tr_ptr.add(ll_i);
+            let s_ll = ll_state;
+            let ll_w = (s_ll.wrapping_add(t_ll.delta_nb_bits) >> 16) & 15;
+            let idx_ll = ((s_ll >> ll_w) as i32).wrapping_add(t_ll.delta_find_state) as usize;
+            ll_state = u32::from(*ll_st_ptr.add(idx_ll & 511));
+
+            // bit_pos <= 7 and of_w + ml_w + ll_w <= 15 + 15 + 15 = 45 -> total <= 52 < 64.
+            container |= mask_low_bits_u64(u64::from(s_of), of_w) << bit_pos;
+            bit_pos += of_w;
+            container |= mask_low_bits_u64(u64::from(s_ml), ml_w) << bit_pos;
+            bit_pos += ml_w;
+            container |= mask_low_bits_u64(u64::from(s_ll), ll_w) << bit_pos;
+            bit_pos += ll_w;
+
+            let ll_b = u32::from(LL_BITS_64[ll_i]);
+            let ml_b = u32::from(ML_BITS_64[ml_i]);
+            let of_b = u32::from(of & 31);
+
+            if bit_pos + ll_b + ml_b + of_b <= 63 {
+                container |= mask_low_bits_u64(u64::from(seq.literal_length), ll_b) << bit_pos;
+                bit_pos += ll_b;
+                container |= mask_low_bits_u64(u64::from(seq.match_length_base), ml_b) << bit_pos;
+                bit_pos += ml_b;
+                container |= mask_low_bits_u64(u64::from(seq.offset_base), of_b) << bit_pos;
+                bit_pos += of_b;
+            } else {
+                if bit_pos + ll_b + ml_b > 63 {
+                    out_ptr.cast::<u64>().write_unaligned(container.to_le());
+                    let b = ((bit_pos >> 3) & 7) as usize;
+                    out_ptr = out_ptr.add(b);
+                    container >>= b * 8;
+                    bit_pos &= 7;
+                }
+                container |= mask_low_bits_u64(u64::from(seq.literal_length), ll_b) << bit_pos;
+                bit_pos += ll_b;
+                container |= mask_low_bits_u64(u64::from(seq.match_length_base), ml_b) << bit_pos;
+                bit_pos += ml_b;
+                if bit_pos + of_b > 63 {
+                    out_ptr.cast::<u64>().write_unaligned(container.to_le());
+                    let b = ((bit_pos >> 3) & 7) as usize;
+                    out_ptr = out_ptr.add(b);
+                    container >>= b * 8;
+                    bit_pos &= 7;
+                }
+                container |= mask_low_bits_u64(u64::from(seq.offset_base), of_b) << bit_pos;
+                bit_pos += of_b;
+            }
+
+            out_ptr.cast::<u64>().write_unaligned(container.to_le());
+            let b = ((bit_pos >> 3) & 7) as usize;
+            out_ptr = out_ptr.add(b);
+            container >>= b * 8;
+            bit_pos &= 7;
+        }
+
+        SeqEncodeOutcome {
+            written: out_ptr.offset_from(out_base) as usize,
+            container,
+            bit_pos,
+            ll_state,
+            of_state,
+            ml_state,
+            remaining,
+            invalid: invalid != 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,5 +2059,46 @@ mod tests {
         let ok = table.rebuild::<()>(3, 9, 16, |_| Ok(3)).unwrap();
         assert!(!ok);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn huf_fast_tables_validate_bounds_and_build_x2() {
+        assert!(HufFastSingleTable::from_vec(vec![]).is_none());
+        let mut bad = vec![HufSingleEntry { symbol: 0, bits: 1 }; HUF_FAST_TABLE_LEN];
+        bad[1024].bits = 12;
+        assert!(HufFastSingleTable::from_vec(bad).is_none());
+
+        let mut single = vec![
+            HufSingleEntry {
+                symbol: b'a',
+                bits: 1
+            };
+            HUF_FAST_TABLE_LEN
+        ];
+        for e in single.iter_mut().skip(1024) {
+            *e = HufSingleEntry {
+                symbol: b'b',
+                bits: 1,
+            };
+        }
+        let fast_single = HufFastSingleTable::from_vec(single).unwrap();
+        let fast_double = HufFastDoubleTable::from_single(&fast_single);
+        assert_eq!(fast_double.as_slice().len(), HUF_FAST_TABLE_LEN);
+        assert_eq!(fast_double.as_slice()[0].seq, u16::from_le_bytes(*b"aa"));
+        assert_eq!(fast_double.as_slice()[0].bits, 2);
+        assert_eq!(fast_double.as_slice()[0].emitted, 2);
+        assert_eq!(fast_double.as_slice()[512].seq, u16::from_le_bytes(*b"ab"));
+    }
+
+    #[test]
+    fn huf_compress_1x_fast_detects_missing_symbol() {
+        let mut codes = [HufCode::default(); 256];
+        codes[b'a' as usize] = HufCode { value: 0, bits: 1 };
+        let src = b"aaaaabbbbb";
+        let mut dst = [0u8; 64];
+        assert_eq!(
+            huf_compress_1x_fast(&codes, src, &mut dst),
+            HufCompressStep::MissingSymbol
+        );
     }
 }
