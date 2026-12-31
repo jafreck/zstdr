@@ -2,11 +2,14 @@
 name = "zstdr-legacy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/zstdr-legacy"
 readme.workspace = true
-description = "Native Rust decoders for legacy Zstandard frames"
+keywords.workspace = true
+categories.workspace = true
+description = "Native Rust decoders for legacy Zstandard (v0.5-v0.7) frames"
 publish = ["crates-io"]
 
 [lib]
@@ -14,3 +17,6 @@ name = "zstd_legacy"
 
 [dependencies]
 zstd-core = { package = "zstdr-core", version = "0.1.0", path = "../zstd-core" }
+
+[package.metadata.docs.rs]
+all-features = true

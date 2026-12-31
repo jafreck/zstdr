@@ -1,27 +1,29 @@
 # Architecture guide
 
-**Date:** 2026-12-05 (UTC) · **Migration version:** `0.1.0` (Zstandard reference `1.5.7`)
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.1.0`
 
-The workspace implements Zstandard in safe, native Rust. The codec owns frame state; the caller owns I/O. The `zstd` executable uses the same codec as library consumers and adds file, pipe, and process policy.
+The workspace implements Zstandard in native Rust with zero FFI and zero external runtime dependencies. The codec owns frame state; the caller owns I/O. The `zstd` executable uses the same codec as library consumers and adds file, pipe, and process policy. All five main crates unconditionally enforce `#![forbid(unsafe_code)]`; optional pointer and NEON/SSE2 SIMD hot-path kernels are quarantined in the minimal `zstd-accel` leaf crate (disable with `--no-default-features` for zero `unsafe` across the entire dependency graph).
 
 ## Workspace boundaries
 
 ```mermaid
 graph TD
-    CLI["zstd: CLI and I/O"] --> Codec["zstd-codec: modern frames and public contexts"]
-    CLI --> Train["zstd-train: dictionary construction"]
-    CLI --> Core["zstd-core: shared contracts and scalar primitives"]
+    CLI["zstd (zstdr): CLI and I/O"] --> Codec["zstd-codec (zstdr-codec): modern frames and public contexts"]
+    CLI --> Train["zstd-train (zstdr-train): dictionary construction"]
+    CLI --> Core["zstd-core (zstdr-core): shared contracts and scalar primitives"]
     Train --> Codec
     Train --> Core
     Codec --> Core
-    Codec --> Legacy["zstd-legacy: historical readers"]
+    Codec --> Legacy["zstd-legacy (zstdr-legacy): historical readers"]
+    Codec -. "optional (unsafe-accel)" .-> Accel["zstd-accel (zstdr-accel): quarantined SIMD/pointer kernels"]
     Legacy --> Core
 ```
 
-Arrows point to dependencies. The library crate names in Rust use underscores.
+Arrows point to dependencies. Registry package names are `zstdr` and `zstdr-*`; Rust library crate names use `zstd` and `zstd_*`.
 
 | Member | Where to look |
 | --- | --- |
+| [`zstd-accel`](../crates/zstd-accel/src/lib.rs) | Optional zero-dependency leaf crate quarantining audited pointer and NEON/SSE2 SIMD hot-path kernels for match finding and sequence execution. Omitted when `--no-default-features` is set. |
 | [`zstd-core`](../crates/zstd-core/src/lib.rs) | Wire types, typed errors, checked byte and bit cursors, histograms, scalar FSE, Huffman, XXH32/XXH64, and a bounded work pool. Encoding and decoding share entropy table descriptions. |
 | [`zstd-codec`](../crates/zstd-codec/src/lib.rs) | `encode` owns parameter resolution, match finding, block selection, and encoder jobs. `decode` owns frame dispatch, window and history management, and block reconstruction. `dictionary` prepares reusable immutable state. `compat` adapts the current codec to ZBUFF calling conventions. |
 | [`zstd-legacy`](../crates/zstd-legacy/src/lib.rs) | Identifies v0.5, v0.6, and v0.7 by magic and dispatches to version-specific sizing and decoding. These readers do not use the modern block decoder. |

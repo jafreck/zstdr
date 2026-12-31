@@ -1,8 +1,7 @@
 use super::MAX_COMPRESSION_LEVEL;
 use crate::wire::FrameFormat;
 use crate::{
-    CompressionParameters, FrameParameters, ParameterSwitch, Parameters, Result, Strategy,
-    DEFAULT_COMPRESSION_LEVEL,
+    CompressionParameters, FrameParameters, ParameterSwitch, Strategy, DEFAULT_COMPRESSION_LEVEL,
 };
 
 const DEDICATED_DICT_BUCKET_LOG: u32 = 2;
@@ -282,41 +281,6 @@ impl Default for EncoderOptions {
             sequence_producer_fallback: false,
         }
     }
-}
-
-/// Selects concrete search settings and default frame flags; `None` is unknown size.
-#[allow(
-    dead_code,
-    reason = "Private migration scaffold; the live implementation is in encode.rs"
-)]
-pub fn parameters_for_level(
-    _level: i32,
-    _source_size: Option<u64>,
-    _dictionary_size: usize,
-) -> Parameters {
-    todo!()
-}
-
-/// Rejects invalid concrete settings rather than clamping them.
-#[allow(
-    dead_code,
-    reason = "Private migration scaffold; the live implementation is in encode.rs"
-)]
-pub fn validate_parameters(_parameters: CompressionParameters) -> Result<()> {
-    todo!()
-}
-
-/// Clamps first, then downsizes for the supplied source and dictionary sizes.
-#[allow(
-    dead_code,
-    reason = "Private migration scaffold; the live implementation is in encode.rs"
-)]
-pub fn adjust_parameters(
-    _parameters: CompressionParameters,
-    _source_size: Option<u64>,
-    _dictionary_size: usize,
-) -> CompressionParameters {
-    todo!()
 }
 
 #[cfg(test)]
