@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "zstdr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "zstdr-accel",
 ]
 
 [[package]]
 name = "zstdr-accel"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "zstdr-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "zstdr",
 ]

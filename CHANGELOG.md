@@ -9,7 +9,13 @@ Zstandard reference version (`zstdr::VERSION_STRING`, currently `1.5.7`).
 
 ## [Unreleased]
 
-> Target release: **0.2.0** (workspace consolidation and breaking crate layout change from `0.1.0`).
+## [0.2.1] - 2026-12-31
+
+### Performance
+- **Zero-`memmove` circular decode ring buffer (`zstdr`):** Replaced the per-256 KiB `copy_within` window compaction in `retain_stream_history()` with a safe 3-way `split_at_mut` circular wrap, eliminating ~320 MiB of redundant `memmove` traffic on 20 MiB streaming frames (~20% faster streaming decompression with bit-for-bit C `zstd 1.5.7` parity).
+- **Eliminate per-block and per-job staging buffer zero-filling (`zstdr`):** Avoid zero-filling `output_buffer` on every fallback streaming block in `compress_stream_generic()` and reuse pooled `encoder.output_buffer` across MT worker jobs.
+
+## [0.2.0] - 2026-12-30
 
 ### Breaking Changes
 - **Consolidated 6 crates into 3 crates (`0.2.0`):**
@@ -41,5 +47,7 @@ Initial release tracking upstream **Zstandard `1.5.7`**.
 - Comprehensive C `zstd 1.5.7` differential parity and benchmark suite (`tools/parity/`), achieving bit-for-bit identical output across all positive levels `1..=22`, negative fast levels, multithreaded, LDM, and dictionary workloads, at ~83–92% of C `zstd` throughput across levels `-5..=12`.
 - Automated crates.io Trusted Publishing and GitHub Release workflow.
 
-[Unreleased]: https://github.com/jafreck/zstdr/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jafreck/zstdr/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jafreck/zstdr/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/jafreck/zstdr/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jafreck/zstdr/releases/tag/v0.1.0

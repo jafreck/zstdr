@@ -1,6 +1,6 @@
 # API reference
 
-**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.0`
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.1`
 
 Use `zstdr` for frames, dictionary training (`zstdr::train`), and historical decoding (`zstdr::legacy`). Public module and method inventories are available through `cargo doc --workspace --no-deps`; this guide covers the main integration contracts.
 

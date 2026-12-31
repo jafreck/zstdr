@@ -1,6 +1,6 @@
 # Architecture guide
 
-**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.0`
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.1`
 
 The workspace implements Zstandard in native Rust with zero FFI and zero external runtime dependencies. The codec owns frame state; the caller owns I/O. The `zstd` executable in `zstdr-cli` uses the same `zstdr` library as library consumers and adds file, pipe, and process policy. Both main crates (`zstdr` and `zstdr-cli`) unconditionally enforce `#![forbid(unsafe_code)]`; optional pointer and NEON/SSE2 SIMD hot-path kernels are quarantined in the minimal `zstdr-accel` leaf crate (disable with `--no-default-features` for zero `unsafe` across the entire dependency graph).
 
