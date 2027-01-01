@@ -427,7 +427,7 @@ fn reset_compressed_block_state(state: &mut CompressedBlockState) {
 
 /// Contiguous history buffer with O(1) prefix trimming (avoids per-block
 /// `Vec::drain` memmoves while keeping live bytes contiguous for matchers).
-#[derive(Clone, Debug, Default, Eq)]
+#[derive(Debug, Default, Eq)]
 struct WindowBuf {
     data: Vec<u8>,
     start: usize,
@@ -459,11 +459,9 @@ impl WindowBuf {
 
     fn append(&mut self, input: &[u8]) -> Result<()> {
         let live = self.data.len() - self.start;
-        if self.start != 0 && self.data.len() + input.len() > self.data.capacity() {
-            if live == 0 {
-                self.data.clear();
-                self.start = 0;
-            } else if self.start >= (live / 2).max(128 * 1024) {
+        if self.start != 0 && self.data.capacity() - self.data.len() < input.len() {
+            debug_assert!(live > 0);
+            if self.start >= (live / 2).max(128 * 1024) {
                 self.data.copy_within(self.start.., 0);
                 self.data.truncate(live);
                 self.start = 0;
@@ -7383,6 +7381,86 @@ mod compression_internal_tests {
         assert_eq!(window.update(b"new", false, None), Ok(false));
         assert_eq!(window.dictionary_limit, rebased_end);
         assert_eq!(window.external_dictionary, b"prefixnext");
+    }
+
+    #[test]
+    fn window_buf_trims_compacts_lazily_and_resets_when_empty() {
+        let mut buf = WindowBuf::default();
+        let chunk = vec![0x42u8; 64 * 1024];
+        for i in 0..8u8 {
+            let block = vec![i; 64 * 1024];
+            buf.append(&block).unwrap();
+            buf.retain_suffix(128 * 1024);
+            assert_eq!(buf.len(), ((i as usize + 1) * 64 * 1024).min(128 * 1024));
+        }
+        // Latest 128 KiB must equal blocks 6 and 7 exactly.
+        assert!(buf[..64 * 1024].iter().all(|&b| b == 6));
+        assert!(buf[64 * 1024..].iter().all(|&b| b == 7));
+        // Capacity stays bounded rather than growing unboundedly across trims.
+        let cap_before = buf.capacity();
+        for _ in 0..16 {
+            buf.append(&chunk).unwrap();
+            buf.retain_suffix(128 * 1024);
+        }
+        assert!(buf.capacity() <= cap_before * 2);
+
+        // Retaining 0 bytes resets start and len immediately.
+        buf.retain_suffix(0);
+        assert!(buf.is_empty());
+        assert_eq!(buf.start, 0);
+        assert_eq!(buf.data.len(), 0);
+    }
+
+    #[test]
+    fn all_literals_fast_path_preserves_dst_too_small_and_block_transitions() {
+        // Build an incompressible block of 4096 bytes.
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut incomp = vec![0u8; 4096];
+        for b in &mut incomp {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        let mut encoder = Encoder::new(EncoderOptions::default()).unwrap();
+        let mut dst = vec![0u8; compress_bound(incomp.len()).unwrap()];
+        let n = encoder.compress(&incomp, &mut dst).unwrap();
+        let mut restored = vec![0u8; incomp.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], incomp.as_slice());
+
+        // Destination smaller than raw block must still fail with DestinationTooSmall.
+        let mut short_dst = vec![0u8; incomp.len() - 1];
+        assert_eq!(
+            encoder.compress(&incomp, &mut short_dst),
+            Err(CodecError::DestinationTooSmall)
+        );
+
+        // Incompressible -> RLE -> compressible transitions across multiple blocks in one frame.
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&incomp);
+        multi.resize(multi.len() + 128 * 1024, 0x77);
+        let pattern = b"compressible repeated phrase for transitions 0123456789 ";
+        while multi.len() < 3 * 128 * 1024 {
+            multi.extend_from_slice(pattern);
+        }
+        let mut dst = vec![0u8; compress_bound(multi.len()).unwrap()];
+        let n = encoder.compress(&multi, &mut dst).unwrap();
+        let mut restored = vec![0u8; multi.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], multi.as_slice());
+
+        // Literal compression disabled on a 0-sequence block still round-trips.
+        let opts = EncoderOptions {
+            literal_compression: ParameterSwitch::Disable,
+            ..EncoderOptions::default()
+        };
+        let mut enc_nolit = Encoder::new(opts).unwrap();
+        let mut dst = vec![0u8; compress_bound(incomp.len()).unwrap()];
+        let n = enc_nolit.compress(&incomp, &mut dst).unwrap();
+        let mut restored = vec![0u8; incomp.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], incomp.as_slice());
     }
 }
 

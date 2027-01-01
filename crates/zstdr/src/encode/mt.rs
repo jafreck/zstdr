@@ -1110,15 +1110,20 @@ impl MtContext {
             let point = self.sync_point(src);
             if self.input.is_empty()
                 && action == EndDirective::Continue
+                && !point.flush
                 && point.to_load < self.target_section_size
             {
+                const SPECULATIVE_PRE_RESERVE_CAP: usize = 4 * 1024 * 1024;
+                let in_flight: u64 = self.jobs.iter().map(|slot| slot.source_size as u64).sum();
+                let ingested = self.consumed.saturating_add(in_flight);
                 let target = self
                     .frame_content_size
                     .filter(|&size| size != u64::MAX)
-                    .and_then(|size| usize::try_from(size.saturating_sub(self.consumed)).ok())
-                    .map_or(self.target_section_size, |rem| {
-                        rem.min(self.target_section_size)
-                    });
+                    .and_then(|size| usize::try_from(size.saturating_sub(ingested)).ok())
+                    .map_or(
+                        self.target_section_size.min(SPECULATIVE_PRE_RESERVE_CAP),
+                        |rem| rem.min(self.target_section_size),
+                    );
                 self.input.try_reserve(target.max(point.to_load))?;
             } else {
                 self.input.try_reserve(point.to_load)?;
@@ -2294,5 +2299,60 @@ mod tests {
 
         assert_eq!(context.to_flush_now(), 1);
         assert_eq!(context.memory_usage().unwrap() + input_bytes, running);
+    }
+
+    #[test]
+    fn input_pre_reservation_respects_in_flight_pledged_size_and_unpledged_cap() {
+        let (_pool, mut context) = pool_and_context();
+        let encoder =
+            Arc::new(|job: Job, publish: &mut Publish<'_>| publish(job.source.len(), &[1]));
+        let (mut options, parameters) = settings();
+        options.workers.job_size = Some(16 * 1024 * 1024);
+
+        // Unpledged stream caps speculative pre-reservation at 4 MiB rather than 16 MiB.
+        context
+            .init_stream(options, parameters, None, None, encoder, None)
+            .unwrap();
+        let step = context.compress_stream(b"hello", &mut [], EndDirective::Continue);
+        assert!(step.status.is_ok());
+        assert!(
+            context.input.capacity() <= 4 * 1024 * 1024,
+            "unpledged pre-reserve exceeded cap: {}",
+            context.input.capacity()
+        );
+
+        // Pledged stream accounts for in-flight jobs when sizing subsequent input buffers.
+        let (pool2, mut ctx2) = pool_and_context();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let blocking = Arc::new(move |job: Job, publish: &mut Publish<'_>| {
+            if job.id == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            publish(job.source.len(), &[1])
+        });
+        options.workers.job_size = Some(512 * 1024);
+        ctx2.init_stream(
+            options,
+            parameters,
+            None,
+            Some(512 * 1024 + 4096),
+            blocking,
+            None,
+        )
+        .unwrap();
+        let first = vec![b'a'; 512 * 1024];
+        let step0 = ctx2.compress_stream(&first, &mut [], EndDirective::Continue);
+        assert_eq!(step0.consumed, first.len());
+        // Job 0 (512 KiB) is still in flight; only 4096 pledged bytes remain.
+        let step1 = ctx2.compress_stream(b"tail", &mut [], EndDirective::Continue);
+        assert_eq!(step1.consumed, 4);
+        assert!(
+            ctx2.input.capacity() < 512 * 1024,
+            "expected remaining pledged reservation (~4 KiB), got {}",
+            ctx2.input.capacity()
+        );
+        release.send(()).unwrap();
+        pool2.join().unwrap();
     }
 }

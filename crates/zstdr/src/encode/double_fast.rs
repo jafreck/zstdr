@@ -1063,4 +1063,127 @@ mod tests {
             assert_eq!(reps, [8, 1, 8]);
         }
     }
+
+    #[cfg(feature = "unsafe-accel")]
+    #[test]
+    fn ext_dict_accel_matches_safe_reference_across_mls_and_regimes() {
+        fn check_mls<const MLS: u32>(dict: &[u8], input: &[u8], init_reps: Repcodes) {
+            let mut safe_state = match_state();
+            safe_state.parameters.min_match = MLS;
+            safe_state.window.update(dict, true, None).unwrap();
+            let end = safe_state.window.next_index as u32;
+            fill_double_hash_table(
+                &mut safe_state,
+                end,
+                DictionaryTableLoad::Full,
+                TableFillPurpose::Context,
+            )
+            .unwrap();
+            safe_state.window.update(input, false, None).unwrap();
+
+            let mut accel_state = match_state();
+            accel_state.parameters.min_match = MLS;
+            accel_state.window.update(dict, true, None).unwrap();
+            fill_double_hash_table(
+                &mut accel_state,
+                end,
+                DictionaryTableLoad::Full,
+                TableFillPurpose::Context,
+            )
+            .unwrap();
+            accel_state.window.update(input, false, None).unwrap();
+
+            let source_end = safe_state.window.next_index as u32;
+            let source_start = source_end - input.len() as u32;
+            let source = source_start..source_end;
+
+            // Safe reference path.
+            let mut safe_store = sequence_store();
+            let mut safe_reps = init_reps;
+            let low =
+                safe_state.get_lowest_match_index(source.end, safe_state.parameters.window_log);
+            let boundary = safe_state.window.dictionary_limit.max(low);
+            let segment =
+                Segment::ending_at(&safe_state.window.external_dictionary, u64::from(boundary))
+                    .unwrap()
+                    .from(low as usize);
+            let prefix = Segment::for_block(&safe_state.window, &source)
+                .unwrap()
+                .from(boundary as usize);
+            let tables = Tables {
+                long: &mut safe_state.hash_table,
+                short: &mut safe_state.chain_table,
+                parameters: safe_state.parameters,
+            };
+            let safe_trailing = compress_with_dictionary::<MLS>(
+                &mut safe_store,
+                &mut safe_reps,
+                tables,
+                prefix,
+                DictionarySearch::External(segment),
+                source.start as usize,
+            )
+            .unwrap();
+
+            // Accel path via compress_block_double_fast_ext_dict_generic.
+            let mut accel_store = sequence_store();
+            let mut accel_reps = init_reps;
+            let accel_trailing = compress_block_double_fast_ext_dict_generic::<MLS>(
+                &mut accel_state,
+                &mut accel_store,
+                &mut accel_reps,
+                source,
+            )
+            .unwrap();
+
+            assert_eq!(accel_trailing, safe_trailing, "MLS={MLS} trailing mismatch");
+            assert_eq!(accel_reps, safe_reps, "MLS={MLS} reps mismatch");
+            assert_eq!(
+                accel_store.long_length, safe_store.long_length,
+                "MLS={MLS} long_length mismatch"
+            );
+            assert_eq!(
+                accel_store.literals, safe_store.literals,
+                "MLS={MLS} literals mismatch"
+            );
+            assert_eq!(
+                accel_store.sequences.len(),
+                safe_store.sequences.len(),
+                "MLS={MLS} seq count mismatch"
+            );
+            for (a, s) in accel_store.sequences.iter().zip(&safe_store.sequences) {
+                assert_eq!(
+                    (a.offset_base, a.literal_length, a.match_length_base),
+                    (s.offset_base, s.literal_length, s.match_length_base),
+                    "MLS={MLS} seq mismatch"
+                );
+            }
+            assert_eq!(accel_state.hash_table, safe_state.hash_table);
+            assert_eq!(accel_state.chain_table, safe_state.chain_table);
+        }
+
+        // 1) Cross-segment dict->prefix matches, repeats, and backward catch-up.
+        let dict = b"01234567abcdefghXYZ!abcdefghijklmnoPQRSTUVWX98765432";
+        let input = b"ZabcdefghijklmnoPQRSTUVWXabcdefghabcdefgh!1234567890123456789";
+
+        // 2) Incompressible data.
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut incomp = vec![0u8; 4096];
+        for b in &mut incomp {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s >> 56) as u8;
+        }
+
+        for (d, i, reps) in [
+            (&dict[..], &input[..], [1, 4, 8]),
+            (&dict[..], &input[..], [12, 20, 8]),
+            (&dict[..], &incomp[..], [1, 4, 8]),
+            (&dict[..], &b"short"[..], [1, 4, 8]),
+        ] {
+            check_mls::<4>(d, i, reps);
+            check_mls::<5>(d, i, reps);
+            check_mls::<6>(d, i, reps);
+            check_mls::<7>(d, i, reps);
+        }
+    }
 }

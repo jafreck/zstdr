@@ -326,6 +326,7 @@ impl Xxh64 {
         lanes[3] = Self::round(lanes[3], u64::from_le_bytes(*w3));
     }
 
+    // Kept out-of-line so the 4 accumulator lanes stay in dedicated registers across the stripe loop.
     #[inline(never)]
     fn accumulate_stripes(lanes: &mut [u64; 4], stripes: &[[u8; 32]]) {
         let [mut v0, mut v1, mut v2, mut v3] = *lanes;

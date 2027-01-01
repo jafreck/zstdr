@@ -857,18 +857,29 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
     sequences: &mut Vec<RawSeq>,
     literals: &mut Vec<u8>,
 ) -> (usize, RawLongLength) {
-    let prefix_end = prefix_start + bytes.len();
-    let block_len = prefix_end - block_start;
-    assert!(prefix_start <= block_start && block_start <= prefix_end);
+    let prefix_end = prefix_start
+        .checked_add(bytes.len())
+        .expect("prefix_end overflow");
+    let block_len = prefix_end
+        .checked_sub(block_start)
+        .expect("block_start exceeds prefix_end");
+    assert!(prefix_start <= block_start && prefix_end <= u32::MAX as usize);
+    let history_start = lowest.max(prefix_start);
+    assert!(history_start <= block_start);
     assert!(block_len <= MAX_BLOCK_SIZE);
-    assert!((1..=32).contains(&hlog) && hash_table.len() >= (1usize << hlog));
-    assert!((1..=32).contains(&clog) && chain_table.len() >= (1usize << clog));
+    assert!((1..=30).contains(&hlog) && hlog < usize::BITS && hash_table.len() >= (1usize << hlog));
+    assert!(
+        (1..=30).contains(&clog) && clog < usize::BITS && chain_table.len() >= (1usize << clog)
+    );
     let seq_start = sequences.len();
     let lit_start = literals.len();
     assert!(sequences.capacity() - seq_start >= block_len / 4);
     assert!(literals.capacity() - lit_start >= block_len + 16);
 
-    let history_start = lowest.max(prefix_start);
+    if bytes.len() <= HASH_READ_SIZE || block_start - prefix_start >= bytes.len() - HASH_READ_SIZE {
+        return (block_len, RawLongLength::None);
+    }
+
     const STEP_INCREMENT: usize = 1 << SEARCH_STRENGTH;
 
     let base = bytes.as_ptr();
@@ -877,17 +888,18 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
     let mut long_length = RawLongLength::None;
 
     // SAFETY:
-    // - `prefix_start <= history_start`, `prefix_start <= block_start <= prefix_end`, and
-    //   `ip_ptr < limit_ptr = end_ptr - 8`, `next_ptr <= limit_ptr`, so all 4- and 8-byte
-    //   reads at `ip_ptr`, `next_ptr`, `m_ptr`, and literal wildcopies at `anchor_ptr..pos_ptr`
-    //   (where `pos_ptr <= limit_ptr = end_ptr - 8`) stay strictly within `bytes`.
+    // - `prefix_start <= history_start <= block_start < prefix_end - HASH_READ_SIZE` and
+    //   `prefix_end <= u32::MAX`, so `u32` window indices do not wrap and `ip_idx >= hist_u32`.
+    // - `ip_ptr < limit_ptr = end_ptr - 8` and `next_ptr <= limit_ptr` (checked before stepping),
+    //   so all 4- and 8-byte reads at `ip_ptr`, `next_ptr`, `m_ptr`, and literal wildcopies at
+    //   `anchor_ptr..pos_ptr` stay strictly within `bytes`.
     // - `hash_table.len() >= 1 << hlog` and `chain_table.len() >= 1 << clog` were asserted above.
     // - Each sequence consumes >= 4 input bytes, so at most `block_len / 4` sequences and
     //   `block_len` literal bytes (+ up to 7 bytes wildcopy slack, < 16) are written into the
     //   pre-reserved spare capacity of `sequences` and `literals`.
     let trailing = unsafe {
         let end_ptr = base.add(bytes.len());
-        let limit_ptr = base.add(bytes.len().saturating_sub(HASH_READ_SIZE));
+        let limit_ptr = base.add(bytes.len() - HASH_READ_SIZE);
         let hist_ptr = base.add(history_start - prefix_start);
         let mut anchor_ptr = base.add(block_start - prefix_start);
         let mut ip_ptr = anchor_ptr.add(usize::from(block_start == lowest));
@@ -905,7 +917,7 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
 
         'search: while ip_ptr < limit_ptr {
             let mut step = 1usize;
-            let mut next_step_ptr = ip_ptr.add(STEP_INCREMENT);
+            let mut next_step_off = (ip_ptr.offset_from(base) as usize) + STEP_INCREMENT;
             let mut next_ptr = ip_ptr.add(step);
             let mut cur64 = read_u64_le(ip_ptr);
             let mut long_hash = hash_u64::<8>(cur64, hlog);
@@ -974,15 +986,15 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
                             (sm_ptr, ip_ptr, slen)
                         }
                     } else {
-                        if next_ptr >= next_step_ptr {
+                        if (next_ptr.offset_from(base) as usize) >= next_step_off {
                             step += 1;
-                            next_step_ptr = next_step_ptr.add(STEP_INCREMENT);
+                            next_step_off += STEP_INCREMENT;
+                        }
+                        if (limit_ptr.offset_from(next_ptr) as usize) < step {
+                            break 'search;
                         }
                         ip_ptr = next_ptr;
                         next_ptr = next_ptr.add(step);
-                        if next_ptr > limit_ptr {
-                            break 'search;
-                        }
                         cur64 = next64;
                         long_hash = next_hash;
                         long_index = next_index;
@@ -1082,6 +1094,71 @@ pub fn compress_block_double_fast_no_dict<const MLS: u32>(
     (trailing, long_length)
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn probe_ext_dict<const WIDTH: usize>(
+    idx: usize,
+    dict_start: usize,
+    prefix_start: usize,
+    ip_idx: usize,
+    base: *const u8,
+    dict_base: *const u8,
+    pos_ptr: *const u8,
+    cur_word: u64,
+) -> Option<(*const u8, *const u8, usize, bool, usize)> {
+    if idx <= dict_start {
+        return None;
+    }
+    let (m_ptr, is_dict) = if idx >= prefix_start {
+        if idx >= ip_idx {
+            return None;
+        }
+        (base.add(idx - prefix_start), false)
+    } else {
+        if prefix_start - idx < WIDTH {
+            return None;
+        }
+        (dict_base.add(idx - dict_start), true)
+    };
+    let eq = if WIDTH == 8 {
+        read_u64_le(m_ptr) == cur_word
+    } else {
+        read_u32_le(m_ptr) == cur_word as u32
+    };
+    eq.then_some((m_ptr, pos_ptr, WIDTH, is_dict, ip_idx - idx))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_rep_ext_dict(
+    rep: usize,
+    avail: usize,
+    dict_len: usize,
+    pos_ptr: *const u8,
+    word32: u32,
+    base: *const u8,
+    end_ptr: *const u8,
+    dict_end_ptr: *const u8,
+) -> Option<usize> {
+    if rep != 0 && rep <= avail {
+        let pr = pos_ptr.sub(rep);
+        if word32 == read_u32_le(pr) {
+            return Some(4 + count_ptr(pos_ptr.add(4), pr.add(4), end_ptr));
+        }
+    } else if rep > avail {
+        let need = rep - avail;
+        if need >= 4 && need <= dict_len {
+            let pr = dict_end_ptr.sub(need);
+            if word32 == read_u32_le(pr) {
+                return Some(
+                    4 + count_2segments_ptr(pos_ptr.add(4), pr.add(4), end_ptr, dict_end_ptr, base),
+                );
+            }
+        }
+    }
+    None
+}
+
 /// Unchecked pointer-based double-hash (`Strategy::DoubleFast`) external-dictionary
 /// block match finder (used during wrapped buffered streaming and external-dict blocks).
 #[inline(never)]
@@ -1100,17 +1177,28 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
     sequences: &mut Vec<RawSeq>,
     literals: &mut Vec<u8>,
 ) -> (usize, RawLongLength) {
-    let prefix_end = prefix_start + prefix.len();
-    let block_len = prefix_end - block_start;
-    assert!(prefix_start <= block_start && block_start <= prefix_end);
-    assert_eq!(dict_start + dict.len(), prefix_start);
+    let prefix_end = prefix_start
+        .checked_add(prefix.len())
+        .expect("prefix_end overflow");
+    let block_len = prefix_end
+        .checked_sub(block_start)
+        .expect("block_start exceeds prefix_end");
+    assert!(prefix_start <= block_start && prefix_end <= u32::MAX as usize);
+    assert_eq!(dict_start.checked_add(dict.len()), Some(prefix_start));
     assert!(block_len <= MAX_BLOCK_SIZE);
-    assert!((1..=32).contains(&hlog) && hash_table.len() >= (1usize << hlog));
-    assert!((1..=32).contains(&clog) && chain_table.len() >= (1usize << clog));
+    assert!((1..=30).contains(&hlog) && hlog < usize::BITS && hash_table.len() >= (1usize << hlog));
+    assert!(
+        (1..=30).contains(&clog) && clog < usize::BITS && chain_table.len() >= (1usize << clog)
+    );
     let seq_start = sequences.len();
     let lit_start = literals.len();
     assert!(sequences.capacity() - seq_start >= block_len / 4);
     assert!(literals.capacity() - lit_start >= block_len + 16);
+
+    if prefix.len() <= HASH_READ_SIZE || block_start - prefix_start >= prefix.len() - HASH_READ_SIZE
+    {
+        return (block_len, RawLongLength::None);
+    }
 
     let base = prefix.as_ptr();
     let dict_base = dict.as_ptr();
@@ -1120,16 +1208,20 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
     let mut long_length = RawLongLength::None;
 
     // SAFETY:
-    // - `dict_start + dict_len == prefix_start <= block_start <= prefix_end`.
+    // - `dict_start + dict_len == prefix_start <= block_start < prefix_end - HASH_READ_SIZE`
+    //   and `prefix_end <= u32::MAX`, so all `u32` indices stay in range and `anchor_ptr.add(1)`
+    //   is strictly within `prefix`.
     // - `ip_ptr < limit_ptr = end_ptr - 8`, so 8-byte reads at `ip_ptr` and `ip_ptr + 1`
-    //   and 4-byte reads at `ip_ptr + 1` stay within `prefix`.
-    // - Prefix matches check `prefix_start <= idx < ip_idx <= prefix_end - 8`;
-    //   dictionary matches check `dict_start < idx < prefix_start` and `dict_end - idx >= width`
-    //   (and repeats check `4 <= need <= dict_len`).
+    //   and 4-byte reads at `ip_ptr + 1` stay within `prefix`; miss steps check
+    //   `limit_ptr - ip_ptr > step` before calling `ip_ptr.add(step)`.
+    // - `probe_ext_dict` checks `prefix_start <= idx < ip_idx <= prefix_end - 8` for prefix hits
+    //   and `dict_start < idx < prefix_start` with `prefix_start - idx >= WIDTH` for dict hits;
+    //   `match_rep_ext_dict` checks `1 <= rep <= avail` for prefix repeats and `4 <= need <= dict_len`
+    //   for dict repeats.
     // - Sequence/literal spare capacities were asserted above.
     let trailing = unsafe {
         let end_ptr = base.add(prefix.len());
-        let limit_ptr = base.add(prefix.len().saturating_sub(HASH_READ_SIZE));
+        let limit_ptr = base.add(prefix.len() - HASH_READ_SIZE);
         let dict_end_ptr = dict_base.add(dict_len);
         let mut anchor_ptr = base.add(block_start - prefix_start);
         let mut ip_ptr = anchor_ptr.add(usize::from(block_start == prefix_start && dict_len == 0));
@@ -1154,106 +1246,44 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
             *long_ptr.add(long_hash) = ip_idx as u32;
             *short_ptr.add(short_hash) = ip_idx as u32;
 
-            // Check repeat offset 1 at `ip + 1`.
             let p1_ptr = ip_ptr.add(1);
-            let p1_avail = ip_off + 1;
-            let rep1_hit = if rep1 != 0 && rep1 <= p1_avail {
-                let pr = p1_ptr.sub(rep1);
-                if (cur64 >> 8) as u32 == read_u32_le(pr) {
-                    Some(4 + count_ptr(p1_ptr.add(4), pr.add(4), end_ptr))
-                } else {
-                    None
-                }
-            } else if rep1 > p1_avail {
-                let need = rep1 - p1_avail;
-                if need >= 4 && need <= dict_len {
-                    let pr = dict_end_ptr.sub(need);
-                    if (cur64 >> 8) as u32 == read_u32_le(pr) {
-                        Some(
-                            4 + count_2segments_ptr(
-                                p1_ptr.add(4),
-                                pr.add(4),
-                                end_ptr,
-                                dict_end_ptr,
-                                base,
-                            ),
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let rep1_hit = match_rep_ext_dict(
+                rep1,
+                ip_off + 1,
+                dict_len,
+                p1_ptr,
+                (cur64 >> 8) as u32,
+                base,
+                end_ptr,
+                dict_end_ptr,
+            );
 
             let (position_ptr, length, offbase) = if let Some(len) = rep1_hit {
                 (p1_ptr, len, REPCODE1_TO_OFFBASE)
             } else {
-                // Probe long_index at ip_ptr (width 8).
-                let long_cand = if long_index > dict_start {
-                    if long_index >= prefix_start {
-                        if long_index < ip_idx {
-                            let m_ptr = base.add(long_index - prefix_start);
-                            if read_u64_le(m_ptr) == cur64 {
-                                Some((m_ptr, ip_ptr, 8usize, false, ip_idx - long_index))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        let rem = prefix_start - long_index;
-                        if rem >= 8 {
-                            let m_ptr = dict_base.add(long_index - dict_start);
-                            if read_u64_le(m_ptr) == cur64 {
-                                Some((m_ptr, ip_ptr, 8usize, true, ip_idx - long_index))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
+                let long_cand = probe_ext_dict::<8>(
+                    long_index,
+                    dict_start,
+                    prefix_start,
+                    ip_idx,
+                    base,
+                    dict_base,
+                    ip_ptr,
+                    cur64,
+                );
+                let chosen = if long_cand.is_some() {
+                    long_cand
                 } else {
-                    None
-                };
-
-                let chosen = if let Some(c) = long_cand {
-                    Some(c)
-                } else {
-                    // Probe short_index at ip_ptr (width 4).
-                    let short_cand = if short_index > dict_start {
-                        if short_index >= prefix_start {
-                            if short_index < ip_idx {
-                                let m_ptr = base.add(short_index - prefix_start);
-                                if read_u32_le(m_ptr) == cur64 as u32 {
-                                    Some((m_ptr, ip_ptr, 4usize, false, ip_idx - short_index))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            let rem = prefix_start - short_index;
-                            if rem >= 4 {
-                                let m_ptr = dict_base.add(short_index - dict_start);
-                                if read_u32_le(m_ptr) == cur64 as u32 {
-                                    Some((m_ptr, ip_ptr, 4usize, true, ip_idx - short_index))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
+                    let short_cand = probe_ext_dict::<4>(
+                        short_index,
+                        dict_start,
+                        prefix_start,
+                        ip_idx,
+                        base,
+                        dict_base,
+                        ip_ptr,
+                        cur64,
+                    );
                     if let Some(sc) = short_cand {
                         let next_ptr = p1_ptr;
                         let next_idx = ip_idx + 1;
@@ -1261,40 +1291,16 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
                         let next_hash = hash_u64::<8>(next64, hlog);
                         let next_index = *long_ptr.add(next_hash) as usize;
                         *long_ptr.add(next_hash) = next_idx as u32;
-                        let next_cand = if next_index > dict_start {
-                            if next_index >= prefix_start {
-                                if next_index < next_idx {
-                                    let m_ptr = base.add(next_index - prefix_start);
-                                    if read_u64_le(m_ptr) == next64 {
-                                        Some((
-                                            m_ptr,
-                                            next_ptr,
-                                            8usize,
-                                            false,
-                                            next_idx - next_index,
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                let rem = prefix_start - next_index;
-                                if rem >= 8 {
-                                    let m_ptr = dict_base.add(next_index - dict_start);
-                                    if read_u64_le(m_ptr) == next64 {
-                                        Some((m_ptr, next_ptr, 8usize, true, next_idx - next_index))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
+                        let next_cand = probe_ext_dict::<8>(
+                            next_index,
+                            dict_start,
+                            prefix_start,
+                            next_idx,
+                            base,
+                            dict_base,
+                            next_ptr,
+                            next64,
+                        );
                         Some(next_cand.unwrap_or(sc))
                     } else {
                         None
@@ -1303,6 +1309,9 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
 
                 let Some((mut m_ptr, mut pos_ptr, width, is_dict, distance)) = chosen else {
                     let step = ((ip_ptr.offset_from(anchor_ptr) as usize) >> SEARCH_STRENGTH) + 1;
+                    if (limit_ptr.offset_from(ip_ptr) as usize) <= step {
+                        break;
+                    }
                     ip_ptr = ip_ptr.add(step);
                     continue;
                 };
@@ -1366,37 +1375,16 @@ pub fn compress_block_double_fast_ext_dict<const MLS: u32>(
 
                 while ip_ptr <= limit_ptr {
                     let avail = ip_ptr.offset_from(base) as usize;
-                    let rep2_hit = if rep2 != 0 && rep2 <= avail {
-                        let pr = ip_ptr.sub(rep2);
-                        if read_u32_le(ip_ptr) == read_u32_le(pr) {
-                            Some(4 + count_ptr(ip_ptr.add(4), pr.add(4), end_ptr))
-                        } else {
-                            None
-                        }
-                    } else if rep2 > avail {
-                        let need = rep2 - avail;
-                        if need >= 4 && need <= dict_len {
-                            let pr = dict_end_ptr.sub(need);
-                            if read_u32_le(ip_ptr) == read_u32_le(pr) {
-                                Some(
-                                    4 + count_2segments_ptr(
-                                        ip_ptr.add(4),
-                                        pr.add(4),
-                                        end_ptr,
-                                        dict_end_ptr,
-                                        base,
-                                    ),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let Some(len) = rep2_hit else {
+                    let Some(len) = match_rep_ext_dict(
+                        rep2,
+                        avail,
+                        dict_len,
+                        ip_ptr,
+                        read_u32_le(ip_ptr),
+                        base,
+                        end_ptr,
+                        dict_end_ptr,
+                    ) else {
                         break;
                     };
                     std::mem::swap(&mut rep1, &mut rep2);
@@ -1523,5 +1511,113 @@ mod tests {
         let ok = table.rebuild::<()>(3, 9, 16, |_| Ok(3)).unwrap();
         assert!(!ok);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn double_fast_handles_empty_short_and_incompressible_blocks() {
+        let mut htab = vec![0u32; 1 << 12];
+        let mut ctab = vec![0u32; 1 << 12];
+        let mut seqs = Vec::with_capacity(MAX_BLOCK_SIZE / 4);
+        let mut lits = Vec::with_capacity(MAX_BLOCK_SIZE + 16);
+
+        // Empty and short blocks must return early without out-of-bounds pointer arithmetic.
+        let mut offsets = [1, 4];
+        assert_eq!(
+            compress_block_double_fast_ext_dict::<5>(
+                &[],
+                0,
+                &[],
+                0,
+                0,
+                12,
+                12,
+                &mut htab,
+                &mut ctab,
+                &mut offsets,
+                &mut seqs,
+                &mut lits,
+            ),
+            (0, RawLongLength::None)
+        );
+        assert_eq!(
+            compress_block_double_fast_no_dict::<5>(
+                &[],
+                0,
+                0,
+                0,
+                12,
+                12,
+                &mut htab,
+                &mut ctab,
+                &mut offsets,
+                &mut seqs,
+                &mut lits,
+            ),
+            (0, RawLongLength::None)
+        );
+        assert_eq!(
+            compress_block_double_fast_ext_dict::<5>(
+                b"12345678",
+                16,
+                b"abcdefgh",
+                8,
+                16,
+                12,
+                12,
+                &mut htab,
+                &mut ctab,
+                &mut offsets,
+                &mut seqs,
+                &mut lits,
+            ),
+            (8, RawLongLength::None)
+        );
+
+        // Incompressible 128 KiB block exercises large step acceleration near end_ptr.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut incomp = vec![0u8; MAX_BLOCK_SIZE];
+        for b in &mut incomp {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        let dict = vec![0xAAu8; 64];
+        let mut offsets = [1, 4];
+        let (trailing, long_len) = compress_block_double_fast_ext_dict::<5>(
+            &incomp,
+            128,
+            &dict,
+            64,
+            128,
+            12,
+            12,
+            &mut htab,
+            &mut ctab,
+            &mut offsets,
+            &mut seqs,
+            &mut lits,
+        );
+        assert_eq!(long_len, RawLongLength::None);
+        assert!(trailing <= MAX_BLOCK_SIZE);
+
+        htab.fill(0);
+        ctab.fill(0);
+        seqs.clear();
+        lits.clear();
+        let mut offsets = [1, 4];
+        let (trailing_nd, long_len_nd) = compress_block_double_fast_no_dict::<5>(
+            &incomp,
+            128,
+            128,
+            128,
+            12,
+            12,
+            &mut htab,
+            &mut ctab,
+            &mut offsets,
+            &mut seqs,
+            &mut lits,
+        );
+        assert_eq!(long_len_nd, RawLongLength::None);
+        assert!(trailing_nd <= MAX_BLOCK_SIZE);
     }
 }
