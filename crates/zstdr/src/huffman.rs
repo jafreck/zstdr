@@ -713,7 +713,14 @@ impl DecodeTable {
         #[cfg(feature = "unsafe-accel")]
         if depth <= DECODER_FAST_TABLE_LOG {
             let single = zstdr_accel::HufFastSingleTable::from_weights(depth, &weights.weights)
-                .ok_or(CodecError::CorruptionDetected)?;
+                .map_err(|err| match err {
+                    zstdr_accel::HufFastTableError::InvalidWeights => {
+                        CodecError::CorruptionDetected
+                    }
+                    zstdr_accel::HufFastTableError::AllocationFailed => {
+                        CodecError::AllocationFailed
+                    }
+                })?;
             let double = if build_double {
                 Some(
                     zstdr_accel::HufFastDoubleTable::from_single(&single)

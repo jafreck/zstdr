@@ -369,7 +369,6 @@ pub fn run_fast_sequences_with_prefix(
     let src_base = src_payload.as_ptr();
     let lit_base = literals.as_ptr();
     let prefix_len = prefix.len();
-    let prefix_end = prefix.as_ptr().wrapping_add(prefix_len);
     let dst_len = dst.len();
     let dst_base = dst.as_mut_ptr();
 
@@ -407,6 +406,7 @@ pub fn run_fast_sequences_with_prefix(
         let mut src_ptr = src_base.add(state.ptr);
         let mut lit_ptr = lit_base.add(state.lit_pos);
         let lit_end = lit_base.add(lit_limit);
+        let prefix_end = prefix.as_ptr().add(prefix_len);
         let mut op = dst_base.add(state.position);
         let dst_wild_end = dst_base.add(dst_len - 16);
 
@@ -426,7 +426,7 @@ pub fn run_fast_sequences_with_prefix(
             let total_add = of_add + ml_add + ll_add;
 
             let offset = if of_add > 1 {
-                let ov = of_e.base + (win >> (64 - of_add)) as u32;
+                let ov = of_e.base.wrapping_add((win >> (64 - of_add)) as u32);
                 win <<= of_add;
                 r2 = r1;
                 r1 = r0;
@@ -445,7 +445,7 @@ pub fn run_fast_sequences_with_prefix(
                 } else {
                     let bit = (win >> 63) as u32;
                     win <<= 1;
-                    let index = (of_e.base + bit) as usize + ll0;
+                    let index = (of_e.base.wrapping_add(bit) as usize).saturating_add(ll0);
                     let o = match index {
                         0 => r0,
                         1 => {
@@ -495,8 +495,8 @@ pub fn run_fast_sequences_with_prefix(
             of_state = usize::from(of_e.next_state) + top_bits(win, of_nb) as usize;
             bits_consumed += consumed + ll_add + ll_nb + ml_nb + of_nb;
 
-            let lit_len = ll_e.base as usize + ll_extra;
-            let match_len = ml_e.base as usize + ml_extra;
+            let lit_len = (ll_e.base as usize).saturating_add(ll_extra);
+            let match_len = (ml_e.base as usize).saturating_add(ml_extra);
 
             let rem_lit = lit_end.offset_from(lit_ptr) as usize;
             let rem_wild = dst_wild_end.offset_from(op);
@@ -1146,28 +1146,36 @@ pub struct HufFastSingleTable {
     entries: Vec<HufSingleEntry>,
 }
 
+/// Failure modes for building a pre-validated Huffman decode table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HufFastTableError {
+    InvalidWeights,
+    AllocationFailed,
+}
+
 impl HufFastSingleTable {
     /// Builds a validated 11-bit X1 table directly from Huffman symbol weights.
     ///
-    /// Returns `None` if `depth == 0`, `depth > 11`, `weights.len() > 256`,
-    /// or the weight distribution is invalid.
-    pub fn from_weights(depth: u8, weights: &[u8]) -> Option<Self> {
+    /// Returns [`HufFastTableError::InvalidWeights`] if `depth == 0`, `depth > 11`,
+    /// `weights.len() > 256`, or the weight distribution is invalid, or
+    /// [`HufFastTableError::AllocationFailed`] if allocation fails.
+    pub fn from_weights(depth: u8, weights: &[u8]) -> Result<Self, HufFastTableError> {
         if depth == 0
             || depth > HUF_FAST_LOG
             || weights.len() > 256
             || weights.last().is_none_or(|&w| w == 0)
         {
-            return None;
+            return Err(HufFastTableError::InvalidWeights);
         }
         let mut counts = [0usize; HUF_FAST_LOG as usize + 1];
         for &w in weights {
             if w > depth {
-                return None;
+                return Err(HufFastTableError::InvalidWeights);
             }
             counts[usize::from(w)] += 1;
         }
         if counts[1] < 2 || counts[1] % 2 != 0 {
-            return None;
+            return Err(HufFastTableError::InvalidWeights);
         }
         let scale = HUF_FAST_LOG - depth;
         let mut starts = [0usize; HUF_FAST_LOG as usize + 1];
@@ -1177,10 +1185,12 @@ impl HufFastSingleTable {
             end += counts[w] << (w - 1 + usize::from(scale));
         }
         if end != HUF_FAST_TABLE_LEN {
-            return None;
+            return Err(HufFastTableError::InvalidWeights);
         }
         let mut entries = Vec::new();
-        entries.try_reserve_exact(HUF_FAST_TABLE_LEN).ok()?;
+        entries
+            .try_reserve_exact(HUF_FAST_TABLE_LEN)
+            .map_err(|_| HufFastTableError::AllocationFailed)?;
         entries.resize(HUF_FAST_TABLE_LEN, HufSingleEntry::default());
         for (symbol, &w) in weights.iter().enumerate() {
             if w == 0 {
@@ -1195,7 +1205,7 @@ impl HufFastSingleTable {
             });
             *start = next;
         }
-        Some(Self { entries })
+        Ok(Self { entries })
     }
 
     #[inline(always)]
@@ -1310,10 +1320,8 @@ pub fn huf_decompress_4x2_fast(
     // - Loop guard `s >= s_base + 8` ensures `s - (b >> 3) >= s_base` (on entry `b <= 64`,
     //   so `b >> 3 <= 8`; on later iterations `b <= 7 + 5 * 11 = 62`, so `b >> 3 <= 7`)
     //   and `s <= s_base + srcs[i].len() - 8` so `read_u64_le(s)` stays strictly in bounds.
-    // - `HufFastDoubleTable` enforces `len == 2048`, `bits <= 11`, `emitted <= 2`, and the
-    //   compile-time assertion above guarantees `HufDoubleEntry` is 4 bytes and 4-byte aligned
-    //   with no padding bytes, so `.cast::<u32>().read()` + `transmute` is valid.
-    // - `(w >> 53) < 2048` indexes strictly within `tbl`.
+    // - `HufFastDoubleTable` enforces `len == 2048`, `bits <= 11`, `emitted <= 2`;
+    //   `(w >> 53) < 2048` indexes strictly within `tbl`.
     // - Loop guard `o <= o_base + dsts[i].len() - 10` ensures 5 steps writing 2 bytes each
     //   and advancing by `<= 2` stay strictly within `dsts[i]` (`o + 8 + 2 <= o_end`).
     unsafe {
@@ -1364,14 +1372,10 @@ pub fn huf_decompress_4x2_fast(
 
             macro_rules! step_x2 {
                 ($($shift:ident)?) => {
-                    let r0 = tbl.add((w0 >> 53) as usize).cast::<u32>().read();
-                    let r1 = tbl.add((w1 >> 53) as usize).cast::<u32>().read();
-                    let r2 = tbl.add((w2 >> 53) as usize).cast::<u32>().read();
-                    let r3 = tbl.add((w3 >> 53) as usize).cast::<u32>().read();
-                    let e0 = std::mem::transmute::<u32, HufDoubleEntry>(r0);
-                    let e1 = std::mem::transmute::<u32, HufDoubleEntry>(r1);
-                    let e2 = std::mem::transmute::<u32, HufDoubleEntry>(r2);
-                    let e3 = std::mem::transmute::<u32, HufDoubleEntry>(r3);
+                    let e0 = *tbl.add((w0 >> 53) as usize);
+                    let e1 = *tbl.add((w1 >> 53) as usize);
+                    let e2 = *tbl.add((w2 >> 53) as usize);
+                    let e3 = *tbl.add((w3 >> 53) as usize);
                     o0.cast::<u16>().write_unaligned(e0.seq.to_le());
                     o1.cast::<u16>().write_unaligned(e1.seq.to_le());
                     o2.cast::<u16>().write_unaligned(e2.seq.to_le());
@@ -1784,7 +1788,7 @@ pub fn encode_sequences_fast(
         | (((ml_valid >> (last_ml & 63)) & 1) ^ 1);
 
     let out_base = dst.as_mut_ptr();
-    let out_limit = out_base.wrapping_add(dst.len() - 32);
+    let dst_len = dst.len();
     let seq_base = sequences.as_ptr();
     let ll_c_base = ll_codes.as_ptr();
     let of_c_base = of_codes.as_ptr();
@@ -1805,6 +1809,7 @@ pub fn encode_sequences_fast(
     // - FSE shift widths are masked to `& 15` (`<= 15`), and `LL_BITS_64`/`ML_BITS_64` are `<= 16`,
     //   `of_b <= 31`, so shift counts remain `< 64` (checked by explicit flush guards before shifts).
     unsafe {
+        let out_limit = out_base.add(dst_len - 32);
         let mut out_ptr = out_base;
         let mut container = 0u64;
         let mut bit_pos = 0u32;
@@ -2028,13 +2033,34 @@ mod tests {
 
     #[test]
     fn huf_fast_tables_validate_weights_and_build_x2() {
-        assert!(HufFastSingleTable::from_weights(0, &[1, 1]).is_none());
-        assert!(HufFastSingleTable::from_weights(12, &[1, 1]).is_none());
-        assert!(HufFastSingleTable::from_weights(1, &[1, 0]).is_none());
-        assert!(HufFastSingleTable::from_weights(1, &[2, 1]).is_none());
-        assert!(HufFastSingleTable::from_weights(2, &[2, 1]).is_none());
-        assert!(HufFastSingleTable::from_weights(2, &[1, 1]).is_none());
-        assert!(HufFastSingleTable::from_weights(1, &[1; 257]).is_none());
+        assert_eq!(
+            HufFastSingleTable::from_weights(0, &[1, 1]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(12, &[1, 1]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(1, &[1, 0]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(1, &[2, 1]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(2, &[2, 1]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(2, &[1, 1]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
+        assert_eq!(
+            HufFastSingleTable::from_weights(1, &[1; 257]).unwrap_err(),
+            HufFastTableError::InvalidWeights
+        );
 
         let mut weights = vec![0u8; b'b' as usize + 1];
         weights[b'a' as usize] = 1;

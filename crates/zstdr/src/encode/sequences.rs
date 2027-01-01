@@ -784,4 +784,81 @@ mod tests {
             Err(CodecError::WrongSourceSize)
         );
     }
+
+    #[test]
+    fn encode_sequences_tail_handoff_and_invalid_code_fallback_match_slow_path() {
+        let ll_table = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![16, 16],
+        })
+        .unwrap();
+        let of_table = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![16, 16],
+        })
+        .unwrap();
+        let ml_table = EncodeTable::from_counts(&NormalizedCounts {
+            table_log: 5,
+            counts: vec![16, 16],
+        })
+        .unwrap();
+
+        let seqs = vec![
+            SequenceDef {
+                offset_base: 3,
+                literal_length: 1,
+                match_length_base: 1,
+            };
+            48
+        ];
+        let codes = vec![1u8; seqs.len()];
+
+        // Full buffer vs tight buffer (forces fast path -> encode_sequences_tail handoff).
+        let mut full_dst = vec![0u8; 256];
+        let full_len = encode_sequences(
+            &mut full_dst,
+            &seqs,
+            (&ll_table, &codes),
+            (&of_table, &codes),
+            (&ml_table, &codes),
+        )
+        .unwrap();
+
+        // Tight destination (`full_len + 8 < full_len + 32`) triggers `out.remaining > 0`
+        // tail handoff while still giving `BitWriter` its 8-byte flush margin.
+        let mut tight_dst = vec![0u8; (full_len + 8).max(32)];
+        let tight_len = encode_sequences(
+            &mut tight_dst,
+            &seqs,
+            (&ll_table, &codes),
+            (&of_table, &codes),
+            (&ml_table, &codes),
+        )
+        .unwrap();
+        assert_eq!(tight_len, full_len);
+        assert_eq!(&tight_dst[..tight_len], &full_dst[..full_len]);
+
+        // Out-of-table interior symbol triggers out.invalid -> encode_sequences_slow error.
+        let mut bad_codes = codes.clone();
+        bad_codes[5] = 2; // not present in ll_table (only symbols 0 and 1 have nonzero count)
+        let mut err_dst = vec![0u8; 256];
+        let slow_err = encode_sequences_slow(
+            &mut err_dst,
+            &seqs,
+            (&ll_table, &bad_codes),
+            (&of_table, &codes),
+            (&ml_table, &codes),
+        );
+        assert_eq!(slow_err, Err(CodecError::ParameterOutOfBounds));
+        assert_eq!(
+            encode_sequences(
+                &mut err_dst,
+                &seqs,
+                (&ll_table, &bad_codes),
+                (&of_table, &codes),
+                (&ml_table, &codes),
+            ),
+            slow_err
+        );
+    }
 }

@@ -1933,4 +1933,74 @@ mod tests {
         assert_eq!(decoder.decompress_block(&[0, 1], &mut dst, 11), Ok(2));
         assert_eq!(&dst, b"ab");
     }
+
+    #[test]
+    fn small_x1_compressed_literals_table_repeats_into_large_four_stream_block() {
+        // Block 1: small 1-stream Huffman literals block (uses X1, no X2 table built).
+        // Block 2: large 4-stream Repeat literals block reusing the X1 table.
+        let small_lits: Vec<u8> = b"aaabbbcccdddeeefffggghhh".repeat(4);
+        let large_lits: Vec<u8> = b"aaabbbcccdddeeefffggghhh".repeat(200);
+
+        let mut huf_buf1 = vec![0u8; small_lits.len() + 256];
+        let opts = huffman::CompressionOptions::default();
+        let outcome1 = huffman::compress(
+            &small_lits,
+            &mut huf_buf1,
+            huffman::Streams::One,
+            crate::RepeatTable::None,
+            opts,
+        )
+        .unwrap();
+        let (c1, enc_table) = match outcome1 {
+            huffman::CompressionOutcome::NewTable { written, table } => (written, table),
+            other => panic!("expected compressed 1-stream literals, got {other:?}"),
+        };
+
+        let mut huf_buf2 = vec![0u8; large_lits.len() + 256];
+        let outcome2 = huffman::compress(
+            &large_lits,
+            &mut huf_buf2,
+            huffman::Streams::Four,
+            crate::RepeatTable::Valid(&enc_table),
+            huffman::CompressionOptions {
+                prefer_repeat: true,
+                ..opts
+            },
+        )
+        .unwrap();
+        let c2 = match outcome2 {
+            huffman::CompressionOutcome::Reused { written } => written,
+            other => panic!("expected reused 4-stream literals, got {other:?}"),
+        };
+
+        // Build literal section headers:
+        // Block 1: Compressed, 1-stream (lhc size_format=0, 3-byte header).
+        let hdr1 = 2u32 | ((small_lits.len() as u32) << 4) | ((c1 as u32) << 14);
+        let mut block1 = Vec::new();
+        block1.extend_from_slice(&hdr1.to_le_bytes()[..3]);
+        block1.extend_from_slice(&huf_buf1[..c1]);
+        block1.push(0); // 0 sequences
+
+        // Block 2: Repeat, 4-stream (lhc size_format=2, 4-byte header).
+        let hdr2 = 3u32 | (2u32 << 2) | ((large_lits.len() as u32) << 4) | ((c2 as u32) << 18);
+        let mut block2 = Vec::new();
+        block2.extend_from_slice(&hdr2.to_le_bytes()[..4]);
+        block2.extend_from_slice(&huf_buf2[..c2]);
+        block2.push(0); // 0 sequences
+
+        let mut dec = BlockDecoder::default();
+        let mut out1 = vec![0u8; small_lits.len()];
+        assert_eq!(
+            dec.decompress_block(&block1, &mut out1, small_lits.len()),
+            Ok(small_lits.len())
+        );
+        assert_eq!(out1, small_lits);
+
+        let mut out2 = vec![0u8; large_lits.len()];
+        assert_eq!(
+            dec.decompress_block(&block2, &mut out2, large_lits.len()),
+            Ok(large_lits.len())
+        );
+        assert_eq!(out2, large_lits);
+    }
 }
