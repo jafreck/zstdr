@@ -1294,6 +1294,7 @@ pub fn huf_decompress_4x2_fast(
     }
     for i in 0..4 {
         if srcs[i].len() < 8
+            || ptrs[i] < 8
             || ptrs[i] > srcs[i].len() - 8
             || bits_consumed[i] > 64
             || dsts[i].len() < 10
@@ -1315,7 +1316,7 @@ pub fn huf_decompress_4x2_fast(
     let [mut b0, mut b1, mut b2, mut b3] = *bits_consumed;
 
     // SAFETY:
-    // - Entry checks guarantee `srcs[i].len() >= 8`, `ptrs[i] <= srcs[i].len() - 8`,
+    // - Entry checks guarantee `srcs[i].len() >= 8`, `8 <= ptrs[i] <= srcs[i].len() - 8`,
     //   `bits_consumed[i] <= 64`, and `dsts[i].len() >= 10`.
     // - Loop guard `s >= s_base + 8` ensures `s - (b >> 3) >= s_base` (on entry `b <= 64`,
     //   so `b >> 3 <= 8`; on later iterations `b <= 7 + 5 * 11 = 62`, so `b >> 3 <= 7`)
@@ -1442,6 +1443,7 @@ pub fn huf_decompress_4x1_fast(
     }
     for i in 0..4 {
         if srcs[i].len() < 8
+            || ptrs[i] < 8
             || ptrs[i] > srcs[i].len() - 8
             || bits_consumed[i] > 64
             || dsts[i].len() < 5
@@ -2150,6 +2152,36 @@ mod tests {
             ),
             [0; 4]
         );
+
+        // `ptrs[i] < 8` returns zero progress without mutating caller containers.
+        let mut low_ptrs = [7, 8, 8, 8];
+        let sentinel = [0x1122_3344_5566_7788u64; 4];
+        let mut low_containers = sentinel;
+        let mut low_bits = [0u32; 4];
+        assert_eq!(
+            huf_decompress_4x2_fast(
+                &double,
+                srcs,
+                &mut low_ptrs,
+                &mut low_containers,
+                &mut low_bits,
+                [&mut d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+        assert_eq!(low_containers, sentinel);
+        assert_eq!(
+            huf_decompress_4x1_fast(
+                &single,
+                srcs,
+                &mut low_ptrs,
+                &mut low_containers,
+                &mut low_bits,
+                [&mut d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+        assert_eq!(low_containers, sentinel);
 
         // Valid decode starting at bits_consumed == 64 and ptrs == 8 exercises exact lower bound.
         let mut ptrs = [8; 4];
