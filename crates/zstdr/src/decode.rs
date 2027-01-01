@@ -467,6 +467,28 @@ impl FrameState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PendingCompletion {
+    #[default]
+    None,
+    FrameFinished,
+    Legacy {
+        next_input_hint: usize,
+    },
+}
+
+enum LoadHeaderOutcome {
+    Complete { header: FrameHeader, loaded: usize },
+    NeedMore { next_input_hint: usize },
+    Continue,
+}
+
+enum LoadInputOutcome {
+    NeedMore,
+    Skipped(usize),
+    Buffered,
+}
+
 #[derive(Debug, Default)]
 struct StreamState {
     stage: StreamStage,
@@ -479,6 +501,7 @@ struct StreamState {
     header_loaded: usize,
     expected_output: Option<StableOutputCursor>,
     hostage_byte: bool,
+    pending_completion: PendingCompletion,
     no_forward_progress: usize,
     oversized_duration: usize,
 }
@@ -1122,6 +1145,26 @@ impl<'a> StableOutput<'a> {
     }
 }
 
+/// Result of a zero-copy streaming decompression step returned by
+/// [`Decoder::decode_step_borrowed`].
+///
+/// The [`output`](Self::output) slice borrows directly from the decoder's
+/// internal ring buffer without copying decoded bytes into a caller-supplied
+/// destination buffer. Call [`Decoder::consume_output`] once you have read or
+/// processed some or all of `output` so subsequent steps can advance the ring
+/// buffer and decode further blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BorrowedDecodeStep<'a> {
+    /// Number of compressed bytes consumed from the `src` slice passed to
+    /// [`Decoder::decode_step_borrowed`].
+    pub consumed: usize,
+    /// Borrowed slice of decompressed bytes currently ready in the decoder's
+    /// internal ring buffer.
+    pub output: &'a [u8],
+    /// Stream status after this step.
+    pub status: DecodeStatus,
+}
+
 #[derive(Debug)]
 pub struct Decoder {
     options: DecoderOptions,
@@ -1393,6 +1436,10 @@ impl Decoder {
         ) {
             self.stream.stage = StreamStage::Init;
             self.stream_active = false;
+            self.frame.expected = 0;
+            self.stream.pending_output = 0..0;
+            self.stream.hostage_byte = false;
+            self.stream.pending_completion = PendingCompletion::None;
             self.stream.no_forward_progress = 0;
         }
         if matches!(
@@ -2228,6 +2275,509 @@ impl Decoder {
         status
     }
 
+    /// Returns the currently buffered, unconsumed decompressed bytes inside the
+    /// decoder's internal ring buffer without advancing the stream.
+    ///
+    /// Use [`Self::consume_output`] to release bytes after reading them.
+    #[inline]
+    pub fn pending_output(&self) -> &[u8] {
+        &self.stream.output[self.stream.pending_output.clone()]
+    }
+
+    /// Marks `amount` bytes of [`Self::pending_output`] as consumed.
+    ///
+    /// `amount` is clamped to `self.pending_output().len()`. Once all pending
+    /// bytes have been consumed, the internal ring buffer retains window
+    /// history (wrapping with zero memmove when space permits) and becomes
+    /// ready to decode the next block or report [`DecodeStatus::FrameFinished`].
+    pub fn consume_output(&mut self, amount: usize) {
+        let pending = &mut self.stream.pending_output;
+        let advance = amount.min(pending.len());
+        pending.start += advance;
+        if advance != 0 {
+            self.stream.no_forward_progress = 0;
+        }
+        if pending.start < pending.end {
+            return;
+        }
+        // Keep `PendingCompletion::FrameFinished` intact until the next decode step
+        // so `FrameFinished` is emitted exactly once with an empty output slice.
+        if !matches!(
+            self.stream.pending_completion,
+            PendingCompletion::FrameFinished
+        ) {
+            self.advance_drained_stage();
+        }
+    }
+
+    fn advance_drained_stage(&mut self) {
+        debug_assert!(self.stream.pending_output.is_empty());
+        match self.stream.pending_completion {
+            PendingCompletion::FrameFinished => {
+                self.stream.pending_completion = PendingCompletion::None;
+                self.stream.stage = StreamStage::Init;
+                self.stream_active = false;
+                self.frame.expected = 0;
+            }
+            PendingCompletion::Legacy { .. } => {
+                self.stream.pending_completion = PendingCompletion::None;
+                self.stream.stage = StreamStage::Legacy;
+            }
+            PendingCompletion::None => {
+                if matches!(self.stream.stage, StreamStage::Flush) {
+                    self.retain_stream_history();
+                    self.stream.stage = StreamStage::Read;
+                }
+            }
+        }
+    }
+
+    fn start_stream_if_init(&mut self) {
+        if matches!(self.stream.stage, StreamStage::Init) {
+            self.stream_active = true;
+            self.stream.stage = StreamStage::LoadHeader;
+            self.stream.header_loaded = 0;
+            self.stream.input.clear();
+            self.stream.skipped_input = 0;
+            self.stream.pending_output = 0..0;
+            self.stream.hostage_byte = false;
+            self.stream.pending_completion = PendingCompletion::None;
+        }
+    }
+
+    fn step_load_header(
+        &mut self,
+        src: &[u8],
+        input_start: usize,
+        ip: &mut usize,
+        partial_error_src_pos: Option<&mut usize>,
+    ) -> Result<LoadHeaderOutcome> {
+        let format = self.options.format;
+        let loaded = self.stream.header_loaded;
+        let probe = self
+            .frame
+            .probe_header(&self.stream.header[..loaded], format);
+        self.select_frame_ddict(self.frame.header_dictionary_id);
+        match probe {
+            Ok(HeaderProbe::Complete(header)) => Ok(LoadHeaderOutcome::Complete { header, loaded }),
+            Ok(HeaderProbe::NeedMore { required }) => {
+                let copied = (required - loaded).min(src.len() - *ip);
+                self.stream.header[loaded..loaded + copied]
+                    .copy_from_slice(&src[*ip..*ip + copied]);
+                self.stream.header_loaded += copied;
+                *ip += copied;
+                if self.stream.header_loaded < required {
+                    if let Some(pos) = partial_error_src_pos {
+                        *pos = *ip;
+                    }
+                    self.frame
+                        .probe_header(&self.stream.header[..self.stream.header_loaded], format)?;
+                    return Ok(LoadHeaderOutcome::NeedMore {
+                        next_input_hint: required.max(starting_input_length(format) + 1)
+                            - self.stream.header_loaded
+                            + BLOCK_HEADER_SIZE,
+                    });
+                }
+                Ok(LoadHeaderOutcome::Continue)
+            }
+            Err(error) => {
+                let version = (format == FrameFormat::Standard)
+                    .then(|| crate::legacy::detect_version(&src[input_start..]))
+                    .flatten()
+                    .ok_or(error)?;
+                let dictionary = self.get_ddict();
+                if self.fixed_workspace.is_some() {
+                    return Err(CodecError::AllocationFailed);
+                }
+                let bytes = dictionary.as_deref().map(DecompressionDictionary::content);
+                // The legacy stream dispatcher deliberately ignores dictionary-init
+                // errors; the decoder continues with the state left by that version.
+                if let Some(legacy) = &mut self._legacy {
+                    legacy.reset_compat(version, bytes)?;
+                } else {
+                    let (legacy, _) = crate::legacy::LegacyDecoder::new_compat(version, bytes)?;
+                    self._legacy = Some(legacy);
+                }
+                *ip = input_start;
+                self.frame.expected = 0;
+                self.stream.stage = StreamStage::Legacy;
+                Ok(LoadHeaderOutcome::Continue)
+            }
+        }
+    }
+
+    fn finish_load_header(&mut self, header: FrameHeader, loaded: usize) -> Result<()> {
+        let dictionary = self.get_ddict();
+        self.decompress_begin_using_ddict(dictionary.as_ref());
+        self.prepare_stream_frame(header, loaded)?;
+        self.stream.stage = StreamStage::Read;
+        Ok(())
+    }
+
+    fn buffer_load_input(&mut self, src: &[u8], ip: &mut usize) -> Result<LoadInputOutcome> {
+        let needed = self.next_src_size_to_decompress();
+        if self.is_skip_frame() {
+            let copied = (needed - self.stream.skipped_input).min(src.len() - *ip);
+            self.stream.skipped_input += copied;
+            *ip += copied;
+            if self.stream.skipped_input != needed {
+                return Ok(LoadInputOutcome::NeedMore);
+            }
+            self.stream.skipped_input = 0;
+            return Ok(LoadInputOutcome::Skipped(needed));
+        }
+        let remaining = needed - self.stream.input.len();
+        if needed > self.stream.input.capacity() {
+            return Err(CodecError::CorruptionDetected);
+        }
+        let copied = remaining.min(src.len() - *ip);
+        self.stream.input.extend_from_slice(&src[*ip..*ip + copied]);
+        *ip += copied;
+        if remaining != copied {
+            return Ok(LoadInputOutcome::NeedMore);
+        }
+        Ok(LoadInputOutcome::Buffered)
+    }
+
+    /// Performs one zero-copy streaming decompression step, returning a slice
+    /// borrowed directly from the decoder's internal ring buffer.
+    ///
+    /// Unlike [`Self::decode_step`], decoded blocks are not copied into a
+    /// caller-provided destination buffer. Instead, the returned
+    /// [`BorrowedDecodeStep::output`] borrows straight from the ring buffer
+    /// until released with [`Self::consume_output`].
+    ///
+    /// - If unconsumed output is still pending from a prior step, this method
+    ///   does not overwrite the ring buffer and immediately returns that
+    ///   remaining slice with `consumed == 0`. Calling repeatedly without
+    ///   consuming output eventually returns [`CodecError::NoProgressDestinationFull`].
+    /// - Stops at most at one frame boundary. Matching [`Self::decode_step`],
+    ///   [`DecodeStatus::FrameFinished`] is reported only once all pending
+    ///   output for that frame has been consumed (`output.is_empty()`), leaving
+    ///   the decoder idle and ready for reconfiguration or a concatenated frame.
+    ///   While the final block of a frame still awaits consumption, this method
+    ///   returns `DecodeStatus::InProgress { next_input_hint: 0 }`.
+    /// - Skippable frames and empty frames return `output.is_empty()` with
+    ///   [`DecodeStatus::FrameFinished`] immediately.
+    /// - Returns [`CodecError::WrongDestinationBuffer`] if stable-output mode is
+    ///   enabled on this decoder.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use zstdr::{compress, compress_bound, DecodeStatus, Decoder, DecoderOptions, DEFAULT_COMPRESSION_LEVEL};
+    ///
+    /// # fn main() -> zstdr::Result<()> {
+    /// let input = b"zero-copy streaming decode avoids copying decoded blocks twice!";
+    /// let mut compressed = vec![0u8; compress_bound(input.len())?];
+    /// let written = compress(input, &mut compressed, DEFAULT_COMPRESSION_LEVEL)?;
+    ///
+    /// let mut decoder = Decoder::new(DecoderOptions::default())?;
+    /// let mut restored = Vec::new();
+    /// let mut pos = 0;
+    /// loop {
+    ///     let step = decoder.decode_step_borrowed(&compressed[pos..written])?;
+    ///     pos += step.consumed;
+    ///     let done = step.status == DecodeStatus::FrameFinished;
+    ///     if !step.output.is_empty() {
+    ///         let out_len = step.output.len();
+    ///         restored.extend_from_slice(step.output);
+    ///         decoder.consume_output(out_len);
+    ///     }
+    ///     if done && pos == written {
+    ///         break;
+    ///     }
+    /// }
+    /// assert_eq!(restored, input);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn decode_step_borrowed(&mut self, src: &[u8]) -> Result<BorrowedDecodeStep<'_>> {
+        if self.additional_parameters.stable_output {
+            return Err(CodecError::WrongDestinationBuffer);
+        }
+
+        if !self.stream.pending_output.is_empty() {
+            self.stream.no_forward_progress += 1;
+            if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX {
+                return Err(CodecError::NoProgressDestinationFull);
+            }
+            return Ok(BorrowedDecodeStep {
+                consumed: 0,
+                output: &self.stream.output[self.stream.pending_output.clone()],
+                status: DecodeStatus::InProgress {
+                    next_input_hint: self.borrowed_next_input_hint(),
+                },
+            });
+        }
+
+        if matches!(
+            self.stream.pending_completion,
+            PendingCompletion::FrameFinished
+        ) {
+            self.advance_drained_stage();
+            self.stream.no_forward_progress = 0;
+            return Ok(BorrowedDecodeStep {
+                consumed: 0,
+                output: &[],
+                status: DecodeStatus::FrameFinished,
+            });
+        }
+        self.advance_drained_stage();
+
+        if self.stream.hostage_byte && !matches!(self.stream.stage, StreamStage::Init) {
+            if src.is_empty() {
+                self.stream.no_forward_progress += 1;
+                if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX {
+                    return Err(CodecError::NoProgressInputEmpty);
+                }
+                return Ok(BorrowedDecodeStep {
+                    consumed: 0,
+                    output: &[],
+                    status: DecodeStatus::InProgress { next_input_hint: 1 },
+                });
+            }
+            self.stream.hostage_byte = false;
+            self.stream.stage = StreamStage::Init;
+            self.stream_active = false;
+            self.stream.no_forward_progress = 0;
+            return Ok(BorrowedDecodeStep {
+                consumed: 1,
+                output: &[],
+                status: DecodeStatus::FrameFinished,
+            });
+        }
+
+        self.start_stream_if_init();
+        let mut ip = 0usize;
+
+        loop {
+            match self.stream.stage {
+                StreamStage::Init => return Err(CodecError::WrongStage),
+                StreamStage::LoadHeader => match self.step_load_header(src, 0, &mut ip, None)? {
+                    LoadHeaderOutcome::Complete { header, loaded } => {
+                        self.finish_load_header(header, loaded)?;
+                    }
+                    LoadHeaderOutcome::NeedMore { next_input_hint } => {
+                        if ip == 0 {
+                            self.stream.no_forward_progress += 1;
+                            if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX
+                                && src.is_empty()
+                            {
+                                return Err(CodecError::NoProgressInputEmpty);
+                            }
+                        } else {
+                            self.stream.no_forward_progress = 0;
+                        }
+                        return Ok(BorrowedDecodeStep {
+                            consumed: ip,
+                            output: &[],
+                            status: DecodeStatus::InProgress { next_input_hint },
+                        });
+                    }
+                    LoadHeaderOutcome::Continue => continue,
+                },
+                StreamStage::Read => {
+                    let available = src.len() - ip;
+                    let needed = self.next_src_size_with_input(available);
+                    if needed == 0 {
+                        break;
+                    }
+                    if needed <= available {
+                        self.decompress_continue_into_ring(ContinueInput::Bytes(
+                            &src[ip..ip + needed],
+                        ))?;
+                        ip += needed;
+                        if matches!(self.stream.stage, StreamStage::Flush) {
+                            self.try_verify_inline_checksum(src, &mut ip)?;
+                            break;
+                        }
+                    } else if available == 0 {
+                        break;
+                    } else {
+                        self.stream.stage = StreamStage::Load;
+                    }
+                }
+                StreamStage::Load => match self.buffer_load_input(src, &mut ip)? {
+                    LoadInputOutcome::NeedMore => break,
+                    LoadInputOutcome::Skipped(needed) => {
+                        self.decompress_continue_into_ring(ContinueInput::Skipped(needed))?;
+                    }
+                    LoadInputOutcome::Buffered => {
+                        let mut input = std::mem::take(&mut self.stream.input);
+                        let result =
+                            self.decompress_continue_into_ring(ContinueInput::Bytes(&input));
+                        input.clear();
+                        self.stream.input = input;
+                        result?;
+                        if matches!(self.stream.stage, StreamStage::Flush) {
+                            self.try_verify_inline_checksum(src, &mut ip)?;
+                            break;
+                        }
+                    }
+                },
+                StreamStage::Flush => break,
+                StreamStage::Legacy => {
+                    if self.stream.output.len() < MAX_BLOCK_SIZE {
+                        let mut output = Vec::new();
+                        output.try_reserve_exact(MAX_BLOCK_SIZE)?;
+                        output.resize(MAX_BLOCK_SIZE, 0);
+                        self.stream.output = output;
+                    }
+                    let legacy = self
+                        ._legacy
+                        .as_mut()
+                        .ok_or(CodecError::MissingInitialization)?;
+                    let mut output = std::mem::take(&mut self.stream.output);
+                    let progress = legacy.decode_step(&src[ip..], &mut output);
+                    self.stream.output = output;
+                    let progress = progress?;
+                    ip += progress.consumed;
+                    self.stream.pending_output = 0..progress.produced;
+                    if ip == 0 && progress.produced == 0 {
+                        self.stream.no_forward_progress += 1;
+                        if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX
+                            && src.is_empty()
+                        {
+                            return Err(CodecError::NoProgressInputEmpty);
+                        }
+                    } else {
+                        self.stream.no_forward_progress = 0;
+                    }
+                    let status = match progress.status {
+                        DecodeStatus::FrameFinished => {
+                            if progress.produced == 0 {
+                                self.stream.stage = StreamStage::Init;
+                                self.stream_active = false;
+                                self.frame.expected = 0;
+                                DecodeStatus::FrameFinished
+                            } else {
+                                self.stream.pending_completion = PendingCompletion::FrameFinished;
+                                self.stream.stage = StreamStage::Flush;
+                                DecodeStatus::InProgress { next_input_hint: 0 }
+                            }
+                        }
+                        DecodeStatus::InProgress { next_input_hint } => {
+                            if progress.produced != 0 {
+                                self.stream.pending_completion =
+                                    PendingCompletion::Legacy { next_input_hint };
+                                self.stream.stage = StreamStage::Flush;
+                            }
+                            DecodeStatus::InProgress { next_input_hint }
+                        }
+                    };
+                    return Ok(BorrowedDecodeStep {
+                        consumed: ip,
+                        output: &self.stream.output[self.stream.pending_output.clone()],
+                        status,
+                    });
+                }
+            }
+        }
+
+        let produced = self.stream.pending_output.len();
+        if ip == 0 && produced == 0 {
+            self.stream.no_forward_progress += 1;
+            if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX && src.is_empty() {
+                return Err(CodecError::NoProgressInputEmpty);
+            }
+        } else {
+            self.stream.no_forward_progress = 0;
+        }
+
+        let hint = self.next_src_size_to_decompress();
+        let status = if hint == 0 {
+            if produced == 0 {
+                self.stream.stage = StreamStage::Init;
+                self.stream_active = false;
+                self.stream.pending_completion = PendingCompletion::None;
+                DecodeStatus::FrameFinished
+            } else {
+                self.stream.pending_completion = PendingCompletion::FrameFinished;
+                DecodeStatus::InProgress { next_input_hint: 0 }
+            }
+        } else {
+            DecodeStatus::InProgress {
+                next_input_hint: self.borrowed_next_input_hint(),
+            }
+        };
+        Ok(BorrowedDecodeStep {
+            consumed: ip,
+            output: &self.stream.output[self.stream.pending_output.clone()],
+            status,
+        })
+    }
+
+    fn borrowed_next_input_hint(&self) -> usize {
+        match self.stream.pending_completion {
+            PendingCompletion::FrameFinished => return 0,
+            PendingCompletion::Legacy { next_input_hint } => return next_input_hint,
+            PendingCompletion::None => {}
+        }
+        if self.stream.hostage_byte && !matches!(self.stream.stage, StreamStage::Init) {
+            return 1;
+        }
+        let mut hint = self.next_src_size_to_decompress();
+        if hint == 0 {
+            return 0;
+        }
+        hint += BLOCK_HEADER_SIZE * usize::from(self.next_input_type() == NextInputType::Block);
+        hint.saturating_sub(self.stream.input.len() + self.stream.skipped_input)
+    }
+
+    fn decompress_continue_into_ring(&mut self, input: ContinueInput<'_>) -> Result<()> {
+        let start = self.stream.pending_output.start;
+        let id = Arc::clone(&self.stream.output_id);
+        let mut output = std::mem::take(&mut self.stream.output);
+        let result = self.decompress_continue_inner(input, &id, &mut output, start, None);
+        self.stream.output = output;
+        let written = result?;
+        self.stream.pending_output.end = start + written;
+        self.stream.stage = if written == 0 {
+            StreamStage::Read
+        } else {
+            StreamStage::Flush
+        };
+        Ok(())
+    }
+
+    /// If the frame just finished its final block and all trailing checksum
+    /// bytes are already present in `src[ip..]`, verify the checksum right away
+    /// without disturbing `self.stream.pending_output`.
+    fn try_verify_inline_checksum(&mut self, src: &[u8], ip: &mut usize) -> Result<()> {
+        if !matches!(self.frame.stage, DecodeStage::CheckChecksum) {
+            return Ok(());
+        }
+        let needed = self.frame.expected;
+        if needed == 0 || src.len() - *ip < needed {
+            return Ok(());
+        }
+        let pos = self.stream.pending_output.end;
+        let id = Arc::clone(&self.stream.output_id);
+        let mut output = std::mem::take(&mut self.stream.output);
+        let result = self.decompress_continue_inner(
+            ContinueInput::Bytes(&src[*ip..*ip + needed]),
+            &id,
+            &mut output,
+            pos,
+            None,
+        );
+        self.stream.output = output;
+        match result {
+            Ok(_) => {
+                *ip += needed;
+                Ok(())
+            }
+            Err(error) => {
+                // Do not expose trailing bytes from a frame whose checksum failed.
+                self.stream.pending_output = 0..0;
+                self.stream.pending_completion = PendingCompletion::None;
+                self.stream.stage = StreamStage::Read;
+                Err(error)
+            }
+        }
+    }
+
     fn decompress_stream(
         &mut self,
         src: &[u8],
@@ -2263,16 +2813,19 @@ impl Decoder {
             }
         }
 
-        let format = self.options.format;
-        if matches!(self.stream.stage, StreamStage::Init) {
-            self.stream_active = true;
-            self.stream.stage = StreamStage::LoadHeader;
-            self.stream.header_loaded = 0;
-            self.stream.input.clear();
-            self.stream.skipped_input = 0;
-            self.stream.pending_output = 0..0;
-            self.stream.hostage_byte = false;
+        if self.stream.pending_output.is_empty()
+            && matches!(
+                self.stream.pending_completion,
+                PendingCompletion::FrameFinished
+            )
+        {
+            self.advance_drained_stage();
+            self.stream.no_forward_progress = 0;
+            return Ok(DecodeStatus::FrameFinished);
         }
+
+        let format = self.options.format;
+        self.start_stream_if_init();
         let mut ip = input_start;
         let mut op = output_start;
         let header_started_here = self.stream.header_loaded == 0;
@@ -2281,58 +2834,15 @@ impl Decoder {
             match self.stream.stage {
                 StreamStage::Init => return Err(CodecError::WrongStage),
                 StreamStage::LoadHeader => {
-                    let loaded = self.stream.header_loaded;
-                    let probe = self
-                        .frame
-                        .probe_header(&self.stream.header[..loaded], format);
-                    self.select_frame_ddict(self.frame.header_dictionary_id);
-                    let header = match probe {
-                        Ok(HeaderProbe::Complete(header)) => header,
-                        Ok(HeaderProbe::NeedMore { required }) => {
-                            let copied = (required - loaded).min(src.len() - ip);
-                            self.stream.header[loaded..loaded + copied]
-                                .copy_from_slice(&src[ip..ip + copied]);
-                            self.stream.header_loaded += copied;
-                            ip += copied;
-                            if self.stream.header_loaded < required {
+                    let (header, loaded) =
+                        match self.step_load_header(src, input_start, &mut ip, Some(src_pos))? {
+                            LoadHeaderOutcome::Complete { header, loaded } => (header, loaded),
+                            LoadHeaderOutcome::NeedMore { next_input_hint } => {
                                 *src_pos = ip;
-                                self.frame.probe_header(
-                                    &self.stream.header[..self.stream.header_loaded],
-                                    format,
-                                )?;
-                                return Ok(DecodeStatus::InProgress {
-                                    next_input_hint: required
-                                        .max(starting_input_length(format) + 1)
-                                        - self.stream.header_loaded
-                                        + BLOCK_HEADER_SIZE,
-                                });
+                                return Ok(DecodeStatus::InProgress { next_input_hint });
                             }
-                            continue;
-                        }
-                        Err(error) => {
-                            let version = (format == FrameFormat::Standard)
-                                .then(|| crate::legacy::detect_version(&src[input_start..]))
-                                .flatten()
-                                .ok_or(error)?;
-                            let dictionary = self.get_ddict();
-                            if self.fixed_workspace.is_some() {
-                                return Err(CodecError::AllocationFailed);
-                            }
-                            let bytes = dictionary.as_deref().map(DecompressionDictionary::content);
-                            // The legacy stream dispatcher deliberately ignores dictionary-init
-                            // errors; the decoder continues with the state left by that version.
-                            if let Some(legacy) = &mut self._legacy {
-                                legacy.reset_compat(version, bytes)?;
-                            } else {
-                                let (legacy, _) =
-                                    crate::legacy::LegacyDecoder::new_compat(version, bytes)?;
-                                self._legacy = Some(legacy);
-                            }
-                            ip = input_start;
-                            self.stream.stage = StreamStage::Legacy;
-                            continue;
-                        }
-                    };
+                            LoadHeaderOutcome::Continue => continue,
+                        };
                     if let FrameHeader::Standard {
                         content_size: Some(size),
                         ..
@@ -2360,10 +2870,7 @@ impl Decoder {
                         }
                     }
 
-                    let dictionary = self.get_ddict();
-                    self.decompress_begin_using_ddict(dictionary.as_ref());
-                    self.prepare_stream_frame(header, loaded)?;
-                    self.stream.stage = StreamStage::Read;
+                    self.finish_load_header(header, loaded)?;
                 }
                 StreamStage::Read => {
                     let available = src.len() - ip;
@@ -2385,33 +2892,17 @@ impl Decoder {
                         self.stream.stage = StreamStage::Load;
                     }
                 }
-                StreamStage::Load => {
-                    let needed = self.next_src_size_to_decompress();
-                    if self.is_skip_frame() {
-                        let copied = (needed - self.stream.skipped_input).min(src.len() - ip);
-                        self.stream.skipped_input += copied;
-                        ip += copied;
-                        if self.stream.skipped_input != needed {
-                            break;
-                        }
-                        self.stream.skipped_input = 0;
+                StreamStage::Load => match self.buffer_load_input(src, &mut ip)? {
+                    LoadInputOutcome::NeedMore => break,
+                    LoadInputOutcome::Skipped(needed) => {
                         self.decompress_continue_stream(
                             ContinueInput::Skipped(needed),
                             dst,
                             &mut op,
                             output_id,
                         )?;
-                    } else {
-                        let remaining = needed - self.stream.input.len();
-                        if needed > self.stream.input.capacity() {
-                            return Err(CodecError::CorruptionDetected);
-                        }
-                        let copied = remaining.min(src.len() - ip);
-                        self.stream.input.extend_from_slice(&src[ip..ip + copied]);
-                        ip += copied;
-                        if remaining != copied {
-                            break;
-                        }
+                    }
+                    LoadInputOutcome::Buffered => {
                         let mut input = std::mem::take(&mut self.stream.input);
                         let result = self.decompress_continue_stream(
                             ContinueInput::Bytes(&input),
@@ -2423,7 +2914,7 @@ impl Decoder {
                         self.stream.input = input;
                         result?;
                     }
-                }
+                },
                 StreamStage::Flush => {
                     let pending = &mut self.stream.pending_output;
                     let flushed = pending.len().min(dst.len() - op);
@@ -2435,8 +2926,14 @@ impl Decoder {
                     if pending.start != pending.end {
                         break;
                     }
-                    self.retain_stream_history();
-                    self.stream.stage = StreamStage::Read;
+                    let frame_done = matches!(
+                        self.stream.pending_completion,
+                        PendingCompletion::FrameFinished
+                    );
+                    self.advance_drained_stage();
+                    if frame_done {
+                        break;
+                    }
                 }
                 StreamStage::Legacy => {
                     let legacy = self
@@ -2476,16 +2973,32 @@ impl Decoder {
             self.stream.no_forward_progress = 0;
         }
 
+        match self.stream.pending_completion {
+            PendingCompletion::Legacy { next_input_hint } => {
+                return Ok(DecodeStatus::InProgress { next_input_hint });
+            }
+            PendingCompletion::FrameFinished if !self.stream.pending_output.is_empty() => {
+                return Ok(DecodeStatus::InProgress { next_input_hint: 1 });
+            }
+            _ => {}
+        }
+
         let mut hint = self.next_src_size_to_decompress();
         if hint == 0 {
             if self.stream.pending_output.is_empty() {
                 if !self.stream.hostage_byte || ip < src.len() {
                     *src_pos += usize::from(self.stream.hostage_byte);
+                    self.stream.hostage_byte = false;
                     self.stream.stage = StreamStage::Init;
                     self.stream_active = false;
                     return Ok(DecodeStatus::FrameFinished);
                 }
-            } else if !self.stream.hostage_byte {
+            } else if !self.stream.hostage_byte
+                && !matches!(
+                    self.stream.pending_completion,
+                    PendingCompletion::FrameFinished
+                )
+            {
                 // Leave the last input byte with the caller until all output has drained.
                 *src_pos -= 1;
                 self.stream.hostage_byte = true;
@@ -2576,21 +3089,10 @@ impl Decoder {
             let id = output_id.ok_or(CodecError::WrongDestinationBuffer)?;
             *position += self.decompress_continue_inner(input, id, dst, *position, None)?;
             self.stream.stage = StreamStage::Read;
+            Ok(())
         } else {
-            let start = self.stream.pending_output.start;
-            let id = Arc::clone(&self.stream.output_id);
-            let mut output = std::mem::take(&mut self.stream.output);
-            let result = self.decompress_continue_inner(input, &id, &mut output, start, None);
-            self.stream.output = output;
-            let written = result?;
-            self.stream.pending_output.end = start + written;
-            self.stream.stage = if written == 0 {
-                StreamStage::Read
-            } else {
-                StreamStage::Flush
-            };
+            self.decompress_continue_into_ring(input)
         }
-        Ok(())
     }
 
     fn retain_stream_history(&mut self) {
@@ -4070,6 +4572,696 @@ mod parameter_and_buffer_tests {
             decoder.check_out_buffer(&expected, &output),
             Err(CodecError::WrongDestinationBuffer)
         );
+    }
+}
+
+#[cfg(test)]
+mod borrowed_streaming_tests {
+    use super::*;
+    use crate::{compress_bound, Encoder, EncoderOptions, EndDirective};
+
+    fn encode_frame(
+        input: &[u8],
+        window_log: Option<u32>,
+        checksum: bool,
+        pledged: bool,
+    ) -> Vec<u8> {
+        let mut opts = EncoderOptions {
+            level: 3,
+            ..EncoderOptions::default()
+        };
+        opts.frame.write_checksum = checksum;
+        opts.search.window_log = window_log;
+        let mut encoder = Encoder::new(opts).unwrap();
+        if pledged {
+            encoder.set_pledged_size(Some(input.len() as u64)).unwrap();
+        }
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut pos = 0;
+        while pos < input.len() {
+            let end = (pos + 64 * 1024).min(input.len());
+            let step = encoder
+                .encode_step(&input[pos..end], &mut buf, EndDirective::Continue)
+                .unwrap();
+            pos += step.consumed;
+            out.extend_from_slice(&buf[..step.produced]);
+        }
+        loop {
+            let step = encoder
+                .encode_step(&[], &mut buf, EndDirective::End)
+                .unwrap();
+            out.extend_from_slice(&buf[..step.produced]);
+            if step.status == crate::EncodeStatus::FrameFinished {
+                break;
+            }
+        }
+        out
+    }
+
+    fn make_skippable_frame(variant: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        let magic = SKIPPABLE_MAGIC_START | u32::from(variant & 0x0f);
+        frame.extend_from_slice(&magic.to_le_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn decode_all_borrowed(
+        decoder: &mut Decoder,
+        src: &[u8],
+        in_chunk: usize,
+        out_consume: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut frames = 0usize;
+        while pos < src.len() || !decoder.pending_output().is_empty() || decoder.stream_active {
+            let end = (pos + in_chunk).min(src.len());
+            let step = decoder.decode_step_borrowed(&src[pos..end])?;
+            pos += step.consumed;
+            let status = step.status;
+            if status == DecodeStatus::FrameFinished {
+                // FrameFinished must only fire once pending output is completely drained.
+                assert!(step.output.is_empty());
+                assert!(decoder.pending_output().is_empty());
+                assert!(!decoder.stream_active);
+                frames += 1;
+            } else if !step.output.is_empty() {
+                let take = step.output.len().min(out_consume);
+                out.extend_from_slice(&step.output[..take]);
+                decoder.consume_output(out_consume);
+            }
+        }
+        Ok((out, frames))
+    }
+
+    #[test]
+    fn borrowed_multi_block_and_wrapped_ring_buffer_zero_copy() {
+        // 1 MiB of structured cross-block data with a 128 KiB window forces multiple
+        // circular ring wraps (window_size = 128 KiB, 8 full 128 KiB blocks).
+        let mut input = Vec::with_capacity(1024 * 1024 + 137);
+        for i in 0..(1024 * 1024 + 137) {
+            let pattern = b"The quick brown fox jumps over the lazy dog 0123456789! ";
+            input.push(pattern[(i + (i / 4096) * 7) % pattern.len()] ^ ((i / 65536) as u8));
+        }
+        let compressed = encode_frame(&input, Some(17), true, false);
+
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut restored = Vec::with_capacity(input.len());
+        let mut pos = 0usize;
+        let mut saw_zero_copy = false;
+        let mut saw_wrap = false;
+        let mut prev_start = 0usize;
+
+        loop {
+            let step = decoder.decode_step_borrowed(&compressed[pos..]).unwrap();
+            pos += step.consumed;
+            let status = step.status;
+            let out_len = step.output.len();
+            let slice_ptr = step.output.as_ptr();
+            if out_len > 0 {
+                restored.extend_from_slice(step.output);
+                // Verify the returned slice points directly inside `self.stream.output`.
+                let ring_range = decoder.stream.output.as_ptr_range();
+                assert!(ring_range.contains(&slice_ptr));
+                saw_zero_copy = true;
+                let start_off = decoder.stream.pending_output.start;
+                if start_off < prev_start {
+                    saw_wrap = true;
+                }
+                prev_start = start_off;
+                decoder.consume_output(out_len);
+            }
+            if status == DecodeStatus::FrameFinished {
+                assert_eq!(out_len, 0);
+                break;
+            }
+        }
+        assert_eq!(pos, compressed.len());
+        assert_eq!(restored, input);
+        assert!(saw_zero_copy);
+        assert!(
+            saw_wrap,
+            "expected ring buffer to wrap across 1 MiB / 128 KiB window"
+        );
+
+        // Verify the same frame with small chunked input and partial output consumption.
+        let (chunked, frames) = decode_all_borrowed(&mut decoder, &compressed, 4096, 1777).unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(chunked, input);
+    }
+
+    #[test]
+    fn borrowed_concatenated_empty_and_skippable_frames() {
+        let a = b"first frame payload repeated ".repeat(200);
+        let b = b"second frame after skippable ".repeat(300);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&encode_frame(b"", None, true, true));
+        stream.extend_from_slice(&encode_frame(&a, None, true, true));
+        stream.extend_from_slice(&make_skippable_frame(3, b"metadata-skip-payload"));
+        stream.extend_from_slice(&encode_frame(&b, None, false, false));
+        stream.extend_from_slice(&make_skippable_frame(15, b""));
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&a);
+        expected.extend_from_slice(&b);
+
+        for (in_chunk, out_consume) in [(stream.len(), usize::MAX), (13, 37), (1, 5)] {
+            let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+            let (got, frames) =
+                decode_all_borrowed(&mut decoder, &stream, in_chunk, out_consume).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(frames, 5);
+            assert!(decoder.pending_output().is_empty());
+        }
+    }
+
+    #[test]
+    fn borrowed_checksum_verification_inline_and_split() {
+        let input = b"checksummed streaming frame content ".repeat(120);
+        let good = encode_frame(&input, None, true, true);
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 0x01;
+
+        // Valid checksum split 1 byte at a time.
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) = decode_all_borrowed(&mut decoder, &good, 1, 64).unwrap();
+        assert_eq!(got, input);
+        assert_eq!(frames, 1);
+
+        // Corrupted checksum detected inline in a single call without exposing corrupt bytes.
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        assert_eq!(
+            decoder.decode_step_borrowed(&bad),
+            Err(CodecError::ChecksumMismatch)
+        );
+        assert!(decoder.pending_output().is_empty());
+        assert!(!matches!(decoder.stream.stage, StreamStage::Flush));
+
+        // Corrupted checksum detected when trailing 4 bytes arrive in a 2+2 split.
+        decoder.reset(ResetDirective::Session).unwrap();
+        let split4 = bad.len() - 4;
+        let split2 = bad.len() - 2;
+        let step1 = decoder.decode_step_borrowed(&bad[..split4]).unwrap();
+        assert_eq!(step1.consumed, split4);
+        assert!(matches!(step1.status, DecodeStatus::InProgress { .. }));
+        let len1 = step1.output.len();
+        decoder.consume_output(len1);
+        let step2 = decoder.decode_step_borrowed(&bad[split4..split2]).unwrap();
+        assert_eq!(step2.consumed, 2);
+        assert!(step2.output.is_empty());
+        assert_eq!(
+            decoder.decode_step_borrowed(&bad[split2..]),
+            Err(CodecError::ChecksumMismatch)
+        );
+
+        // Disabling checksum verification accepts a frame with a corrupted checksum.
+        let ign_opts = DecoderOptions {
+            verify_checksum: false,
+            ..DecoderOptions::default()
+        };
+        let mut ign = Decoder::new(ign_opts).unwrap();
+        let (ignored_out, frames) =
+            decode_all_borrowed(&mut ign, &bad, bad.len(), usize::MAX).unwrap();
+        assert_eq!(ignored_out, input);
+        assert_eq!(frames, 1);
+
+        // Recovery after reset succeeds on a clean frame.
+        decoder.reset(ResetDirective::Session).unwrap();
+        let (recovered, frames) = decode_all_borrowed(&mut decoder, &good, 128, 1024).unwrap();
+        assert_eq!(recovered, input);
+        assert_eq!(frames, 1);
+    }
+
+    #[test]
+    fn borrowed_frame_finished_allows_immediate_reconfiguration_and_no_duplicates() {
+        let input = b"reconfigure right after FrameFinished! ".repeat(40);
+        let frame = encode_frame(&input, None, true, true);
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+
+        let step1 = decoder.decode_step_borrowed(&frame).unwrap();
+        assert_eq!(step1.consumed, frame.len());
+        assert_eq!(step1.output, input.as_slice());
+        assert_eq!(
+            step1.status,
+            DecodeStatus::InProgress { next_input_hint: 0 }
+        );
+
+        // Partial consumption must keep reporting InProgress (never duplicate FrameFinished).
+        decoder.consume_output(100);
+        let step2 = decoder.decode_step_borrowed(&[]).unwrap();
+        assert_eq!(step2.consumed, 0);
+        assert_eq!(step2.output, &input[100..]);
+        assert_eq!(
+            step2.status,
+            DecodeStatus::InProgress { next_input_hint: 0 }
+        );
+
+        // Over-large consume amount clamps safely to pending_output().len().
+        decoder.consume_output(usize::MAX);
+        assert!(decoder.pending_output().is_empty());
+
+        // Next call reports FrameFinished exactly once with empty output and idle decoder.
+        let done = decoder.decode_step_borrowed(&[]).unwrap();
+        assert_eq!(done.consumed, 0);
+        assert!(done.output.is_empty());
+        assert_eq!(done.status, DecodeStatus::FrameFinished);
+
+        // Reconfiguration immediately after FrameFinished must succeed without extra reset.
+        decoder
+            .set_parameter(DecoderParameter::IgnoreChecksum, 1)
+            .unwrap();
+        decoder
+            .set_prefix(Arc::from(&b"prefix"[..]), DictionaryContentType::Raw)
+            .unwrap();
+        decoder.reset(ResetDirective::Parameters).unwrap();
+    }
+
+    #[test]
+    fn borrowed_mixed_with_decode_step_and_legacy_frames() {
+        let input = b"mixing borrowed and copied streaming APIs ".repeat(60);
+        let frame = encode_frame(&input, None, true, true);
+
+        // 1) decode_step_borrowed finishes frame -> decode_step drains 1 byte at a time (no underflow).
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let step = decoder.decode_step_borrowed(&frame).unwrap();
+        assert_eq!(step.consumed, frame.len());
+        assert_eq!(step.output.len(), input.len());
+
+        let mut restored = Vec::new();
+        let mut one = [0u8; 1];
+        let p1 = decoder.decode_step(&[], &mut one).unwrap();
+        assert_eq!(p1.consumed, 0);
+        assert_eq!(p1.produced, 1);
+        assert!(matches!(p1.status, DecodeStatus::InProgress { .. }));
+        restored.push(one[0]);
+
+        let mut rest_buf = vec![0u8; input.len()];
+        let p2 = decoder.decode_step(&[], &mut rest_buf).unwrap();
+        assert_eq!(p2.consumed, 0);
+        assert_eq!(p2.produced, input.len() - 1);
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+        restored.extend_from_slice(&rest_buf[..p2.produced]);
+        assert_eq!(restored, input);
+
+        // 2) decode_step leaves hostage_byte -> decode_step_borrowed finishes cleanly.
+        let mut small = [0u8; 16];
+        let p = decoder.decode_step(&frame, &mut small).unwrap();
+        assert!(p.consumed < frame.len());
+        let mut out = small[..p.produced].to_vec();
+        let mut pos = p.consumed;
+        while pos < frame.len() || !decoder.pending_output().is_empty() || decoder.stream_active {
+            let s = decoder.decode_step_borrowed(&frame[pos..]).unwrap();
+            pos += s.consumed;
+            let done = s.status == DecodeStatus::FrameFinished;
+            if !s.output.is_empty() {
+                let n = s.output.len();
+                out.extend_from_slice(s.output);
+                decoder.consume_output(n);
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(out, input);
+
+        // 3) Legacy v0.5, v0.6, v0.7 frames concatenated with modern frames via borrowed API.
+        let v05 = b"\x25\xb5\x2f\xfd\0\x40\0\x01X\xc0\0\0";
+        let v06 = b"\x26\xb5\x2f\xfd\x40\x01\x40\0\x01Y\xc0\0\0";
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let modern = encode_frame(b"modern", None, false, true);
+        let concat = [v05.as_slice(), v06, modern.as_slice(), v07].concat();
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) = decode_all_borrowed(&mut dec, &concat, concat.len(), 1).unwrap();
+        assert_eq!(got, b"XYmodernZ");
+        assert_eq!(frames, 4);
+
+        // 4) Legacy partial chunk via decode_step_borrowed then resumed via decode_step
+        //    with a 0-byte and 1-byte destination (must not underflow src_pos or arm hostage_byte).
+        let v07_two_blocks = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x03ABC\x40\0\x03DEF\xc0\0\0";
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let s1 = dec.decode_step_borrowed(&v07_two_blocks[..12]).unwrap();
+        let s1_consumed = s1.consumed;
+        assert_eq!(s1.output, b"ABC");
+        assert!(matches!(s1.status, DecodeStatus::InProgress { .. }));
+        let p0 = dec
+            .decode_step(&v07_two_blocks[s1_consumed..], &mut [])
+            .unwrap();
+        assert_eq!((p0.consumed, p0.produced), (0, 0));
+        assert!(matches!(p0.status, DecodeStatus::InProgress { .. }));
+        let mut one = [0u8; 1];
+        let p1 = dec
+            .decode_step(&v07_two_blocks[s1_consumed..], &mut one)
+            .unwrap();
+        assert_eq!((p1.consumed, p1.produced), (0, 1));
+        assert_eq!(one, *b"A");
+        assert!(matches!(p1.status, DecodeStatus::InProgress { .. }));
+        let mut tail = [0u8; 16];
+        let p2 = dec
+            .decode_step(&v07_two_blocks[s1_consumed..], &mut tail)
+            .unwrap();
+        assert_eq!(&tail[..p2.produced], b"BCDEF");
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+
+        // 5) decode_step completes a frame via hostage_byte -> decode_step_borrowed on next frame
+        //    must not swallow byte 0 of frame 2 or emit a bogus FrameFinished.
+        let frame2 = encode_frame(b"second frame after hostage byte", None, true, true);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut small = [0u8; 16];
+        let p1 = dec.decode_step(&frame, &mut small).unwrap();
+        assert!(p1.consumed < frame.len());
+        let mut rest_dst = vec![0u8; input.len()];
+        let p2 = dec
+            .decode_step(&frame[p1.consumed..], &mut rest_dst)
+            .unwrap();
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+        assert!(!dec.stream.hostage_byte);
+        let (got2, frames2) =
+            decode_all_borrowed(&mut dec, &frame2, frame2.len(), usize::MAX).unwrap();
+        assert_eq!(got2, b"second frame after hostage byte");
+        assert_eq!(frames2, 1);
+    }
+
+    #[test]
+    fn borrowed_raw_blocks_across_ring_wrap_and_fixed_workspace() {
+        // Incrementally fed incompressible (raw) blocks crossing multiple ring wraps.
+        let mut state = 0xA5A5_5A5A_1357_9BDFu64;
+        let mut raw_input = vec![0u8; 512 * 1024 + 333];
+        for b in &mut raw_input {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        let compressed = encode_frame(&raw_input, Some(17), true, false);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) = decode_all_borrowed(&mut dec, &compressed, 7919, 13001).unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(got, raw_input);
+
+        // Fixed workspace: small modern frame fits within budget; tiny budget and legacy reject.
+        let small_frame = encode_frame(b"fixed workspace payload", Some(10), false, true);
+        let mut ok_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 512 * 1024).unwrap();
+        let (got_ws, frames_ws) =
+            decode_all_borrowed(&mut ok_ws, &small_frame, small_frame.len(), usize::MAX).unwrap();
+        assert_eq!(got_ws, b"fixed workspace payload");
+        assert_eq!(frames_ws, 1);
+
+        let mut tiny_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 64 * 1024).unwrap();
+        let large_frame = encode_frame(&vec![b'x'; 256 * 1024], Some(18), false, false);
+        assert_eq!(
+            tiny_ws.decode_step_borrowed(&large_frame),
+            Err(CodecError::AllocationFailed)
+        );
+
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let mut legacy_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 512 * 1024).unwrap();
+        assert_eq!(
+            legacy_ws.decode_step_borrowed(v07),
+            Err(CodecError::AllocationFailed)
+        );
+    }
+
+    #[test]
+    fn borrowed_dictionaries_prefix_raw_rle_magicless_and_limits() {
+        // Raw + RLE + dictionary + magicless frames.
+        let dict_bytes = b"shared dictionary prefix payload 0123456789abcdef ".repeat(8);
+        let payload = [
+            &dict_bytes[..120],
+            &[b'R'; 2048][..],
+            b"unique-tail-bytes-1234567890",
+        ]
+        .concat();
+
+        let mut enc_opts = EncoderOptions::default();
+        enc_opts.frame.write_checksum = true;
+        let mut enc = Encoder::new(enc_opts).unwrap();
+        enc.load_dictionary_copy(&dict_bytes, DictionaryContentType::Raw)
+            .unwrap();
+        let mut cbuf = vec![0u8; compress_bound(payload.len()).unwrap()];
+        let clen = enc.compress(&payload, &mut cbuf).unwrap();
+
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        dec.load_dictionary_copy(&dict_bytes, DictionaryContentType::Raw)
+            .unwrap();
+        let (got, frames) = decode_all_borrowed(&mut dec, &cbuf[..clen], 64, 128).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(frames, 1);
+
+        // Magicless frame.
+        let ml_enc_opts = EncoderOptions {
+            format: FrameFormat::Magicless,
+            ..EncoderOptions::default()
+        };
+        let mut ml_enc = Encoder::new(ml_enc_opts).unwrap();
+        let mut ml_buf = vec![0u8; compress_bound(payload.len()).unwrap()];
+        let ml_len = ml_enc.compress(&payload, &mut ml_buf).unwrap();
+        let ml_dec_opts = DecoderOptions {
+            format: FrameFormat::Magicless,
+            ..DecoderOptions::default()
+        };
+        let mut ml_dec = Decoder::new(ml_dec_opts).unwrap();
+        let (ml_got, ml_frames) =
+            decode_all_borrowed(&mut ml_dec, &ml_buf[..ml_len], 31, 97).unwrap();
+        assert_eq!(ml_got, payload);
+        assert_eq!(ml_frames, 1);
+
+        // max_window_size rejection (WindowTooLarge).
+        let big = encode_frame(&vec![b'a'; 64 * 1024], Some(18), false, false);
+        let small_win_opts = DecoderOptions {
+            max_window_size: Some(1 << 14),
+            ..DecoderOptions::default()
+        };
+        let mut small_win = Decoder::new(small_win_opts).unwrap();
+        assert_eq!(
+            small_win.decode_step_borrowed(&big),
+            Err(CodecError::WindowTooLarge)
+        );
+    }
+
+    #[test]
+    fn borrowed_truncated_corrupt_unconsumed_and_stable_output_errors() {
+        let input = b"error handling coverage ".repeat(50);
+        let valid = encode_frame(&input, None, true, true);
+
+        // Repeated calls without consume_output must trigger NoProgressDestinationFull.
+        let mut decoder = Decoder::new(DecoderOptions::default()).unwrap();
+        let first = decoder.decode_step_borrowed(&valid).unwrap();
+        assert!(!first.output.is_empty());
+        let mut hit_full = false;
+        for _ in 0..=NO_FORWARD_PROGRESS_MAX {
+            match decoder.decode_step_borrowed(&[]) {
+                Err(CodecError::NoProgressDestinationFull) => {
+                    hit_full = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(hit_full);
+
+        // Truncated input stalls in InProgress and hits NoProgressInputEmpty on repeated empty feeds.
+        decoder.reset(ResetDirective::Session).unwrap();
+        let truncated = &valid[..valid.len() - 6];
+        let step = decoder.decode_step_borrowed(truncated).unwrap();
+        assert!(matches!(step.status, DecodeStatus::InProgress { .. }));
+        let mut hit_no_progress = false;
+        for _ in 0..=NO_FORWARD_PROGRESS_MAX {
+            match decoder.decode_step_borrowed(&[]) {
+                Err(CodecError::NoProgressInputEmpty) => {
+                    hit_no_progress = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(hit_no_progress);
+
+        // Invalid magic fails immediately.
+        decoder.reset(ResetDirective::Session).unwrap();
+        assert_eq!(
+            decoder.decode_step_borrowed(&[0x00, 0x00, 0x00, 0x00]),
+            Err(CodecError::UnknownPrefix)
+        );
+
+        // Stable-output mode rejects borrowed decoding.
+        decoder.reset(ResetDirective::Session).unwrap();
+        decoder
+            .set_parameter(DecoderParameter::StableOutput, 1)
+            .unwrap();
+        assert_eq!(
+            decoder.decode_step_borrowed(&valid),
+            Err(CodecError::WrongDestinationBuffer)
+        );
+    }
+
+    #[test]
+    fn borrowed_error_progress_parity_stale_expected_hostage_stall_and_empty_checksum() {
+        // 1) Invalid 5+ byte magic in decode_step_simple_args must NOT advance src_pos,
+        //    while partial (< 5 byte) invalid magic advances src_pos (matches main & C zstd 1.5.7).
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut src_pos = 0usize;
+        let mut dst = [0u8; 64];
+        let mut dst_pos = 0usize;
+        assert_eq!(
+            dec.decode_step_simple_args(b"\0\0\0\0\0", &mut src_pos, &mut dst, &mut dst_pos),
+            Err(CodecError::UnknownPrefix)
+        );
+        assert_eq!(src_pos, 0);
+        assert_eq!(dst_pos, 0);
+
+        dec.reset(ResetDirective::Session).unwrap();
+        assert_eq!(
+            dec.decode_step_simple_args(b"\0\0\0\0", &mut src_pos, &mut dst, &mut dst_pos),
+            Err(CodecError::UnknownPrefix)
+        );
+        assert_eq!(src_pos, 4);
+        assert_eq!(dst_pos, 0);
+
+        // 2) Aborted modern frame leaving non-zero frame.expected -> reset(Session) ->
+        //    legacy decode_step_borrowed -> decode_step(&[], &mut []) must report hint 1,
+        //    not the stale modern frame.expected.
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let modern = encode_frame(&b"modern block payload ".repeat(100), None, false, false);
+        let _ = dec
+            .decode_step_borrowed(&modern[..modern.len() - 10])
+            .unwrap();
+        assert!(dec.frame.expected > 1);
+        dec.reset(ResetDirective::Session).unwrap();
+        assert_eq!(dec.frame.expected, 0);
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let s = dec.decode_step_borrowed(v07).unwrap();
+        assert_eq!(s.output, b"Z");
+        let p = dec.decode_step(&[], &mut []).unwrap();
+        assert_eq!(p.status, DecodeStatus::InProgress { next_input_hint: 1 });
+        let mut one = [0u8; 1];
+        let p2 = dec.decode_step(&[], &mut one).unwrap();
+        assert_eq!(one, *b"Z");
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+
+        // 3) Repeated decode_step_borrowed(&[]) when hostage_byte is armed hits NoProgressInputEmpty.
+        let frame = encode_frame(&b"hostage stall check ".repeat(40), None, false, true);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut small = [0u8; 16];
+        let p = dec.decode_step(&frame, &mut small).unwrap();
+        assert!(p.consumed < frame.len());
+        let rem_len = dec.pending_output().len();
+        dec.consume_output(rem_len);
+        assert!(dec.stream.hostage_byte);
+        let mut hit_empty = false;
+        for _ in 0..=NO_FORWARD_PROGRESS_MAX {
+            match dec.decode_step_borrowed(&[]) {
+                Err(CodecError::NoProgressInputEmpty) => {
+                    hit_empty = true;
+                    break;
+                }
+                Ok(step) => {
+                    assert_eq!(step.status, DecodeStatus::InProgress { next_input_hint: 1 });
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(hit_empty);
+
+        // 4) Empty frame (0-byte final block) + 4-byte checksum: valid & corrupt, inline & split.
+        let empty_good = encode_frame(b"", None, true, true);
+        let mut empty_bad = empty_good.clone();
+        *empty_bad.last_mut().unwrap() ^= 0x80;
+
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) =
+            decode_all_borrowed(&mut dec, &empty_good, empty_good.len(), usize::MAX).unwrap();
+        assert!(got.is_empty());
+        assert_eq!(frames, 1);
+
+        let (got_split, frames_split) = decode_all_borrowed(&mut dec, &empty_good, 1, 1).unwrap();
+        assert!(got_split.is_empty());
+        assert_eq!(frames_split, 1);
+
+        assert_eq!(
+            dec.decode_step_borrowed(&empty_bad),
+            Err(CodecError::ChecksumMismatch)
+        );
+        dec.reset(ResetDirective::Session).unwrap();
+        let split = empty_bad.len() - 2;
+        let _ = dec.decode_step_borrowed(&empty_bad[..split]).unwrap();
+        assert_eq!(
+            dec.decode_step_borrowed(&empty_bad[split..]),
+            Err(CodecError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn borrowed_multiblock_legacy_over_128k_and_frame_finished_handoff_to_decode_step() {
+        // 1) Multi-block legacy v0.7 frame > 128 KiB via decode_step_borrowed,
+        //    forcing multiple 128 KiB ring refills through PendingCompletion::Legacy.
+        let mut legacy_frame = Vec::new();
+        // v0.7 magic + descriptor (non-single-segment, no checksum/dict/fcs) + window byte (256 KiB).
+        legacy_frame.extend_from_slice(b"\x27\xb5\x2f\xfd\x00\x40");
+        let push_v07_raw = |buf: &mut Vec<u8>, payload: &[u8]| {
+            let len = payload.len();
+            buf.push(0x40 | ((len >> 16) & 7) as u8);
+            buf.push(((len >> 8) & 0xFF) as u8);
+            buf.push((len & 0xFF) as u8);
+            buf.extend_from_slice(payload);
+        };
+        let block_a = vec![b'A'; 90_000];
+        let block_b = vec![b'B'; 70_000];
+        let block_c = vec![b'C'; 30_000];
+        push_v07_raw(&mut legacy_frame, &block_a);
+        push_v07_raw(&mut legacy_frame, &block_b);
+        push_v07_raw(&mut legacy_frame, &block_c);
+        // End block.
+        legacy_frame.extend_from_slice(b"\xc0\x00\x00");
+
+        let expected = [block_a, block_b, block_c].concat();
+
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) =
+            decode_all_borrowed(&mut dec, &legacy_frame, legacy_frame.len(), 32 * 1024).unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(got, expected);
+
+        // Also test chunked input feeding with partial consumption across blocks.
+        let (got_chunked, frames_chunked) =
+            decode_all_borrowed(&mut dec, &legacy_frame, 4099, 17_000).unwrap();
+        assert_eq!(frames_chunked, 1);
+        assert_eq!(got_chunked, expected);
+
+        // 2) decode_step_borrowed finishes a frame -> consume_output(all) ->
+        //    decode_step(&[], &mut dst) must report FrameFinished with (0, 0).
+        let payload = b"borrowed-to-copy frame completion handoff payload";
+        let frame = encode_frame(payload, None, true, true);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let step = dec.decode_step_borrowed(&frame).unwrap();
+        assert_eq!(step.consumed, frame.len());
+        assert_eq!(step.output, payload);
+        assert_eq!(step.status, DecodeStatus::InProgress { next_input_hint: 0 });
+        let n = step.output.len();
+        dec.consume_output(n);
+        assert!(dec.pending_output().is_empty());
+
+        let mut dst = [0u8; 64];
+        let fin = dec.decode_step(&[], &mut dst).unwrap();
+        assert_eq!(fin.consumed, 0);
+        assert_eq!(fin.produced, 0);
+        assert_eq!(fin.status, DecodeStatus::FrameFinished);
+        assert!(!dec.stream_active);
+
+        // Confirm the decoder is cleanly idle for a subsequent frame.
+        let next = encode_frame(b"next frame", None, true, true);
+        let (got_next, next_frames) =
+            decode_all_borrowed(&mut dec, &next, next.len(), usize::MAX).unwrap();
+        assert_eq!(got_next, b"next frame");
+        assert_eq!(next_frames, 1);
     }
 }
 pub mod block;
