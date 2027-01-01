@@ -129,6 +129,10 @@ pub fn optimal_table_log(counts: &[u32], max_log: u8, optimal_depth: bool) -> Re
     Ok(best_log)
 }
 
+#[cfg(feature = "unsafe-accel")]
+use zstdr_accel::HufCode as Code;
+
+#[cfg(not(feature = "unsafe-accel"))]
 #[derive(Clone, Copy, Debug, Default)]
 struct Code {
     value: u16,
@@ -355,39 +359,56 @@ impl EncodeTable {
             return Ok(None);
         }
         let codes = &self.codes;
-        let mut written = 0usize;
-        let mut container = 0u64;
-        let mut bit_pos = 0u32;
-        let mut idx = src.len();
-        let safe_limit = dst.len().saturating_sub(16);
+        #[cfg(feature = "unsafe-accel")]
+        let (written, container, bit_pos, idx) =
+            match zstdr_accel::huf_compress_1x_fast(codes, src, dst) {
+                zstdr_accel::HufCompressStep::Done {
+                    written,
+                    container,
+                    bit_pos,
+                    remaining,
+                } => (written, container, bit_pos, remaining),
+                zstdr_accel::HufCompressStep::MissingSymbol => {
+                    return Err(CodecError::MaxSymbolValueTooSmall);
+                }
+            };
+        #[cfg(not(feature = "unsafe-accel"))]
+        let (written, container, bit_pos, idx) = {
+            let mut written = 0usize;
+            let mut container = 0u64;
+            let mut bit_pos = 0u32;
+            let mut idx = src.len();
+            let safe_limit = dst.len().saturating_sub(16);
 
-        // Fast 4-symbol batched loop: each Huffman code is <= 12 bits, so after
-        // flushing whole bytes (leaving bit_pos <= 7), 4 codes (<= 48 bits)
-        // always fit in `container` (7 + 48 = 55 <= 64) with one 8-byte store.
-        while idx >= 4 && written <= safe_limit {
-            let c0 = codes[usize::from(src[idx - 1])];
-            let c1 = codes[usize::from(src[idx - 2])];
-            let c2 = codes[usize::from(src[idx - 3])];
-            let c3 = codes[usize::from(src[idx - 4])];
-            if (c0.bits == 0) | (c1.bits == 0) | (c2.bits == 0) | (c3.bits == 0) {
-                return Err(CodecError::MaxSymbolValueTooSmall);
+            // Fast 4-symbol batched loop: each Huffman code is <= 12 bits, so after
+            // flushing whole bytes (leaving bit_pos <= 7), 4 codes (<= 48 bits)
+            // always fit in `container` (7 + 48 = 55 <= 64) with one 8-byte store.
+            while idx >= 4 && written <= safe_limit {
+                let c0 = codes[usize::from(src[idx - 1])];
+                let c1 = codes[usize::from(src[idx - 2])];
+                let c2 = codes[usize::from(src[idx - 3])];
+                let c3 = codes[usize::from(src[idx - 4])];
+                if (c0.bits == 0) | (c1.bits == 0) | (c2.bits == 0) | (c3.bits == 0) {
+                    return Err(CodecError::MaxSymbolValueTooSmall);
+                }
+                container |= u64::from(c0.value) << bit_pos;
+                bit_pos += u32::from(c0.bits);
+                container |= u64::from(c1.value) << bit_pos;
+                bit_pos += u32::from(c1.bits);
+                container |= u64::from(c2.value) << bit_pos;
+                bit_pos += u32::from(c2.bits);
+                container |= u64::from(c3.value) << bit_pos;
+                bit_pos += u32::from(c3.bits);
+
+                dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
+                let bytes = (bit_pos >> 3) as usize;
+                written += bytes;
+                container >>= bytes * 8;
+                bit_pos &= 7;
+                idx -= 4;
             }
-            container |= u64::from(c0.value) << bit_pos;
-            bit_pos += u32::from(c0.bits);
-            container |= u64::from(c1.value) << bit_pos;
-            bit_pos += u32::from(c1.bits);
-            container |= u64::from(c2.value) << bit_pos;
-            bit_pos += u32::from(c2.bits);
-            container |= u64::from(c3.value) << bit_pos;
-            bit_pos += u32::from(c3.bits);
-
-            dst[written..written + 8].copy_from_slice(&container.to_le_bytes());
-            let bytes = (bit_pos >> 3) as usize;
-            written += bytes;
-            container >>= bytes * 8;
-            bit_pos &= 7;
-            idx -= 4;
-        }
+            (written, container, bit_pos, idx)
+        };
 
         let mut writer = BitWriter::from_raw(dst, written, container, bit_pos);
         for &symbol in src[..idx].iter().rev() {
@@ -601,24 +622,83 @@ fn limit_height(leaves: &mut [Node], limit: u8) -> u8 {
 
 const DECODER_FAST_TABLE_LOG: u8 = DEFAULT_TABLE_LOG;
 
-#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "unsafe-accel")]
+use zstdr_accel::{HufDoubleEntry as DoubleDecodeEntry, HufSingleEntry as SingleDecodeEntry};
+
+#[cfg(not(feature = "unsafe-accel"))]
+#[derive(Clone, Copy, Debug, Default)]
 struct SingleDecodeEntry {
     symbol: u8,
     bits: u8,
 }
 
-// Sequence (first symbol in the low byte), number of bits, number of symbols.
-type DoubleDecodeEntry = (u16, u8, u8);
+#[cfg(not(feature = "unsafe-accel"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct DoubleDecodeEntry {
+    seq: u16,
+    bits: u8,
+    emitted: u8,
+}
+
+#[cfg(feature = "unsafe-accel")]
+#[derive(Clone, Debug)]
+enum DecodeTableStorage {
+    Fast {
+        single: zstdr_accel::HufFastSingleTable,
+        double: Option<zstdr_accel::HufFastDoubleTable>,
+    },
+    Wide {
+        single: Vec<SingleDecodeEntry>,
+        double: Vec<DoubleDecodeEntry>,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub struct DecodeTable {
     log: u8,
+    #[cfg(feature = "unsafe-accel")]
+    storage: DecodeTableStorage,
+    #[cfg(not(feature = "unsafe-accel"))]
     single: Vec<SingleDecodeEntry>,
+    #[cfg(not(feature = "unsafe-accel"))]
     double: Vec<DoubleDecodeEntry>,
 }
 
 impl DecodeTable {
+    #[inline(always)]
+    fn single_entries(&self) -> &[SingleDecodeEntry] {
+        #[cfg(feature = "unsafe-accel")]
+        match &self.storage {
+            DecodeTableStorage::Fast { single, .. } => single.as_slice(),
+            DecodeTableStorage::Wide { single, .. } => single,
+        }
+        #[cfg(not(feature = "unsafe-accel"))]
+        &self.single
+    }
+
+    #[inline(always)]
+    fn double_entries(&self) -> &[DoubleDecodeEntry] {
+        #[cfg(feature = "unsafe-accel")]
+        match &self.storage {
+            DecodeTableStorage::Fast { double, .. } => {
+                double.as_ref().map_or(&[], |d| d.as_slice())
+            }
+            DecodeTableStorage::Wide { double, .. } => double,
+        }
+        #[cfg(not(feature = "unsafe-accel"))]
+        &self.double
+    }
+
+    #[inline(always)]
+    fn has_double(&self) -> bool {
+        !self.double_entries().is_empty()
+    }
+
     pub fn from_weights(weights: &Weights) -> Result<Self> {
+        Self::from_weights_with_mode(weights, true)
+    }
+
+    pub(crate) fn from_weights_with_mode(weights: &Weights, build_double: bool) -> Result<Self> {
         let depth = weights.table_log;
         if depth > MAX_TABLE_LOG {
             return Err(CodecError::TableLogTooLarge);
@@ -628,6 +708,31 @@ impl DecodeTable {
         }
         if depth == 0 || weights.weights.last().is_none_or(|&weight| weight == 0) {
             return Err(CodecError::CorruptionDetected);
+        }
+
+        #[cfg(feature = "unsafe-accel")]
+        if depth <= DECODER_FAST_TABLE_LOG {
+            let single = zstdr_accel::HufFastSingleTable::from_weights(depth, &weights.weights)
+                .map_err(|err| match err {
+                    zstdr_accel::HufFastTableError::InvalidWeights => {
+                        CodecError::CorruptionDetected
+                    }
+                    zstdr_accel::HufFastTableError::AllocationFailed => {
+                        CodecError::AllocationFailed
+                    }
+                })?;
+            let double = if build_double {
+                Some(
+                    zstdr_accel::HufFastDoubleTable::from_single(&single)
+                        .ok_or(CodecError::AllocationFailed)?,
+                )
+            } else {
+                None
+            };
+            return Ok(Self {
+                log: DECODER_FAST_TABLE_LOG,
+                storage: DecodeTableStorage::Fast { single, double },
+            });
         }
 
         let mut counts = [0usize; MAX_TABLE_LOG as usize + 1];
@@ -672,24 +777,36 @@ impl DecodeTable {
         }
 
         let mut double = Vec::new();
-        double.try_reserve_exact(end)?;
-        let mask = end - 1;
-        double.extend(single.iter().enumerate().map(|(index, first)| {
-            // Drop the first code. The remaining prefix indexes the same canonical ranks.
-            let second = single[(index << first.bits) & mask];
-            if second.bits <= log - first.bits {
-                (
-                    u16::from_le_bytes([first.symbol, second.symbol]),
-                    first.bits + second.bits,
-                    2,
-                )
-            } else {
-                (u16::from(first.symbol), first.bits, 1)
+        if build_double {
+            double.try_reserve_exact(end)?;
+            double.resize(end, DoubleDecodeEntry::default());
+            let mask = end - 1;
+            for index in 0..end {
+                let first = single[index];
+                // Drop the first code. The remaining prefix indexes the same canonical ranks.
+                let second = single[(index << first.bits) & mask];
+                double[index] = if second.bits <= log - first.bits {
+                    DoubleDecodeEntry {
+                        seq: u16::from_le_bytes([first.symbol, second.symbol]),
+                        bits: first.bits + second.bits,
+                        emitted: 2,
+                    }
+                } else {
+                    DoubleDecodeEntry {
+                        seq: u16::from(first.symbol),
+                        bits: first.bits,
+                        emitted: 1,
+                    }
+                };
             }
-        }));
+        }
         Ok(Self {
             log,
+            #[cfg(feature = "unsafe-accel")]
+            storage: DecodeTableStorage::Wide { single, double },
+            #[cfg(not(feature = "unsafe-accel"))]
             single,
+            #[cfg(not(feature = "unsafe-accel"))]
             double,
         })
     }
@@ -731,7 +848,7 @@ impl DecodeTable {
     /// The stream must be fully consumed. If an X2 lookup finds a pair for the
     /// last output byte, only that byte's code is consumed.
     pub fn decode_one_using_table(&self, src: &[u8], dst: &mut [u8]) -> Result<()> {
-        self.decode_with_layout(Streams::One, src, dst, !self.double.is_empty())
+        self.decode_with_layout(Streams::One, src, dst, self.has_double())
     }
 
     /// Read a fresh tree and decode one stream using the single-symbol layout.
@@ -745,7 +862,7 @@ impl DecodeTable {
     /// Each stream must be fully consumed when its output segment is filled.
     /// Unlike the reference scalar fast path, unused bits are a corruption error.
     pub fn decode_four_using_table(&self, src: &[u8], dst: &mut [u8]) -> Result<()> {
-        self.decode_with_layout(Streams::Four, src, dst, !self.double.is_empty())
+        self.decode_with_layout(Streams::Four, src, dst, self.has_double())
     }
 
     /// Decode a fresh tree and four Huffman streams, with no raw or RLE shortcuts.
@@ -773,10 +890,7 @@ impl DecodeTable {
         double: bool,
     ) -> Result<(&'table Self, &'src [u8])> {
         let (weights, header_size) = read_weights(src)?;
-        let mut built = Self::from_weights(&weights)?;
-        if !double {
-            built.double = Vec::new();
-        }
+        let built = Self::from_weights_with_mode(&weights, double)?;
         // A valid tree replaces the previous table even when its payload is invalid.
         let table = table.insert(built);
         let payload = src
@@ -789,12 +903,13 @@ impl DecodeTable {
     /// Decode a Huffman tree header and its payload, returning the table for repeat blocks.
     pub fn decode_with_header(streams: Streams, src: &[u8], dst: &mut [u8]) -> Result<Self> {
         let (weights, header_size) = read_weights(src)?;
-        let table = Self::from_weights(&weights)?;
+        let double = prefer_double(dst.len(), src.len());
+        let table = Self::from_weights_with_mode(&weights, double)?;
         let payload = src
             .get(header_size..)
             .filter(|payload| !payload.is_empty())
             .ok_or(CodecError::WrongSourceSize)?;
-        table.decode_with_layout(streams, payload, dst, prefer_double(dst.len(), src.len()))?;
+        table.decode_with_layout(streams, payload, dst, double)?;
         Ok(table)
     }
 
@@ -853,29 +968,32 @@ impl DecodeTable {
         mut dst: &mut [u8],
         double: bool,
     ) -> Result<()> {
+        let single_entries = self.single_entries();
+        let double_entries = self.double_entries();
+        let double = double && !double_entries.is_empty();
         if self.log == DECODER_FAST_TABLE_LOG {
             if double {
-                if let Ok(table) = <&[DoubleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(
-                    self.double.as_slice(),
-                ) {
+                if let Ok(table) =
+                    <&[DoubleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(double_entries)
+                {
                     let mut pos = 0usize;
                     while pos + 10 <= dst.len() && reader.can_fast_refill() {
                         let mut window = reader.fast_window();
                         let mut consumed = 0u32;
                         for _ in 0..5 {
-                            let (sequence, bits, emitted) = table[(window >> 53) as usize];
-                            dst[pos..pos + 2].copy_from_slice(&sequence.to_le_bytes());
-                            pos += usize::from(emitted);
-                            window <<= bits;
-                            consumed += u32::from(bits);
+                            let entry = table[(window >> 53) as usize];
+                            dst[pos..pos + 2].copy_from_slice(&entry.seq.to_le_bytes());
+                            pos += usize::from(entry.emitted);
+                            window <<= entry.bits;
+                            consumed += u32::from(entry.bits);
                         }
                         reader.advance_consumed(consumed);
                     }
                     dst = &mut dst[pos..];
                 }
-            } else if let Ok(table) = <&[SingleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(
-                self.single.as_slice(),
-            ) {
+            } else if let Ok(table) =
+                <&[SingleDecodeEntry; 1 << DECODER_FAST_TABLE_LOG]>::try_from(single_entries)
+            {
                 let mut pos = 0usize;
                 while pos + 5 <= dst.len() && reader.can_fast_refill() {
                     let mut window = reader.fast_window();
@@ -898,13 +1016,13 @@ impl DecodeTable {
             while pos + 2 <= dst.len() {
                 reader.refill();
                 let index = reader.peek_padded(self.log)? as usize;
-                let (sequence, bits, symbols) = self.double[index];
-                reader.read_bits_fast(bits)?;
-                if symbols == 2 {
-                    dst[pos..pos + 2].copy_from_slice(&sequence.to_le_bytes());
+                let entry = double_entries[index];
+                reader.read_bits_fast(entry.bits)?;
+                if entry.emitted == 2 {
+                    dst[pos..pos + 2].copy_from_slice(&entry.seq.to_le_bytes());
                     pos += 2;
                 } else {
-                    dst[pos] = sequence as u8;
+                    dst[pos] = entry.seq as u8;
                     pos += 1;
                 }
             }
@@ -915,7 +1033,7 @@ impl DecodeTable {
         for byte in dst {
             reader.refill();
             let index = reader.peek_padded(self.log)? as usize;
-            let entry = self.single[index];
+            let entry = single_entries[index];
             reader.read_bits_fast(entry.bits)?;
             *byte = entry.symbol;
         }
@@ -933,13 +1051,65 @@ impl DecodeTable {
         outputs: &mut [&mut [u8]; 4],
         double: bool,
     ) -> Result<()> {
+        #[cfg(feature = "unsafe-accel")]
+        if let DecodeTableStorage::Fast {
+            single,
+            double: fast_double,
+        } = &self.storage
+        {
+            let [r0, r1, r2, r3] = readers;
+            let (p0, c0, b0, o0) = r0.raw_state();
+            let (p1, c1, b1, o1) = r1.raw_state();
+            let (p2, c2, b2, o2) = r2.raw_state();
+            let (p3, c3, b3, o3) = r3.raw_state();
+            if !(o0 | o1 | o2 | o3) {
+                let mut ptrs = [p0, p1, p2, p3];
+                let mut containers = [c0, c1, c2, c3];
+                let mut bits = [b0, b1, b2, b3];
+                let srcs = [r0.payload(), r1.payload(), r2.payload(), r3.payload()];
+                let [out0, out1, out2, out3] = outputs;
+                let written = if double {
+                    fast_double.as_ref().map(|table| {
+                        zstdr_accel::huf_decompress_4x2_fast(
+                            table,
+                            srcs,
+                            &mut ptrs,
+                            &mut containers,
+                            &mut bits,
+                            [out0, out1, out2, out3],
+                        )
+                    })
+                } else {
+                    Some(zstdr_accel::huf_decompress_4x1_fast(
+                        single,
+                        srcs,
+                        &mut ptrs,
+                        &mut containers,
+                        &mut bits,
+                        [out0, out1, out2, out3],
+                    ))
+                };
+                if let Some([w0, w1, w2, w3]) = written {
+                    r0.set_raw_state(ptrs[0], containers[0], bits[0]);
+                    r1.set_raw_state(ptrs[1], containers[1], bits[1]);
+                    r2.set_raw_state(ptrs[2], containers[2], bits[2]);
+                    r3.set_raw_state(ptrs[3], containers[3], bits[3]);
+                    *out0 = &mut std::mem::take(out0)[w0..];
+                    *out1 = &mut std::mem::take(out1)[w1..];
+                    *out2 = &mut std::mem::take(out2)[w2..];
+                    *out3 = &mut std::mem::take(out3)[w3..];
+                    return Ok(());
+                }
+            }
+        }
+
         const TABLE_LEN: usize = 1 << DECODER_FAST_TABLE_LOG;
         let [r0, r1, r2, r3] = readers;
         let [out0, out1, out2, out3] = outputs;
         let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
 
         if double {
-            let Ok(table) = <&[DoubleDecodeEntry; TABLE_LEN]>::try_from(self.double.as_slice())
+            let Ok(table) = <&[DoubleDecodeEntry; TABLE_LEN]>::try_from(self.double_entries())
             else {
                 return Ok(());
             };
@@ -963,26 +1133,26 @@ impl DecodeTable {
                 let (mut c0, mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32, 0u32);
                 // 5 X2 lookups consume at most 5 * 11 = 55 <= 57 valid bits per stream.
                 for _ in 0..5 {
-                    let (s0, b0, n0) = table[(w0 >> 53) as usize];
-                    let (s1, b1, n1) = table[(w1 >> 53) as usize];
-                    let (s2, b2, n2) = table[(w2 >> 53) as usize];
-                    let (s3, b3, n3) = table[(w3 >> 53) as usize];
-                    out0[p0..p0 + 2].copy_from_slice(&s0.to_le_bytes());
-                    out1[p1..p1 + 2].copy_from_slice(&s1.to_le_bytes());
-                    out2[p2..p2 + 2].copy_from_slice(&s2.to_le_bytes());
-                    out3[p3..p3 + 2].copy_from_slice(&s3.to_le_bytes());
-                    p0 += usize::from(n0);
-                    p1 += usize::from(n1);
-                    p2 += usize::from(n2);
-                    p3 += usize::from(n3);
-                    w0 <<= b0;
-                    w1 <<= b1;
-                    w2 <<= b2;
-                    w3 <<= b3;
-                    c0 += u32::from(b0);
-                    c1 += u32::from(b1);
-                    c2 += u32::from(b2);
-                    c3 += u32::from(b3);
+                    let e0 = table[(w0 >> 53) as usize];
+                    let e1 = table[(w1 >> 53) as usize];
+                    let e2 = table[(w2 >> 53) as usize];
+                    let e3 = table[(w3 >> 53) as usize];
+                    out0[p0..p0 + 2].copy_from_slice(&e0.seq.to_le_bytes());
+                    out1[p1..p1 + 2].copy_from_slice(&e1.seq.to_le_bytes());
+                    out2[p2..p2 + 2].copy_from_slice(&e2.seq.to_le_bytes());
+                    out3[p3..p3 + 2].copy_from_slice(&e3.seq.to_le_bytes());
+                    p0 += usize::from(e0.emitted);
+                    p1 += usize::from(e1.emitted);
+                    p2 += usize::from(e2.emitted);
+                    p3 += usize::from(e3.emitted);
+                    w0 <<= e0.bits;
+                    w1 <<= e1.bits;
+                    w2 <<= e2.bits;
+                    w3 <<= e3.bits;
+                    c0 += u32::from(e0.bits);
+                    c1 += u32::from(e1.bits);
+                    c2 += u32::from(e2.bits);
+                    c3 += u32::from(e3.bits);
                 }
                 r0.advance_consumed(c0);
                 r1.advance_consumed(c1);
@@ -990,7 +1160,7 @@ impl DecodeTable {
                 r3.advance_consumed(c3);
             }
         } else {
-            let Ok(table) = <&[SingleDecodeEntry; TABLE_LEN]>::try_from(self.single.as_slice())
+            let Ok(table) = <&[SingleDecodeEntry; TABLE_LEN]>::try_from(self.single_entries())
             else {
                 return Ok(());
             };
@@ -1049,7 +1219,7 @@ impl DecodeTable {
     }
 }
 
-fn prefer_double(dst_size: usize, src_size: usize) -> bool {
+pub(crate) fn prefer_double(dst_size: usize, src_size: usize) -> bool {
     (1..=MAX_BLOCK_SIZE).contains(&dst_size) && select_decoder(dst_size, src_size)
 }
 

@@ -1801,27 +1801,37 @@ type BuildBlockEntropyStats = fn(
     &mut [u32],
 ) -> Result<BlockEntropyMetadata>;
 
+const LL_CODE_TABLE: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20,
+    20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+];
+
+const ML_CODE_TABLE: [u8; 128] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37, 38, 38,
+    38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42,
+    42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+    42, 42, 42, 42, 42, 42,
+];
+
+#[inline(always)]
 const fn literal_length_code(length: u32) -> u8 {
-    match length {
-        0..=15 => length as u8,
-        16..=23 => 16 + ((length - 16) / 2) as u8,
-        24..=31 => 20 + ((length - 24) / 4) as u8,
-        32..=47 => 22 + ((length - 32) / 8) as u8,
-        48..=63 => 24,
-        _ => (length.ilog2() + 19) as u8,
+    if length < 64 {
+        LL_CODE_TABLE[length as usize]
+    } else {
+        (length.ilog2() + 19) as u8
     }
 }
 
 /// Maps the stored match length (minus `MIN_MATCH`) to its entropy symbol.
+#[inline(always)]
 const fn match_length_code(length_base: u32) -> u8 {
-    match length_base {
-        0..=31 => length_base as u8,
-        32..=39 => 32 + ((length_base - 32) / 2) as u8,
-        40..=47 => 36 + ((length_base - 40) / 4) as u8,
-        48..=63 => 38 + ((length_base - 48) / 8) as u8,
-        64..=95 => 40 + ((length_base - 64) / 16) as u8,
-        96..=127 => 42,
-        _ => (length_base.ilog2() + 36) as u8,
+    if length_base < 128 {
+        ML_CODE_TABLE[length_base as usize]
+    } else {
+        (length_base.ilog2() + 36) as u8
     }
 }
 
@@ -5359,7 +5369,7 @@ fn seq_to_codes(store: &mut SequenceStore) -> bool {
         .zip(&mut store.offset_codes)
         .zip(&mut store.match_length_codes)
     {
-        let offset_code = seq.offset_base.ilog2() as u8;
+        let offset_code = (31 - (seq.offset_base | 1).leading_zeros()) as u8;
         *ll_out = literal_length_code(u32::from(seq.literal_length));
         *of_out = offset_code;
         *ml_out = match_length_code(u32::from(seq.match_length_base));
