@@ -518,7 +518,8 @@ pub(super) fn decode_literals_block(
                     .map_err(entropy_error)?;
             } else {
                 let (weights, consumed) = huffman::read_weights(payload).map_err(entropy_error)?;
-                let use_double = huffman::prefer_double(literals.len(), payload.len());
+                let use_double = matches!(streams, huffman::Streams::Four)
+                    && huffman::prefer_double(literals.len(), payload.len());
                 let table = huffman::DecodeTable::from_weights_with_mode(&weights, use_double)
                     .map_err(entropy_error)?;
                 table

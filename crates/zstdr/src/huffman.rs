@@ -714,8 +714,14 @@ impl DecodeTable {
         if depth <= DECODER_FAST_TABLE_LOG {
             let single = zstdr_accel::HufFastSingleTable::from_weights(depth, &weights.weights)
                 .ok_or(CodecError::CorruptionDetected)?;
-            let double =
-                build_double.then(|| zstdr_accel::HufFastDoubleTable::from_single(&single));
+            let double = if build_double {
+                Some(
+                    zstdr_accel::HufFastDoubleTable::from_single(&single)
+                        .ok_or(CodecError::AllocationFailed)?,
+                )
+            } else {
+                None
+            };
             return Ok(Self {
                 log: DECODER_FAST_TABLE_LOG,
                 storage: DecodeTableStorage::Fast { single, double },

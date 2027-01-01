@@ -1179,7 +1179,9 @@ impl HufFastSingleTable {
         if end != HUF_FAST_TABLE_LEN {
             return None;
         }
-        let mut entries = vec![HufSingleEntry::default(); HUF_FAST_TABLE_LEN];
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(HUF_FAST_TABLE_LEN).ok()?;
+        entries.resize(HUF_FAST_TABLE_LEN, HufSingleEntry::default());
         for (symbol, &w) in weights.iter().enumerate() {
             if w == 0 {
                 continue;
@@ -1214,8 +1216,11 @@ pub struct HufFastDoubleTable {
 
 impl HufFastDoubleTable {
     /// Builds a validated X2 table directly from a validated X1 table.
-    pub fn from_single(single: &HufFastSingleTable) -> Self {
-        let mut entries = Vec::with_capacity(HUF_FAST_TABLE_LEN);
+    ///
+    /// Returns `None` if allocation fails.
+    pub fn from_single(single: &HufFastSingleTable) -> Option<Self> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(HUF_FAST_TABLE_LEN).ok()?;
         let s_ptr = single.entries.as_ptr();
         let d_ptr: *mut HufDoubleEntry = entries.as_mut_ptr();
         const MASK: usize = HUF_FAST_TABLE_LEN - 1;
@@ -1247,7 +1252,7 @@ impl HufFastDoubleTable {
             }
             entries.set_len(HUF_FAST_TABLE_LEN);
         }
-        Self { entries }
+        Some(Self { entries })
     }
 
     #[inline(always)]
@@ -2035,7 +2040,7 @@ mod tests {
         weights[b'a' as usize] = 1;
         weights[b'b' as usize] = 1;
         let fast_single = HufFastSingleTable::from_weights(1, &weights).unwrap();
-        let fast_double = HufFastDoubleTable::from_single(&fast_single);
+        let fast_double = HufFastDoubleTable::from_single(&fast_single).unwrap();
         assert_eq!(fast_single.as_slice().len(), HUF_FAST_TABLE_LEN);
         assert_eq!(fast_double.as_slice().len(), HUF_FAST_TABLE_LEN);
         assert_eq!(fast_double.as_slice()[0].seq, u16::from_le_bytes(*b"aa"));
@@ -2046,7 +2051,7 @@ mod tests {
         // Depth-11 tree has 11-bit symbols whose X2 entries emit only 1 symbol.
         let deep_weights = [1u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let deep_single = HufFastSingleTable::from_weights(11, &deep_weights).unwrap();
-        let deep_double = HufFastDoubleTable::from_single(&deep_single);
+        let deep_double = HufFastDoubleTable::from_single(&deep_single).unwrap();
         assert_eq!(deep_double.as_slice()[0].emitted, 1);
         assert_eq!(deep_double.as_slice()[0].bits, 11);
     }
@@ -2057,7 +2062,7 @@ mod tests {
         weights[b'a' as usize] = 1;
         weights[b'b' as usize] = 1;
         let single = HufFastSingleTable::from_weights(1, &weights).unwrap();
-        let double = HufFastDoubleTable::from_single(&single);
+        let double = HufFastDoubleTable::from_single(&single).unwrap();
 
         let src = [0xAAu8; 32];
         let srcs = [&src[..], &src[..], &src[..], &src[..]];
@@ -2137,6 +2142,9 @@ mod tests {
         );
         assert_eq!(w2, [10; 4]);
         assert_eq!(ptrs, [0; 4]);
+        // 0xAA = 0b1010_1010 -> MSB-first bits 1,0,1,0... decode to "bababababa".
+        assert_eq!(&d0, b"bababababa");
+        assert_eq!(&d3, b"bababababa");
 
         let mut ptrs = [8; 4];
         let mut bits = [64; 4];
@@ -2154,6 +2162,45 @@ mod tests {
         );
         assert_eq!(w1, [5; 4]);
         assert_eq!(ptrs, [0; 4]);
+        assert_eq!(&d0, b"babab");
+        assert_eq!(&d3, b"babab");
+
+        // Depth-11 tree mixes 1-symbol (11-bit: sym 0 = 0b00000000000, sym 1 = 0b00000000001)
+        // and 2-symbol (1-bit: sym 11 = 0b1) X2 entries.
+        let deep_weights = [1u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let deep_single = HufFastSingleTable::from_weights(11, &deep_weights).unwrap();
+        let deep_double = HufFastDoubleTable::from_single(&deep_single).unwrap();
+        // Top-to-bottom bits of u64:
+        // step 1: 0b0000_0000_000 (11b -> sym 0, emitted=1)
+        // step 2: 0b1, 0b1        (2b  -> sym 11, sym 11, emitted=2)
+        // step 3: 0b0000_0000_001 (11b -> sym 1, emitted=1)
+        // step 4: 0b1, 0b1        (2b  -> sym 11, sym 11, emitted=2)
+        // step 5: 0b1, 0b1        (2b  -> sym 11, sym 11, emitted=2)
+        // Total = 28 bits, 8 emitted symbols: [0, 11, 11, 1, 11, 11, 11, 11].
+        let word: u64 = (0b11u64 << 51) | (1u64 << 40) | (0b1111u64 << 36);
+        let mut deep_src = [0u8; 16];
+        deep_src[0..8].copy_from_slice(&word.to_le_bytes());
+        let deep_srcs = [&deep_src[..]; 4];
+        let mut ptrs = [8; 4];
+        let mut containers = [0u64; 4];
+        let mut bits = [64; 4];
+        let mut out0 = [0u8; 16];
+        let mut out1 = [0u8; 16];
+        let mut out2 = [0u8; 16];
+        let mut out3 = [0u8; 16];
+        let written = huf_decompress_4x2_fast(
+            &deep_double,
+            deep_srcs,
+            &mut ptrs,
+            &mut containers,
+            &mut bits,
+            [&mut out0, &mut out1, &mut out2, &mut out3],
+        );
+        assert_eq!(written, [8; 4]);
+        assert_eq!(bits, [28; 4]);
+        let expected = [0u8, 11, 11, 1, 11, 11, 11, 11];
+        assert_eq!(&out0[..8], &expected);
+        assert_eq!(&out3[..8], &expected);
     }
 
     #[test]
@@ -2523,5 +2570,157 @@ mod tests {
             0,
         );
         assert!(bad.invalid);
+
+        // Bit-exact verification against a scalar reference encoder with non-trivial FSE tables.
+        let mut ll_tr = [FlatSymbolTransform::default(); 64];
+        let mut of_tr = [FlatSymbolTransform::default(); 64];
+        let mut ml_tr = [FlatSymbolTransform::default(); 64];
+        let mut ll_st = [0u16; 512];
+        let mut of_st = [0u16; 512];
+        let mut ml_st = [0u16; 512];
+        for i in 0..512 {
+            ll_st[i] = ((i * 5 + 3) & 63) as u16;
+            of_st[i] = ((i * 3 + 7) & 31) as u16;
+            ml_st[i] = ((i * 7 + 1) & 63) as u16;
+        }
+        for sym in 0..64 {
+            ll_tr[sym] = FlatSymbolTransform {
+                delta_find_state: (sym as i32) & 7,
+                delta_nb_bits: (3u32 << 16) | 1,
+            };
+            of_tr[sym] = FlatSymbolTransform {
+                delta_find_state: (sym as i32) & 3,
+                delta_nb_bits: (2u32 << 16) | 1,
+            };
+            ml_tr[sym] = FlatSymbolTransform {
+                delta_find_state: (sym as i32) & 7,
+                delta_nb_bits: (4u32 << 16) | 1,
+            };
+        }
+        let test_seqs = [
+            RawSeq {
+                offset_base: 0x1234,
+                literal_length: 0x05A3,
+                match_length_base: 0x01C7,
+            },
+            RawSeq {
+                offset_base: 0x002B,
+                literal_length: 0x0015,
+                match_length_base: 0x0031,
+            },
+            RawSeq {
+                offset_base: 0x7FFF_1234,
+                literal_length: 0xBEEF,
+                match_length_base: 0xCAFE,
+            },
+        ];
+        let test_ll = [26u8, 18, 35];
+        let test_of = [12u8, 5, 30];
+        let test_ml = [44u8, 37, 52];
+
+        let mut fast_dst = [0u8; 128];
+        let fast = encode_sequences_fast(
+            &mut fast_dst,
+            &test_seqs,
+            &test_ll,
+            &test_of,
+            &test_ml,
+            &ll_tr,
+            &ll_st,
+            u64::MAX,
+            &of_tr,
+            &of_st,
+            u64::MAX,
+            &ml_tr,
+            &ml_st,
+            u64::MAX,
+            19,
+            11,
+            23,
+        );
+        assert!(!fast.invalid);
+        assert_eq!(fast.remaining, 0);
+
+        // Reference bit-by-bit LSB-first encoder.
+        let mut ref_bits = Vec::<u8>::new();
+        let push_bits = |bits: &mut Vec<u8>, val: u64, width: u32| {
+            for k in 0..width {
+                bits.push(((val >> k) & 1) as u8);
+            }
+        };
+        let last = test_seqs.len() - 1;
+        push_bits(
+            &mut ref_bits,
+            u64::from(test_seqs[last].literal_length),
+            u32::from(LL_BITS_64[usize::from(test_ll[last])]),
+        );
+        push_bits(
+            &mut ref_bits,
+            u64::from(test_seqs[last].match_length_base),
+            u32::from(ML_BITS_64[usize::from(test_ml[last])]),
+        );
+        push_bits(
+            &mut ref_bits,
+            u64::from(test_seqs[last].offset_base),
+            u32::from(test_of[last] & 31),
+        );
+        let (mut r_ll, mut r_of, mut r_ml) = (19u32, 11u32, 23u32);
+        for idx in (0..last).rev() {
+            let of_w =
+                (r_of.wrapping_add(of_tr[usize::from(test_of[idx])].delta_nb_bits) >> 16) & 15;
+            push_bits(&mut ref_bits, u64::from(r_of), of_w);
+            r_of = u32::from(
+                of_st[(((r_of >> of_w) as i32)
+                    .wrapping_add(of_tr[usize::from(test_of[idx])].delta_find_state)
+                    as usize)
+                    & 511],
+            );
+
+            let ml_w =
+                (r_ml.wrapping_add(ml_tr[usize::from(test_ml[idx])].delta_nb_bits) >> 16) & 15;
+            push_bits(&mut ref_bits, u64::from(r_ml), ml_w);
+            r_ml = u32::from(
+                ml_st[(((r_ml >> ml_w) as i32)
+                    .wrapping_add(ml_tr[usize::from(test_ml[idx])].delta_find_state)
+                    as usize)
+                    & 511],
+            );
+
+            let ll_w =
+                (r_ll.wrapping_add(ll_tr[usize::from(test_ll[idx])].delta_nb_bits) >> 16) & 15;
+            push_bits(&mut ref_bits, u64::from(r_ll), ll_w);
+            r_ll = u32::from(
+                ll_st[(((r_ll >> ll_w) as i32)
+                    .wrapping_add(ll_tr[usize::from(test_ll[idx])].delta_find_state)
+                    as usize)
+                    & 511],
+            );
+
+            push_bits(
+                &mut ref_bits,
+                u64::from(test_seqs[idx].literal_length),
+                u32::from(LL_BITS_64[usize::from(test_ll[idx])]),
+            );
+            push_bits(
+                &mut ref_bits,
+                u64::from(test_seqs[idx].match_length_base),
+                u32::from(ML_BITS_64[usize::from(test_ml[idx])]),
+            );
+            push_bits(
+                &mut ref_bits,
+                u64::from(test_seqs[idx].offset_base),
+                u32::from(test_of[idx] & 31),
+            );
+        }
+        assert_eq!(
+            (fast.ll_state, fast.of_state, fast.ml_state),
+            (r_ll, r_of, r_ml)
+        );
+        let mut fast_bits = Vec::<u8>::new();
+        for &byte in &fast_dst[..fast.written] {
+            push_bits(&mut fast_bits, u64::from(byte), 8);
+        }
+        push_bits(&mut fast_bits, fast.container, fast.bit_pos);
+        assert_eq!(fast_bits, ref_bits);
     }
 }
