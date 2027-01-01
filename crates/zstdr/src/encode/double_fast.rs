@@ -1097,8 +1097,14 @@ mod tests {
             let source_start = source_end - input.len() as u32;
             let source = source_start..source_end;
 
+            let make_store = || SequenceStore {
+                max_sequences: (input.len() / 4).max(64),
+                max_literals: input.len().max(64),
+                ..SequenceStore::default()
+            };
+
             // Safe reference path.
-            let mut safe_store = sequence_store();
+            let mut safe_store = make_store();
             let mut safe_reps = init_reps;
             let low =
                 safe_state.get_lowest_match_index(source.end, safe_state.parameters.window_log);
@@ -1126,7 +1132,7 @@ mod tests {
             .unwrap();
 
             // Accel path via compress_block_double_fast_ext_dict_generic.
-            let mut accel_store = sequence_store();
+            let mut accel_store = make_store();
             let mut accel_reps = init_reps;
             let accel_trailing = compress_block_double_fast_ext_dict_generic::<MLS>(
                 &mut accel_state,
@@ -1166,7 +1172,12 @@ mod tests {
         let dict = b"01234567abcdefghXYZ!abcdefghijklmnoPQRSTUVWX98765432";
         let input = b"ZabcdefghijklmnoPQRSTUVWXabcdefghabcdefgh!1234567890123456789";
 
-        // 2) Incompressible data.
+        // 2) Exact overlap boundary: at ip = 0, p1_avail = 1; rep1 = 5 -> need = 4 (hit),
+        //    rep1 = 4 -> need = 3 (must be rejected by ZSTD_index_overlap_check).
+        let overlap_dict = b"01234567ABCD";
+        let overlap_input = b"!ABCD!ABCD!ABCD!12345678";
+
+        // 3) Incompressible data.
         let mut s = 0x1234_5678_9ABC_DEF0u64;
         let mut incomp = vec![0u8; 4096];
         for b in &mut incomp {
@@ -1174,16 +1185,57 @@ mod tests {
             *b = (s >> 56) as u8;
         }
 
+        // 4) Long-length (> 64 KiB) match crossing dict -> prefix and > 64 KiB literals.
+        let long_dict = b"01234567AAAAAAAA";
+        let mut long_match_input = vec![b'A'; 70_000];
+        long_match_input.extend_from_slice(b"tail12345678");
+        let mut long_lit_input = vec![0u8; 66_000];
+        for (idx, b) in long_lit_input.iter_mut().enumerate() {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(idx as u64 | 1);
+            *b = (s >> 56) as u8;
+        }
+        long_lit_input.extend_from_slice(b"01234567AAAAAAAA01234567AAAAAAAA");
+
         for (d, i, reps) in [
             (&dict[..], &input[..], [1, 4, 8]),
             (&dict[..], &input[..], [12, 20, 8]),
+            (&overlap_dict[..], &overlap_input[..], [5, 4, 8]),
+            (&overlap_dict[..], &overlap_input[..], [4, 5, 8]),
             (&dict[..], &incomp[..], [1, 4, 8]),
             (&dict[..], &b"short"[..], [1, 4, 8]),
+            (&b"01234567"[..], &b"123456789"[..], [1, 4, 8]),
+            (&long_dict[..], &long_match_input[..], [1, 4, 8]),
+            (&long_dict[..], &long_lit_input[..], [1, 4, 8]),
         ] {
             check_mls::<4>(d, i, reps);
             check_mls::<5>(d, i, reps);
             check_mls::<6>(d, i, reps);
             check_mls::<7>(d, i, reps);
         }
+
+        // Also test prefix.len() == 9 with an empty dictionary directly on zstdr_accel.
+        let mut htab = vec![0u32; 1 << 8];
+        let mut ctab = vec![0u32; 1 << 8];
+        let mut seqs = Vec::with_capacity(16);
+        let mut lits = Vec::with_capacity(32);
+        let mut offsets = [1usize, 4usize];
+        let (trailing, long_len) = zstdr_accel::compress_block_double_fast_ext_dict::<4>(
+            b"123456789",
+            16,
+            &[],
+            16,
+            16,
+            8,
+            8,
+            &mut htab,
+            &mut ctab,
+            &mut offsets,
+            &mut seqs,
+            &mut lits,
+        );
+        assert_eq!(trailing, 9);
+        assert_eq!(long_len, zstdr_accel::RawLongLength::None);
     }
 }

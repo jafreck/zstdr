@@ -1124,7 +1124,7 @@ impl MtContext {
                         self.target_section_size.min(SPECULATIVE_PRE_RESERVE_CAP),
                         |rem| rem.min(self.target_section_size),
                     );
-                self.input.try_reserve(target.max(point.to_load))?;
+                self.input.try_reserve_exact(target.max(point.to_load))?;
             } else {
                 self.input.try_reserve(point.to_load)?;
             }
