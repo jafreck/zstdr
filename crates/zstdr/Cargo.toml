@@ -17,7 +17,7 @@ default = ["unsafe-accel"]
 unsafe-accel = ["dep:zstdr-accel"]
 
 [dependencies]
-zstdr-accel = { version = "0.2.1", path = "../zstdr-accel", optional = true }
+zstdr-accel = { version = "0.3.0", path = "../zstdr-accel", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

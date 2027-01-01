@@ -46,7 +46,7 @@ For a 100% safe build with zero `unsafe` anywhere in the dependency graph, disab
 
 ```toml
 [dependencies]
-zstdr = { version = "0.2.1", default-features = false }
+zstdr = { version = "0.3.0", default-features = false }
 ```
 
 See [docs.rs/zstdr](https://docs.rs/zstdr) and [`docs/api-reference.md`](docs/api-reference.md) for streaming, prepared dictionaries, dictionary training (`zstdr::train`), and legacy frame decoding (`zstdr::legacy`).

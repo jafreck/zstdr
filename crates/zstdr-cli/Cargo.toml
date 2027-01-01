@@ -21,7 +21,7 @@ name = "zstd"
 path = "src/main.rs"
 
 [dependencies]
-zstdr = { version = "0.2.1", path = "../zstdr", default-features = false }
+zstdr = { version = "0.3.0", path = "../zstdr", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true
