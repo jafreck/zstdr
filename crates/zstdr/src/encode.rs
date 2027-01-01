@@ -276,6 +276,7 @@ fn validate_seq_store(store: &SequenceStore, parameters: &CompressionParameters)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BuildSeqStore {
     Compress,
+    AllLiterals,
     NoCompress,
 }
 
@@ -424,11 +425,111 @@ fn reset_compressed_block_state(state: &mut CompressedBlockState) {
     *state = CompressedBlockState::default();
 }
 
+/// Contiguous history buffer with O(1) prefix trimming (avoids per-block
+/// `Vec::drain` memmoves while keeping live bytes contiguous for matchers).
+#[derive(Debug, Default, Eq)]
+struct WindowBuf {
+    data: Vec<u8>,
+    start: usize,
+}
+
+impl WindowBuf {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.data[self.start..]
+    }
+
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.data.clear();
+        self.start = 0;
+    }
+
+    fn from_slice(src: &[u8]) -> Result<Self> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(src.len())?;
+        data.extend_from_slice(src);
+        Ok(Self { data, start: 0 })
+    }
+
+    fn append(&mut self, input: &[u8]) -> Result<()> {
+        let live = self.data.len() - self.start;
+        if self.start != 0 && self.data.capacity() - self.data.len() < input.len() {
+            debug_assert!(live > 0);
+            if self.start >= (live / 2).max(input.len()).max(4096) {
+                self.data.copy_within(self.start.., 0);
+                self.data.truncate(live);
+                self.start = 0;
+            }
+        }
+        self.data.try_reserve(input.len())?;
+        self.data.extend_from_slice(input);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn retain_suffix(&mut self, limit: u64) {
+        let live = self.data.len() - self.start;
+        let discard = (live as u64).saturating_sub(limit) as usize;
+        if discard != 0 {
+            self.start += discard;
+            if self.start == self.data.len() {
+                self.data.clear();
+                self.start = 0;
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for WindowBuf {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for WindowBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[u8]> for WindowBuf {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for WindowBuf {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for WindowBuf {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == &other[..]
+    }
+}
+
+impl PartialEq<Vec<u8>> for WindowBuf {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 #[derive(Debug)]
 struct Window {
     /// Retained prefix bytes ending at `next_index` in the logical window.
-    prefix: Vec<u8>,
-    external_dictionary: Vec<u8>,
+    prefix: WindowBuf,
+    external_dictionary: WindowBuf,
     // Addresses are used only to compare source ranges, never to read history.
     prefix_source_end: Option<usize>,
     dictionary_source_end: Option<usize>,
@@ -442,8 +543,8 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
-            prefix: Vec::new(),
-            external_dictionary: Vec::new(),
+            prefix: WindowBuf::default(),
+            external_dictionary: WindowBuf::default(),
             prefix_source_end: None,
             dictionary_source_end: None,
             next_index: u64::from(WINDOW_START_INDEX),
@@ -2657,15 +2758,9 @@ impl Encoder {
 
 fn copy_dictionary_window(to: &mut MatchState, from: &MatchState) -> Result<()> {
     let window = &from.window;
-    let copy_history = |history: &[u8]| -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(history.len())?;
-        bytes.extend_from_slice(history);
-        Ok(bytes)
-    };
     to.window = Window {
-        prefix: copy_history(&window.prefix)?,
-        external_dictionary: copy_history(&window.external_dictionary)?,
+        prefix: WindowBuf::from_slice(&window.prefix)?,
+        external_dictionary: WindowBuf::from_slice(&window.external_dictionary)?,
         prefix_source_end: window.prefix_source_end,
         dictionary_source_end: window.dictionary_source_end,
         next_index: window.next_index,
@@ -3064,7 +3159,7 @@ impl Encoder {
         }
 
         fn window_bytes(window: &Window) -> usize {
-            vector_bytes(&window.prefix) + vector_bytes(&window.external_dictionary)
+            window.prefix.capacity() + window.external_dictionary.capacity()
         }
 
         // The Rust context lives outside its workspace, even with fixed backing.
@@ -4946,11 +5041,8 @@ const CHUNKSIZE_MAX: u32 = u32::MAX - CURRENT_MAX;
 const WINDOW_OVERFLOW_CORRECT_FREQUENTLY: bool = false;
 const _: () = assert!(DUBT_UNSORTED_MARK < WINDOW_START_INDEX);
 
-fn retain_window_suffix(bytes: &mut Vec<u8>, limit: u64) {
-    let discard = (bytes.len() as u64).saturating_sub(limit) as usize;
-    if discard != 0 {
-        bytes.drain(..discard);
-    }
+fn retain_window_suffix(bytes: &mut WindowBuf, limit: u64) {
+    bytes.retain_suffix(limit);
 }
 
 impl Window {
@@ -5100,21 +5192,18 @@ impl Window {
             .checked_add(input.len() as u64)
             .ok_or(CodecError::FrameIndexTooLarge)?;
 
-        if contiguous {
-            self.prefix.try_reserve(input.len())?;
-        } else {
+        if !contiguous {
             let previous_end =
                 u32::try_from(self.next_index).map_err(|_| CodecError::FrameIndexTooLarge)?;
-            let mut prefix = Vec::new();
-            prefix.try_reserve_exact(input.len())?;
-            self.external_dictionary = std::mem::replace(&mut self.prefix, prefix);
+            std::mem::swap(&mut self.external_dictionary, &mut self.prefix);
+            self.prefix.clear();
             self.low_limit = self.dictionary_limit;
             self.dictionary_limit = previous_end;
             if self.dictionary_limit - self.low_limit < HASH_READ_SIZE as u32 {
                 self.low_limit = self.dictionary_limit;
             }
         }
-        self.prefix.extend_from_slice(input);
+        self.prefix.append(input)?;
         self.next_index = next_index;
         if let Some(overwritten) = overwritten {
             if !overwritten.is_empty()
@@ -5408,6 +5497,18 @@ fn entropy_compress_seq_store_internal(
     next: &mut CompressionEntropyTables,
     params: &ContextParameters,
 ) -> Result<Option<usize>> {
+    entropy_compress_seq_store_body(dst, external_literals, store, previous, next, params, false)
+}
+
+fn entropy_compress_seq_store_body(
+    dst: &mut [u8],
+    external_literals: Option<&[u8]>,
+    store: &mut SequenceStore,
+    previous: &CompressionEntropyTables,
+    next: &mut CompressionEntropyTables,
+    params: &ContextParameters,
+    skip_raw_on_zero_seq: bool,
+) -> Result<Option<usize>> {
     use crate::wire::LONG_SEQUENCE_COUNT_BASE;
 
     fn encoding_table(table: &FseEncodingTable) -> Result<&fse::EncodeTable> {
@@ -5424,7 +5525,8 @@ fn entropy_compress_seq_store_internal(
     let literals = external_literals.unwrap_or(&store.literals);
     let suspect_incompressible =
         count == 0 || literals.len() / count >= SUSPECT_UNCOMPRESSIBLE_LITERAL_RATIO;
-    let literal_size = literals::compress_literals(
+    let skip_raw_copy = skip_raw_on_zero_seq && count == 0;
+    let Some(literal_size) = literals::compress_literals_or_skip_raw(
         dst,
         literals,
         &previous.huffman,
@@ -5432,7 +5534,11 @@ fn entropy_compress_seq_store_internal(
         strategy,
         literals_compression_is_disabled(params.options.literal_compression, &params.compression),
         suspect_incompressible,
-    )?;
+        skip_raw_copy,
+    )?
+    else {
+        return Ok(None);
+    };
     let sequence_dst = &mut dst[literal_size..];
     if sequence_dst.len() < 4 {
         return Err(CodecError::DestinationTooSmall);
@@ -5498,13 +5604,16 @@ fn entropy_compress_seq_store_with_ext_lit_buffer(
     next: &mut CompressionEntropyTables,
     params: &ContextParameters,
 ) -> Result<Option<usize>> {
-    let written = match entropy_compress_seq_store_internal(
+    let lit_len = external_literals.unwrap_or(&store.literals).len();
+    let skip_raw_on_zero_seq = block_size <= dst.len() && lit_len >= block_size;
+    let written = match entropy_compress_seq_store_body(
         dst,
         external_literals,
         store,
         previous,
         next,
         params,
+        skip_raw_on_zero_seq,
     ) {
         Err(CodecError::DestinationTooSmall) if block_size <= dst.len() => return Ok(None),
         result => result?,
@@ -7236,8 +7345,8 @@ mod compression_internal_tests {
     fn overflow_correction_preserves_the_cycle_and_history_distances() {
         let current = (CURRENT_MAX + 64) & !15;
         let mut window = Window {
-            prefix: b"next".to_vec(),
-            external_dictionary: b"previous".to_vec(),
+            prefix: WindowBuf::from_slice(b"next").unwrap(),
+            external_dictionary: WindowBuf::from_slice(b"previous").unwrap(),
             next_index: u64::from(current + 4),
             dictionary_limit: current,
             low_limit: current - 8,
@@ -7261,7 +7370,7 @@ mod compression_internal_tests {
     fn window_registers_a_wide_segment_end_before_blockwise_correction() {
         let current = CURRENT_MAX;
         let mut window = Window {
-            prefix: b"prefix".to_vec(),
+            prefix: WindowBuf::from_slice(b"prefix").unwrap(),
             next_index: u64::from(u32::MAX) - 1,
             dictionary_limit: current - 8,
             low_limit: current - 8,
@@ -7282,6 +7391,100 @@ mod compression_internal_tests {
         assert_eq!(window.update(b"new", false, None), Ok(false));
         assert_eq!(window.dictionary_limit, rebased_end);
         assert_eq!(window.external_dictionary, b"prefixnext");
+    }
+
+    #[test]
+    fn window_buf_trims_compacts_lazily_and_resets_when_empty() {
+        let mut buf = WindowBuf::default();
+        let chunk = vec![0x42u8; 64 * 1024];
+        for i in 0..8u8 {
+            let block = vec![i; 64 * 1024];
+            buf.append(&block).unwrap();
+            buf.retain_suffix(128 * 1024);
+            assert_eq!(buf.len(), ((i as usize + 1) * 64 * 1024).min(128 * 1024));
+        }
+        // Latest 128 KiB must equal blocks 6 and 7 exactly.
+        assert!(buf[..64 * 1024].iter().all(|&b| b == 6));
+        assert!(buf[64 * 1024..].iter().all(|&b| b == 7));
+        // Capacity stays bounded rather than growing unboundedly across trims.
+        let cap_before = buf.capacity();
+        for _ in 0..16 {
+            buf.append(&chunk).unwrap();
+            buf.retain_suffix(128 * 1024);
+        }
+        assert!(buf.capacity() <= cap_before * 2);
+
+        // Retaining 0 bytes resets start and len immediately.
+        buf.retain_suffix(0);
+        assert!(buf.is_empty());
+        assert_eq!(buf.start, 0);
+        assert_eq!(buf.data.len(), 0);
+
+        // Small window (window_log = 10 -> 1 KiB) compacts before ballooning capacity.
+        let mut small = WindowBuf::default();
+        let small_chunk = [0xABu8; 512];
+        for _ in 0..64 {
+            small.append(&small_chunk).unwrap();
+            small.retain_suffix(1024);
+        }
+        assert_eq!(small.len(), 1024);
+        assert!(
+            small.capacity() <= 16 * 1024,
+            "small window capacity ballooned to {}",
+            small.capacity()
+        );
+    }
+
+    #[test]
+    fn all_literals_fast_path_preserves_dst_too_small_and_block_transitions() {
+        // Build an incompressible block of 4096 bytes.
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut incomp = vec![0u8; 4096];
+        for b in &mut incomp {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        let mut encoder = Encoder::new(EncoderOptions::default()).unwrap();
+        let mut dst = vec![0u8; compress_bound(incomp.len()).unwrap()];
+        let n = encoder.compress(&incomp, &mut dst).unwrap();
+        let mut restored = vec![0u8; incomp.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], incomp.as_slice());
+
+        // Destination smaller than raw block must still fail with DestinationTooSmall.
+        let mut short_dst = vec![0u8; incomp.len() - 1];
+        assert_eq!(
+            encoder.compress(&incomp, &mut short_dst),
+            Err(CodecError::DestinationTooSmall)
+        );
+
+        // Incompressible -> RLE -> compressible transitions across multiple blocks in one frame.
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&incomp);
+        multi.resize(multi.len() + 128 * 1024, 0x77);
+        let pattern = b"compressible repeated phrase for transitions 0123456789 ";
+        while multi.len() < 3 * 128 * 1024 {
+            multi.extend_from_slice(pattern);
+        }
+        let mut dst = vec![0u8; compress_bound(multi.len()).unwrap()];
+        let n = encoder.compress(&multi, &mut dst).unwrap();
+        let mut restored = vec![0u8; multi.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], multi.as_slice());
+
+        // Literal compression disabled on a 0-sequence block still round-trips.
+        let opts = EncoderOptions {
+            literal_compression: ParameterSwitch::Disable,
+            ..EncoderOptions::default()
+        };
+        let mut enc_nolit = Encoder::new(opts).unwrap();
+        let mut dst = vec![0u8; compress_bound(incomp.len()).unwrap()];
+        let n = enc_nolit.compress(&incomp, &mut dst).unwrap();
+        let mut restored = vec![0u8; incomp.len()];
+        let rn = crate::decode::decompress(&dst[..n], &mut restored).unwrap();
+        assert_eq!(&restored[..rn], incomp.as_slice());
     }
 }
 
@@ -8497,6 +8700,15 @@ pub mod opt;
 impl Encoder {
     /// Builds the sequence store for a block already registered in the match window.
     fn build_seq_store(&mut self, src: &[u8], block_start: u32) -> Result<BuildSeqStore> {
+        self.build_seq_store_inner(src, block_start, false)
+    }
+
+    fn build_seq_store_inner(
+        &mut self,
+        src: &[u8],
+        block_start: u32,
+        allow_external_all_literals: bool,
+    ) -> Result<BuildSeqStore> {
         use crate::wire::MIN_COMPRESSED_BLOCK_SIZE;
 
         if src.len() > MAX_BLOCK_SIZE {
@@ -8688,6 +8900,16 @@ impl Encoder {
             .len()
             .checked_sub(trailing)
             .ok_or(CodecError::WrongSourceSize)?;
+        if allow_external_all_literals
+            && tail == 0
+            && self.sequence_store.sequences.is_empty()
+            && self.sequence_store.literals.is_empty()
+        {
+            if trailing > self.sequence_store.max_literals {
+                return Err(CodecError::WorkspaceTooSmall);
+            }
+            return Ok(BuildSeqStore::AllLiterals);
+        }
         store_last_literals(&mut self.sequence_store, &src[tail..])?;
         validate_seq_store(&self.sequence_store, &params.compression);
         Ok(BuildSeqStore::Compress)
@@ -9365,7 +9587,8 @@ impl Encoder {
         block_start: u32,
         frame: bool,
     ) -> Result<Option<usize>> {
-        let outcome = self.build_seq_store(src, block_start)?;
+        let outcome =
+            self.build_seq_store_inner(src, block_start, self.sequence_collector.is_none())?;
         let block = self.block_state.as_mut().ok_or(CodecError::WrongStage)?;
         let result = if outcome == BuildSeqStore::NoCompress {
             if self.sequence_collector.is_some() {
@@ -9385,13 +9608,15 @@ impl Encoder {
                 .applied_parameters
                 .as_ref()
                 .ok_or(CodecError::WrongStage)?;
-            entropy_compress_seq_store(
+            let external_literals = (outcome == BuildSeqStore::AllLiterals).then_some(src);
+            entropy_compress_seq_store_with_ext_lit_buffer(
+                dst,
+                external_literals,
+                src.len(),
                 &mut self.sequence_store,
                 &block.previous.entropy,
                 &mut block.candidate.entropy,
                 params,
-                dst,
-                src.len(),
             )
             .and_then(|compressed| {
                 if frame && !self.first_block && compressed.unwrap_or(0) < 25 && is_rle(src) {
