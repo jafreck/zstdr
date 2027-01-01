@@ -2519,7 +2519,7 @@ impl Decoder {
         }
         self.advance_drained_stage();
 
-        if self.stream.hostage_byte {
+        if self.stream.hostage_byte && !matches!(self.stream.stage, StreamStage::Init) {
             if src.is_empty() {
                 self.stream.no_forward_progress += 1;
                 if self.stream.no_forward_progress >= NO_FORWARD_PROGRESS_MAX {
@@ -2708,7 +2708,7 @@ impl Decoder {
             PendingCompletion::Legacy { next_input_hint } => return next_input_hint,
             PendingCompletion::None => {}
         }
-        if self.stream.hostage_byte {
+        if self.stream.hostage_byte && !matches!(self.stream.stage, StreamStage::Init) {
             return 1;
         }
         let mut hint = self.next_src_size_to_decompress();
@@ -2970,11 +2970,16 @@ impl Decoder {
             self.stream.no_forward_progress = 0;
         }
 
+        if let PendingCompletion::Legacy { next_input_hint } = self.stream.pending_completion {
+            return Ok(DecodeStatus::InProgress { next_input_hint });
+        }
+
         let mut hint = self.next_src_size_to_decompress();
         if hint == 0 {
             if self.stream.pending_output.is_empty() {
                 if !self.stream.hostage_byte || ip < src.len() {
                     *src_pos += usize::from(self.stream.hostage_byte);
+                    self.stream.hostage_byte = false;
                     self.stream.stage = StreamStage::Init;
                     self.stream_active = false;
                     return Ok(DecodeStatus::FrameFinished);
@@ -4885,20 +4890,93 @@ mod borrowed_streaming_tests {
         assert_eq!(got, b"XYmodernZ");
         assert_eq!(frames, 4);
 
-        // 4) Legacy partial chunk via decode_step_borrowed then resumed via decode_step.
+        // 4) Legacy partial chunk via decode_step_borrowed then resumed via decode_step
+        //    with a 0-byte and 1-byte destination (must not underflow src_pos or arm hostage_byte).
         let v07_two_blocks = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x03ABC\x40\0\x03DEF\xc0\0\0";
         let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
         let s1 = dec.decode_step_borrowed(&v07_two_blocks[..12]).unwrap();
         let s1_consumed = s1.consumed;
         assert_eq!(s1.output, b"ABC");
         assert!(matches!(s1.status, DecodeStatus::InProgress { .. }));
-        dec.consume_output(1); // Leave "BC" buffered with PendingCompletion::Legacy.
+        let p0 = dec
+            .decode_step(&v07_two_blocks[s1_consumed..], &mut [])
+            .unwrap();
+        assert_eq!((p0.consumed, p0.produced), (0, 0));
+        assert!(matches!(p0.status, DecodeStatus::InProgress { .. }));
+        let mut one = [0u8; 1];
+        let p1 = dec
+            .decode_step(&v07_two_blocks[s1_consumed..], &mut one)
+            .unwrap();
+        assert_eq!((p1.consumed, p1.produced), (0, 1));
+        assert_eq!(one, *b"A");
+        assert!(matches!(p1.status, DecodeStatus::InProgress { .. }));
         let mut tail = [0u8; 16];
-        let p = dec
+        let p2 = dec
             .decode_step(&v07_two_blocks[s1_consumed..], &mut tail)
             .unwrap();
-        assert_eq!(&tail[..p.produced], b"BCDEF");
-        assert_eq!(p.status, DecodeStatus::FrameFinished);
+        assert_eq!(&tail[..p2.produced], b"BCDEF");
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+
+        // 5) decode_step completes a frame via hostage_byte -> decode_step_borrowed on next frame
+        //    must not swallow byte 0 of frame 2 or emit a bogus FrameFinished.
+        let frame2 = encode_frame(b"second frame after hostage byte", None, true, true);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let mut small = [0u8; 16];
+        let p1 = dec.decode_step(&frame, &mut small).unwrap();
+        assert!(p1.consumed < frame.len());
+        let mut rest_dst = vec![0u8; input.len()];
+        let p2 = dec
+            .decode_step(&frame[p1.consumed..], &mut rest_dst)
+            .unwrap();
+        assert_eq!(p2.status, DecodeStatus::FrameFinished);
+        assert!(!dec.stream.hostage_byte);
+        let (got2, frames2) =
+            decode_all_borrowed(&mut dec, &frame2, frame2.len(), usize::MAX).unwrap();
+        assert_eq!(got2, b"second frame after hostage byte");
+        assert_eq!(frames2, 1);
+    }
+
+    #[test]
+    fn borrowed_raw_blocks_across_ring_wrap_and_fixed_workspace() {
+        // Incrementally fed incompressible (raw) blocks crossing multiple ring wraps.
+        let mut state = 0xA5A5_5A5A_1357_9BDFu64;
+        let mut raw_input = vec![0u8; 512 * 1024 + 333];
+        for b in &mut raw_input {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        let compressed = encode_frame(&raw_input, Some(17), true, false);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) = decode_all_borrowed(&mut dec, &compressed, 7919, 13001).unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(got, raw_input);
+
+        // Fixed workspace: small modern frame fits within budget; tiny budget and legacy reject.
+        let small_frame = encode_frame(b"fixed workspace payload", Some(10), false, true);
+        let mut ok_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 512 * 1024).unwrap();
+        let (got_ws, frames_ws) =
+            decode_all_borrowed(&mut ok_ws, &small_frame, small_frame.len(), usize::MAX).unwrap();
+        assert_eq!(got_ws, b"fixed workspace payload");
+        assert_eq!(frames_ws, 1);
+
+        let mut tiny_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 64 * 1024).unwrap();
+        let large_frame = encode_frame(&vec![b'x'; 256 * 1024], Some(18), false, false);
+        assert_eq!(
+            tiny_ws.decode_step_borrowed(&large_frame),
+            Err(CodecError::AllocationFailed)
+        );
+
+        let v07 = b"\x27\xb5\x2f\xfd\x20\x01\x40\0\x01Z\xc0\0\0";
+        let mut legacy_ws =
+            Decoder::with_workspace_limit(DecoderOptions::default(), 512 * 1024).unwrap();
+        assert_eq!(
+            legacy_ws.decode_step_borrowed(v07),
+            Err(CodecError::AllocationFailed)
+        );
     }
 
     #[test]
