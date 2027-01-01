@@ -1237,5 +1237,101 @@ mod tests {
         );
         assert_eq!(trailing, 9);
         assert_eq!(long_len, zstdr_accel::RawLongLength::None);
+
+        // Subrange (LDM gap) path: block_start > prefix.start with pre-populated store.
+        let dict = b"01234567abcdefghXYZ!abcdefghijklmno";
+        let prefix_head = b"HEAD_PREFIX_DATA_abcdefgh_";
+        let gap = b"GAP_abcdefghijklmno_GAP_abcdefgh_END12345678";
+        let mut full_prefix = Vec::new();
+        full_prefix.extend_from_slice(prefix_head);
+        full_prefix.extend_from_slice(gap);
+
+        let mut safe_state = match_state();
+        safe_state.window.update(dict, true, None).unwrap();
+        let dict_end = safe_state.window.next_index as u32;
+        fill_double_hash_table(
+            &mut safe_state,
+            dict_end,
+            DictionaryTableLoad::Full,
+            TableFillPurpose::Context,
+        )
+        .unwrap();
+        safe_state.window.update(&full_prefix, false, None).unwrap();
+
+        let mut accel_state = match_state();
+        accel_state.window.update(dict, true, None).unwrap();
+        fill_double_hash_table(
+            &mut accel_state,
+            dict_end,
+            DictionaryTableLoad::Full,
+            TableFillPurpose::Context,
+        )
+        .unwrap();
+        accel_state
+            .window
+            .update(&full_prefix, false, None)
+            .unwrap();
+
+        let gap_end = safe_state.window.next_index as u32;
+        let gap_start = gap_end - gap.len() as u32;
+        let gap_range = gap_start..gap_end;
+
+        let make_prepop_store = || {
+            let mut st = SequenceStore {
+                max_sequences: 64,
+                max_literals: 256,
+                ..SequenceStore::default()
+            };
+            st.store_seq(b"seed", offset_to_offbase(4), 4).unwrap();
+            st
+        };
+
+        let mut safe_store = make_prepop_store();
+        let mut safe_reps = [1, 4, 8];
+        let low =
+            safe_state.get_lowest_match_index(gap_range.end, safe_state.parameters.window_log);
+        let boundary = safe_state.window.dictionary_limit.max(low);
+        let segment =
+            Segment::ending_at(&safe_state.window.external_dictionary, u64::from(boundary))
+                .unwrap()
+                .from(low as usize);
+        let prefix = Segment::for_block(&safe_state.window, &gap_range)
+            .unwrap()
+            .from(boundary as usize);
+        let tables = Tables {
+            long: &mut safe_state.hash_table,
+            short: &mut safe_state.chain_table,
+            parameters: safe_state.parameters,
+        };
+        let safe_trailing = compress_with_dictionary::<4>(
+            &mut safe_store,
+            &mut safe_reps,
+            tables,
+            prefix,
+            DictionarySearch::External(segment),
+            gap_range.start as usize,
+        )
+        .unwrap();
+
+        let mut accel_store = make_prepop_store();
+        let mut accel_reps = [1, 4, 8];
+        let accel_trailing = compress_block_double_fast_ext_dict_generic::<4>(
+            &mut accel_state,
+            &mut accel_store,
+            &mut accel_reps,
+            gap_range,
+        )
+        .unwrap();
+
+        assert_eq!(accel_trailing, safe_trailing);
+        assert_eq!(accel_reps, safe_reps);
+        assert_eq!(accel_store.literals, safe_store.literals);
+        assert_eq!(accel_store.sequences.len(), safe_store.sequences.len());
+        for (a, s) in accel_store.sequences.iter().zip(&safe_store.sequences) {
+            assert_eq!(
+                (a.offset_base, a.literal_length, a.match_length_base),
+                (s.offset_base, s.literal_length, s.match_length_base)
+            );
+        }
     }
 }

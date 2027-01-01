@@ -461,7 +461,7 @@ impl WindowBuf {
         let live = self.data.len() - self.start;
         if self.start != 0 && self.data.capacity() - self.data.len() < input.len() {
             debug_assert!(live > 0);
-            if self.start >= (live / 2).max(128 * 1024) {
+            if self.start >= (live / 2).max(input.len()).max(4096) {
                 self.data.copy_within(self.start.., 0);
                 self.data.truncate(live);
                 self.start = 0;
@@ -7409,6 +7409,20 @@ mod compression_internal_tests {
         assert!(buf.is_empty());
         assert_eq!(buf.start, 0);
         assert_eq!(buf.data.len(), 0);
+
+        // Small window (window_log = 10 -> 1 KiB) compacts before ballooning capacity.
+        let mut small = WindowBuf::default();
+        let small_chunk = [0xABu8; 512];
+        for _ in 0..64 {
+            small.append(&small_chunk).unwrap();
+            small.retain_suffix(1024);
+        }
+        assert_eq!(small.len(), 1024);
+        assert!(
+            small.capacity() <= 16 * 1024,
+            "small window capacity ballooned to {}",
+            small.capacity()
+        );
     }
 
     #[test]
