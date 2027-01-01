@@ -640,14 +640,27 @@ struct DoubleDecodeEntry {
     emitted: u8,
 }
 
+#[cfg(feature = "unsafe-accel")]
+#[derive(Clone, Debug)]
+enum DecodeTableStorage {
+    Fast {
+        single: zstdr_accel::HufFastSingleTable,
+        double: Option<zstdr_accel::HufFastDoubleTable>,
+    },
+    Wide {
+        single: Vec<SingleDecodeEntry>,
+        double: Vec<DoubleDecodeEntry>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodeTable {
     log: u8,
     #[cfg(feature = "unsafe-accel")]
-    fast_single: Option<zstdr_accel::HufFastSingleTable>,
-    #[cfg(feature = "unsafe-accel")]
-    fast_double: Option<zstdr_accel::HufFastDoubleTable>,
+    storage: DecodeTableStorage,
+    #[cfg(not(feature = "unsafe-accel"))]
     single: Vec<SingleDecodeEntry>,
+    #[cfg(not(feature = "unsafe-accel"))]
     double: Vec<DoubleDecodeEntry>,
 }
 
@@ -655,18 +668,24 @@ impl DecodeTable {
     #[inline(always)]
     fn single_entries(&self) -> &[SingleDecodeEntry] {
         #[cfg(feature = "unsafe-accel")]
-        if let Some(fast) = &self.fast_single {
-            return fast.as_slice();
+        match &self.storage {
+            DecodeTableStorage::Fast { single, .. } => single.as_slice(),
+            DecodeTableStorage::Wide { single, .. } => single,
         }
+        #[cfg(not(feature = "unsafe-accel"))]
         &self.single
     }
 
     #[inline(always)]
     fn double_entries(&self) -> &[DoubleDecodeEntry] {
         #[cfg(feature = "unsafe-accel")]
-        if let Some(fast) = &self.fast_double {
-            return fast.as_slice();
+        match &self.storage {
+            DecodeTableStorage::Fast { double, .. } => {
+                double.as_ref().map_or(&[], |d| d.as_slice())
+            }
+            DecodeTableStorage::Wide { double, .. } => double,
         }
+        #[cfg(not(feature = "unsafe-accel"))]
         &self.double
     }
 
@@ -693,17 +712,13 @@ impl DecodeTable {
 
         #[cfg(feature = "unsafe-accel")]
         if depth <= DECODER_FAST_TABLE_LOG {
-            let fast_single =
-                zstdr_accel::HufFastSingleTable::from_weights(depth, &weights.weights)
-                    .ok_or(CodecError::CorruptionDetected)?;
-            let fast_double =
-                build_double.then(|| zstdr_accel::HufFastDoubleTable::from_single(&fast_single));
+            let single = zstdr_accel::HufFastSingleTable::from_weights(depth, &weights.weights)
+                .ok_or(CodecError::CorruptionDetected)?;
+            let double =
+                build_double.then(|| zstdr_accel::HufFastDoubleTable::from_single(&single));
             return Ok(Self {
                 log: DECODER_FAST_TABLE_LOG,
-                fast_single: Some(fast_single),
-                fast_double,
-                single: Vec::new(),
-                double: Vec::new(),
+                storage: DecodeTableStorage::Fast { single, double },
             });
         }
 
@@ -775,10 +790,10 @@ impl DecodeTable {
         Ok(Self {
             log,
             #[cfg(feature = "unsafe-accel")]
-            fast_single: None,
-            #[cfg(feature = "unsafe-accel")]
-            fast_double: None,
+            storage: DecodeTableStorage::Wide { single, double },
+            #[cfg(not(feature = "unsafe-accel"))]
             single,
+            #[cfg(not(feature = "unsafe-accel"))]
             double,
         })
     }
@@ -1024,6 +1039,10 @@ impl DecodeTable {
         double: bool,
     ) -> Result<()> {
         #[cfg(feature = "unsafe-accel")]
+        if let DecodeTableStorage::Fast {
+            single,
+            double: fast_double,
+        } = &self.storage
         {
             let [r0, r1, r2, r3] = readers;
             let (p0, c0, b0, o0) = r0.raw_state();
@@ -1037,7 +1056,7 @@ impl DecodeTable {
                 let srcs = [r0.payload(), r1.payload(), r2.payload(), r3.payload()];
                 let [out0, out1, out2, out3] = outputs;
                 let written = if double {
-                    self.fast_double.as_ref().map(|table| {
+                    fast_double.as_ref().map(|table| {
                         zstdr_accel::huf_decompress_4x2_fast(
                             table,
                             srcs,
@@ -1048,16 +1067,14 @@ impl DecodeTable {
                         )
                     })
                 } else {
-                    self.fast_single.as_ref().map(|table| {
-                        zstdr_accel::huf_decompress_4x1_fast(
-                            table,
-                            srcs,
-                            &mut ptrs,
-                            &mut containers,
-                            &mut bits,
-                            [out0, out1, out2, out3],
-                        )
-                    })
+                    Some(zstdr_accel::huf_decompress_4x1_fast(
+                        single,
+                        srcs,
+                        &mut ptrs,
+                        &mut containers,
+                        &mut bits,
+                        [out0, out1, out2, out3],
+                    ))
                 };
                 if let Some([w0, w1, w2, w3]) = written {
                     r0.set_raw_state(ptrs[0], containers[0], bits[0]);

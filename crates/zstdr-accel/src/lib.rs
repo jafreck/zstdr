@@ -301,6 +301,26 @@ pub fn run_fast_sequences(
     )
 }
 
+#[inline(always)]
+unsafe fn wildcopy_lit16(lit_ptr: *const u8, op: *mut u8, lit_len: usize, o_lit_end: *mut u8) {
+    std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
+    if lit_len > 16 {
+        let mut src = lit_ptr.add(16);
+        let mut dst_p = op.add(16);
+        loop {
+            let w0 = src.cast::<u64>().read_unaligned();
+            let w1 = src.add(8).cast::<u64>().read_unaligned();
+            dst_p.cast::<u64>().write_unaligned(w0);
+            dst_p.add(8).cast::<u64>().write_unaligned(w1);
+            src = src.add(16);
+            dst_p = dst_p.add(16);
+            if dst_p >= o_lit_end {
+                break;
+            }
+        }
+    }
+}
+
 /// Decodes and executes sequences in the fast interior region (`ptr >= 16`,
 /// `match_end + 16 <= dst.len()`), handling both intra-`dst` matches and
 /// matches wholly contained inside `prefix` without exiting to the slow path.
@@ -321,9 +341,11 @@ pub fn run_fast_sequences_with_prefix(
     if state.ptr < 16
         || state.bits_consumed > 64
         || src_payload.len() < 8
-        || state.ptr + 8 > src_payload.len()
+        || state.ptr > src_payload.len() - 8
+        || literals.len() < 16
+        || lit_limit > literals.len() - 16
         || state.lit_pos > lit_limit
-        || literals.len() < lit_limit + 16
+        || dst.len() < 16
         || state.position > dst.len()
         || ll_table.is_empty()
         || of_table.is_empty()
@@ -362,8 +384,8 @@ pub fn run_fast_sequences_with_prefix(
 
     // SAFETY:
     // - Entry checks guarantee `16 <= state.ptr <= src_payload.len() - 8`, `state.bits_consumed <= 64`,
-    //   `state.lit_pos <= lit_limit <= literals.len() - 16`, `state.position <= dst_len`, and all
-    //   initial FSE states are strictly `< table.len()`.
+    //   `state.lit_pos <= lit_limit <= literals.len() - 16`, `dst_len >= 16`, `state.position <= dst_len`,
+    //   and all initial FSE states are strictly `< table.len()`.
     // - `SeqFseTable::rebuild` enforces `next_state + (1 << nb_bits) <= len`, `ll/ml nb_bits <= 9`,
     //   `of nb_bits <= 8`, `ll/ml nb_add_bits <= 16`, and `of nb_add_bits <= 31`, so by induction
     //   all FSE table lookups stay strictly in bounds without masking and at most 8 + 6 = 14 bytes
@@ -371,16 +393,22 @@ pub fn run_fast_sequences_with_prefix(
     // - `lit_len <= lit_end - lit_ptr` and `literals.len() >= lit_limit + 16` guarantee every
     //   16-byte literal read at `lit_ptr` (and `lit_ptr + 16*k` while `< lit_ptr + lit_len`) is
     //   strictly within `literals`.
-    // - `o_match_end <= dst_wild_end` (`dst_base + dst_len - 16`) and `1 <= offset <= o_lit_end - dst_base`
-    //   guarantee every 16-byte/8-byte wildcopy stays strictly within `dst`, and overlap doubling
-    //   uses only non-negative offsets (`NET_ADD`) so `match_ptr >= dst_base` and `dst - match_ptr >= 8`.
+    // - `o_match_end <= dst_wild_end` (`dst_base + dst_len - 16`) guarantees at least 16 bytes of
+    //   wildcopy slack at `o_lit_end` and `o_match_end`.
+    // - For intra-`dst` matches (`1 <= offset <= in_dst_pos`), every 16-byte/8-byte wildcopy stays
+    //   strictly within `dst`, and overlap doubling uses non-negative `NET_ADD` offsets.
+    // - For prefix matches (`prefix_dist = offset - in_dst_pos <= prefix_len` and `match_len <= prefix_dist`),
+    //   `match_ptr = prefix_end - prefix_dist` is in `prefix`, `match_ptr + match_len <= prefix_end`,
+    //   the `<= 16` arm requires `prefix_dist >= 16` (so `match_ptr + 16 <= prefix_end`), the `17..=64`
+    //   arm loops `s <= s_end - 16` (so `s` never steps past `s_end <= prefix_end`), and the fallback
+    //   arm copies exact `match_len` bytes.
     unsafe {
         let src_limit = src_base.add(16);
         let mut src_ptr = src_base.add(state.ptr);
         let mut lit_ptr = lit_base.add(state.lit_pos);
         let lit_end = lit_base.add(lit_limit);
         let mut op = dst_base.add(state.position);
-        let dst_wild_end = dst_base.add(dst_len.saturating_sub(16));
+        let dst_wild_end = dst_base.add(dst_len - 16);
 
         while remaining != 0 && src_ptr >= src_limit {
             let ll_e = *ll_ptr.add(ll_state);
@@ -482,22 +510,7 @@ pub fn run_fast_sequences_with_prefix(
                 let o_match_end = o_lit_end.add(match_len);
                 let in_dst_pos = o_lit_end.offset_from(dst_base) as usize;
                 if offset != 0 && offset <= in_dst_pos {
-                    std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
-                    if lit_len > 16 {
-                        let mut src = lit_ptr.add(16);
-                        let mut dst_p = op.add(16);
-                        loop {
-                            let w0 = src.cast::<u64>().read_unaligned();
-                            let w1 = src.add(8).cast::<u64>().read_unaligned();
-                            dst_p.cast::<u64>().write_unaligned(w0);
-                            dst_p.add(8).cast::<u64>().write_unaligned(w1);
-                            src = src.add(16);
-                            dst_p = dst_p.add(16);
-                            if dst_p >= o_lit_end {
-                                break;
-                            }
-                        }
-                    }
+                    wildcopy_lit16(lit_ptr, op, lit_len, o_lit_end);
                     lit_ptr = lit_ptr.add(lit_len);
 
                     let mut match_ptr = o_lit_end.sub(offset);
@@ -546,22 +559,7 @@ pub fn run_fast_sequences_with_prefix(
                 } else if offset > in_dst_pos {
                     let prefix_dist = offset - in_dst_pos;
                     if prefix_dist <= prefix_len && match_len <= prefix_dist {
-                        std::ptr::copy_nonoverlapping(lit_ptr, op, 16);
-                        if lit_len > 16 {
-                            let mut src = lit_ptr.add(16);
-                            let mut dst_p = op.add(16);
-                            loop {
-                                let w0 = src.cast::<u64>().read_unaligned();
-                                let w1 = src.add(8).cast::<u64>().read_unaligned();
-                                dst_p.cast::<u64>().write_unaligned(w0);
-                                dst_p.add(8).cast::<u64>().write_unaligned(w1);
-                                src = src.add(16);
-                                dst_p = dst_p.add(16);
-                                if dst_p >= o_lit_end {
-                                    break;
-                                }
-                            }
-                        }
+                        wildcopy_lit16(lit_ptr, op, lit_len, o_lit_end);
                         lit_ptr = lit_ptr.add(lit_len);
 
                         let match_ptr = prefix_end.sub(prefix_dist);
@@ -571,18 +569,14 @@ pub fn run_fast_sequences_with_prefix(
                             let mut s = match_ptr;
                             let mut d = o_lit_end;
                             let s_end = match_ptr.add(match_len);
-                            while s.add(16) <= s_end {
+                            let s_lim = s_end.sub(16);
+                            while s <= s_lim {
                                 std::ptr::copy_nonoverlapping(s, d, 16);
                                 s = s.add(16);
                                 d = d.add(16);
                             }
-                            let rem = s_end.offset_from(s) as usize;
-                            if rem != 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    s_end.sub(16),
-                                    o_match_end.sub(16),
-                                    16,
-                                );
+                            if s < s_end {
+                                std::ptr::copy_nonoverlapping(s_lim, o_match_end.sub(16), 16);
                             }
                         } else {
                             std::ptr::copy_nonoverlapping(match_ptr, o_lit_end, match_len);
@@ -1153,17 +1147,6 @@ pub struct HufFastSingleTable {
 }
 
 impl HufFastSingleTable {
-    /// Validates `entries` (`len == 2048`, all `bits <= 11`) and wraps them.
-    pub fn from_vec(entries: Vec<HufSingleEntry>) -> Option<Self> {
-        if entries.len() != HUF_FAST_TABLE_LEN {
-            return None;
-        }
-        if entries.iter().any(|e| e.bits > HUF_FAST_LOG) {
-            return None;
-        }
-        Some(Self { entries })
-    }
-
     /// Builds a validated 11-bit X1 table directly from Huffman symbol weights.
     ///
     /// Returns `None` if `depth == 0`, `depth > 11`, `weights.len() > 256`,
@@ -1273,6 +1256,11 @@ impl HufFastDoubleTable {
     }
 }
 
+const _: () = assert!(
+    std::mem::size_of::<HufDoubleEntry>() == std::mem::size_of::<u32>()
+        && std::mem::align_of::<HufDoubleEntry>() >= std::mem::align_of::<u32>()
+);
+
 /// Decodes 4 interleaved Huffman streams in 5-step batches using a validated 11-bit X2 table.
 ///
 /// Updates `ptrs`, `containers`, and `bits_consumed` in place and returns the number of
@@ -1291,7 +1279,7 @@ pub fn huf_decompress_4x2_fast(
     }
     for i in 0..4 {
         if srcs[i].len() < 8
-            || ptrs[i] + 8 > srcs[i].len()
+            || ptrs[i] > srcs[i].len() - 8
             || bits_consumed[i] > 64
             || dsts[i].len() < 10
         {
@@ -1312,13 +1300,15 @@ pub fn huf_decompress_4x2_fast(
     let [mut b0, mut b1, mut b2, mut b3] = *bits_consumed;
 
     // SAFETY:
-    // - Entry checks guarantee `srcs[i].len() >= 8`, `ptrs[i] + 8 <= srcs[i].len()`,
+    // - Entry checks guarantee `srcs[i].len() >= 8`, `ptrs[i] <= srcs[i].len() - 8`,
     //   `bits_consumed[i] <= 64`, and `dsts[i].len() >= 10`.
     // - Loop guard `s >= s_base + 8` ensures `s - (b >> 3) >= s_base` (on entry `b <= 64`,
     //   so `b >> 3 <= 8`; on later iterations `b <= 7 + 5 * 11 = 62`, so `b >> 3 <= 7`)
     //   and `s <= s_base + srcs[i].len() - 8` so `read_u64_le(s)` stays strictly in bounds.
-    // - `HufFastDoubleTable` enforces `len == 2048`, `bits <= 11`, `emitted <= 2`.
-    //   `(w >> 53) < 2048` indexes strictly within `tbl`.
+    // - `HufFastDoubleTable` enforces `len == 2048`, `bits <= 11`, `emitted <= 2`, and the
+    //   compile-time assertion above guarantees `HufDoubleEntry` is 4 bytes and 4-byte aligned
+    //   with no padding bytes, so `.cast::<u32>().read()` + `transmute` is valid.
+    // - `(w >> 53) < 2048` indexes strictly within `tbl`.
     // - Loop guard `o <= o_base + dsts[i].len() - 10` ensures 5 steps writing 2 bytes each
     //   and advancing by `<= 2` stay strictly within `dsts[i]` (`o + 8 + 2 <= o_end`).
     unsafe {
@@ -1368,7 +1358,7 @@ pub fn huf_decompress_4x2_fast(
             let mut w3 = read_u64_le(s3) << b3;
 
             macro_rules! step_x2 {
-                (shift) => {
+                ($($shift:ident)?) => {
                     let r0 = tbl.add((w0 >> 53) as usize).cast::<u32>().read();
                     let r1 = tbl.add((w1 >> 53) as usize).cast::<u32>().read();
                     let r2 = tbl.add((w2 >> 53) as usize).cast::<u32>().read();
@@ -1385,32 +1375,13 @@ pub fn huf_decompress_4x2_fast(
                     o1 = o1.add(e1.emitted as usize);
                     o2 = o2.add(e2.emitted as usize);
                     o3 = o3.add(e3.emitted as usize);
-                    w0 <<= e0.bits;
-                    w1 <<= e1.bits;
-                    w2 <<= e2.bits;
-                    w3 <<= e3.bits;
-                    b0 += u32::from(e0.bits);
-                    b1 += u32::from(e1.bits);
-                    b2 += u32::from(e2.bits);
-                    b3 += u32::from(e3.bits);
-                };
-                (last) => {
-                    let r0 = tbl.add((w0 >> 53) as usize).cast::<u32>().read();
-                    let r1 = tbl.add((w1 >> 53) as usize).cast::<u32>().read();
-                    let r2 = tbl.add((w2 >> 53) as usize).cast::<u32>().read();
-                    let r3 = tbl.add((w3 >> 53) as usize).cast::<u32>().read();
-                    let e0 = std::mem::transmute::<u32, HufDoubleEntry>(r0);
-                    let e1 = std::mem::transmute::<u32, HufDoubleEntry>(r1);
-                    let e2 = std::mem::transmute::<u32, HufDoubleEntry>(r2);
-                    let e3 = std::mem::transmute::<u32, HufDoubleEntry>(r3);
-                    o0.cast::<u16>().write_unaligned(e0.seq.to_le());
-                    o1.cast::<u16>().write_unaligned(e1.seq.to_le());
-                    o2.cast::<u16>().write_unaligned(e2.seq.to_le());
-                    o3.cast::<u16>().write_unaligned(e3.seq.to_le());
-                    o0 = o0.add(e0.emitted as usize);
-                    o1 = o1.add(e1.emitted as usize);
-                    o2 = o2.add(e2.emitted as usize);
-                    o3 = o3.add(e3.emitted as usize);
+                    $(
+                        let _ = stringify!($shift);
+                        w0 <<= e0.bits;
+                        w1 <<= e1.bits;
+                        w2 <<= e2.bits;
+                        w3 <<= e3.bits;
+                    )?
                     b0 += u32::from(e0.bits);
                     b1 += u32::from(e1.bits);
                     b2 += u32::from(e2.bits);
@@ -1422,7 +1393,7 @@ pub fn huf_decompress_4x2_fast(
             step_x2!(shift);
             step_x2!(shift);
             step_x2!(shift);
-            step_x2!(last);
+            step_x2!();
         }
 
         *ptrs = [
@@ -1462,7 +1433,7 @@ pub fn huf_decompress_4x1_fast(
     }
     for i in 0..4 {
         if srcs[i].len() < 8
-            || ptrs[i] + 8 > srcs[i].len()
+            || ptrs[i] > srcs[i].len() - 8
             || bits_consumed[i] > 64
             || dsts[i].len() < 5
         {
@@ -1533,7 +1504,7 @@ pub fn huf_decompress_4x1_fast(
             let mut w3 = read_u64_le(s3) << b3;
 
             macro_rules! step_x1 {
-                ($k:expr, shift) => {
+                ($k:expr $(, $shift:ident)?) => {
                     let e0 = *tbl.add((w0 >> 53) as usize);
                     let e1 = *tbl.add((w1 >> 53) as usize);
                     let e2 = *tbl.add((w2 >> 53) as usize);
@@ -1542,24 +1513,13 @@ pub fn huf_decompress_4x1_fast(
                     *o1.add($k) = e1.symbol;
                     *o2.add($k) = e2.symbol;
                     *o3.add($k) = e3.symbol;
-                    w0 <<= e0.bits;
-                    w1 <<= e1.bits;
-                    w2 <<= e2.bits;
-                    w3 <<= e3.bits;
-                    b0 += u32::from(e0.bits);
-                    b1 += u32::from(e1.bits);
-                    b2 += u32::from(e2.bits);
-                    b3 += u32::from(e3.bits);
-                };
-                ($k:expr, last) => {
-                    let e0 = *tbl.add((w0 >> 53) as usize);
-                    let e1 = *tbl.add((w1 >> 53) as usize);
-                    let e2 = *tbl.add((w2 >> 53) as usize);
-                    let e3 = *tbl.add((w3 >> 53) as usize);
-                    *o0.add($k) = e0.symbol;
-                    *o1.add($k) = e1.symbol;
-                    *o2.add($k) = e2.symbol;
-                    *o3.add($k) = e3.symbol;
+                    $(
+                        let _ = stringify!($shift);
+                        w0 <<= e0.bits;
+                        w1 <<= e1.bits;
+                        w2 <<= e2.bits;
+                        w3 <<= e3.bits;
+                    )?
                     b0 += u32::from(e0.bits);
                     b1 += u32::from(e1.bits);
                     b2 += u32::from(e2.bits);
@@ -1571,7 +1531,7 @@ pub fn huf_decompress_4x1_fast(
             step_x1!(1, shift);
             step_x1!(2, shift);
             step_x1!(3, shift);
-            step_x1!(4, last);
+            step_x1!(4);
 
             o0 = o0.add(5);
             o1 = o1.add(5);
@@ -1656,7 +1616,7 @@ pub fn huf_compress_1x_fast(codes: &[HufCode; 256], src: &[u8], dst: &mut [u8]) 
         let mut container = 0u64;
         let mut bit_pos = 0u32;
 
-        if max_bits <= 11 {
+        if max_bits <= 11 && src.len() >= 5 {
             let src_stop = src_base.add(5);
             while src_ptr >= src_stop && out_ptr <= out_limit {
                 let c0 = *codes_ptr.add(*src_ptr.sub(1) as usize);
@@ -2062,36 +2022,142 @@ mod tests {
     }
 
     #[test]
-    fn huf_fast_tables_validate_bounds_and_build_x2() {
-        assert!(HufFastSingleTable::from_vec(vec![]).is_none());
-        let mut bad = vec![HufSingleEntry { symbol: 0, bits: 1 }; HUF_FAST_TABLE_LEN];
-        bad[1024].bits = 12;
-        assert!(HufFastSingleTable::from_vec(bad).is_none());
+    fn huf_fast_tables_validate_weights_and_build_x2() {
+        assert!(HufFastSingleTable::from_weights(0, &[1, 1]).is_none());
+        assert!(HufFastSingleTable::from_weights(12, &[1, 1]).is_none());
+        assert!(HufFastSingleTable::from_weights(1, &[1, 0]).is_none());
+        assert!(HufFastSingleTable::from_weights(1, &[2, 1]).is_none());
+        assert!(HufFastSingleTable::from_weights(2, &[2, 1]).is_none());
+        assert!(HufFastSingleTable::from_weights(2, &[1, 1]).is_none());
+        assert!(HufFastSingleTable::from_weights(1, &[1; 257]).is_none());
 
-        let mut single = vec![
-            HufSingleEntry {
-                symbol: b'a',
-                bits: 1
-            };
-            HUF_FAST_TABLE_LEN
-        ];
-        for e in single.iter_mut().skip(1024) {
-            *e = HufSingleEntry {
-                symbol: b'b',
-                bits: 1,
-            };
-        }
-        let fast_single = HufFastSingleTable::from_vec(single).unwrap();
+        let mut weights = vec![0u8; b'b' as usize + 1];
+        weights[b'a' as usize] = 1;
+        weights[b'b' as usize] = 1;
+        let fast_single = HufFastSingleTable::from_weights(1, &weights).unwrap();
         let fast_double = HufFastDoubleTable::from_single(&fast_single);
+        assert_eq!(fast_single.as_slice().len(), HUF_FAST_TABLE_LEN);
         assert_eq!(fast_double.as_slice().len(), HUF_FAST_TABLE_LEN);
         assert_eq!(fast_double.as_slice()[0].seq, u16::from_le_bytes(*b"aa"));
         assert_eq!(fast_double.as_slice()[0].bits, 2);
         assert_eq!(fast_double.as_slice()[0].emitted, 2);
         assert_eq!(fast_double.as_slice()[512].seq, u16::from_le_bytes(*b"ab"));
+
+        // Depth-11 tree has 11-bit symbols whose X2 entries emit only 1 symbol.
+        let deep_weights = [1u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let deep_single = HufFastSingleTable::from_weights(11, &deep_weights).unwrap();
+        let deep_double = HufFastDoubleTable::from_single(&deep_single);
+        assert_eq!(deep_double.as_slice()[0].emitted, 1);
+        assert_eq!(deep_double.as_slice()[0].bits, 11);
     }
 
     #[test]
-    fn huf_compress_1x_fast_detects_missing_symbol() {
+    fn huf_decompress_4x_fast_handles_boundaries_and_overflow_guards() {
+        let mut weights = vec![0u8; b'b' as usize + 1];
+        weights[b'a' as usize] = 1;
+        weights[b'b' as usize] = 1;
+        let single = HufFastSingleTable::from_weights(1, &weights).unwrap();
+        let double = HufFastDoubleTable::from_single(&single);
+
+        let src = [0xAAu8; 32];
+        let srcs = [&src[..], &src[..], &src[..], &src[..]];
+
+        // Overflowing ptrs must be rejected safely without OOB reads.
+        let mut ptrs = [usize::MAX - 4, 16, 16, 16];
+        let mut containers = [0u64; 4];
+        let mut bits = [0u32; 4];
+        let mut d0 = [0u8; 32];
+        let mut d1 = [0u8; 32];
+        let mut d2 = [0u8; 32];
+        let mut d3 = [0u8; 32];
+        assert_eq!(
+            huf_decompress_4x2_fast(
+                &double,
+                srcs,
+                &mut ptrs,
+                &mut containers,
+                &mut bits,
+                [&mut d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+        assert_eq!(
+            huf_decompress_4x1_fast(
+                &single,
+                srcs,
+                &mut ptrs,
+                &mut containers,
+                &mut bits,
+                [&mut d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+
+        // Short dsts and short srcs return zero progress cleanly.
+        let mut short_d0 = [0u8; 9];
+        let mut ptrs = [16; 4];
+        assert_eq!(
+            huf_decompress_4x2_fast(
+                &double,
+                srcs,
+                &mut ptrs,
+                &mut containers,
+                &mut bits,
+                [&mut short_d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+        let mut tiny_d0 = [0u8; 4];
+        assert_eq!(
+            huf_decompress_4x1_fast(
+                &single,
+                srcs,
+                &mut ptrs,
+                &mut containers,
+                &mut bits,
+                [&mut tiny_d0, &mut d1, &mut d2, &mut d3],
+            ),
+            [0; 4]
+        );
+
+        // Valid decode starting at bits_consumed == 64 and ptrs == 8 exercises exact lower bound.
+        let mut ptrs = [8; 4];
+        let mut bits = [64; 4];
+        let mut d0 = [0u8; 10];
+        let mut d1 = [0u8; 10];
+        let mut d2 = [0u8; 10];
+        let mut d3 = [0u8; 10];
+        let w2 = huf_decompress_4x2_fast(
+            &double,
+            srcs,
+            &mut ptrs,
+            &mut containers,
+            &mut bits,
+            [&mut d0, &mut d1, &mut d2, &mut d3],
+        );
+        assert_eq!(w2, [10; 4]);
+        assert_eq!(ptrs, [0; 4]);
+
+        let mut ptrs = [8; 4];
+        let mut bits = [64; 4];
+        let mut d0 = [0u8; 5];
+        let mut d1 = [0u8; 5];
+        let mut d2 = [0u8; 5];
+        let mut d3 = [0u8; 5];
+        let w1 = huf_decompress_4x1_fast(
+            &single,
+            srcs,
+            &mut ptrs,
+            &mut containers,
+            &mut bits,
+            [&mut d0, &mut d1, &mut d2, &mut d3],
+        );
+        assert_eq!(w1, [5; 4]);
+        assert_eq!(ptrs, [0; 4]);
+    }
+
+    #[test]
+    fn huf_compress_1x_fast_handles_short_len4_and_12bit_codes() {
         let mut codes = [HufCode::default(); 256];
         codes[b'a' as usize] = HufCode { value: 0, bits: 1 };
         let src = b"aaaaabbbbb";
@@ -2100,5 +2166,362 @@ mod tests {
             huf_compress_1x_fast(&codes, src, &mut dst),
             HufCompressStep::MissingSymbol
         );
+
+        // src.len() == 4 with max_bits <= 11 must not offset past src and uses the 4-symbol path.
+        let mut dst = [0u8; 16];
+        let step4 = huf_compress_1x_fast(&codes, b"aaaa", &mut dst);
+        assert_eq!(
+            step4,
+            HufCompressStep::Done {
+                written: 0,
+                container: 0,
+                bit_pos: 4,
+                remaining: 0,
+            }
+        );
+
+        // 12-bit code path (4 symbols per flush).
+        codes[b'b' as usize] = HufCode {
+            value: 0x0FFF,
+            bits: 12,
+        };
+        let mut dst = [0u8; 32];
+        let step12 = huf_compress_1x_fast(&codes, b"bbbb", &mut dst);
+        assert_eq!(
+            step12,
+            HufCompressStep::Done {
+                written: 6,
+                container: 0,
+                bit_pos: 0,
+                remaining: 0,
+            }
+        );
+        assert_eq!(&dst[..6], &[0xFF; 6]);
+
+        // max_bits > 12 or dst.len() < 16 returns no progress safely.
+        codes[b'c' as usize] = HufCode { value: 1, bits: 13 };
+        assert_eq!(
+            huf_compress_1x_fast(&codes, b"aaaa", &mut dst),
+            HufCompressStep::Done {
+                written: 0,
+                container: 0,
+                bit_pos: 0,
+                remaining: 4,
+            }
+        );
+        codes[b'c' as usize] = HufCode::default();
+        let mut short_dst = [0u8; 15];
+        assert_eq!(
+            huf_compress_1x_fast(&codes, b"aaaaa", &mut short_dst),
+            HufCompressStep::Done {
+                written: 0,
+                container: 0,
+                bit_pos: 0,
+                remaining: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn run_fast_sequences_with_prefix_handles_short_dst_and_prefix_tail_matches() {
+        let mut ll = SeqFseTable::default();
+        let mut of = SeqFseTable::default();
+        let mut ml = SeqFseTable::default();
+
+        // Zero-base tables + short dst (< 16) must exit cleanly without OOB write.
+        assert!(ll
+            .rebuild::<()>(1, 9, 16, |d| {
+                d[0] = SeqFseEntry {
+                    base: 0,
+                    next_state: 0,
+                    nb_add_bits: 0,
+                    nb_bits: 0,
+                };
+                Ok(1)
+            })
+            .unwrap());
+        assert!(of
+            .rebuild::<()>(1, 8, 31, |d| {
+                d[0] = SeqFseEntry {
+                    base: 0,
+                    next_state: 0,
+                    nb_add_bits: 0,
+                    nb_bits: 0,
+                };
+                Ok(1)
+            })
+            .unwrap());
+        assert!(ml
+            .rebuild::<()>(1, 9, 16, |d| {
+                d[0] = SeqFseEntry {
+                    base: 0,
+                    next_state: 0,
+                    nb_add_bits: 0,
+                    nb_bits: 0,
+                };
+                Ok(1)
+            })
+            .unwrap());
+
+        let payload = [0u8; 32];
+        let literals = [0u8; 32];
+        let prefix = [0x5Au8; 64];
+        let mut tiny_dst = [0u8; 4];
+        let mut state = SeqExecState {
+            ptr: 24,
+            container: 0,
+            bits_consumed: 0,
+            ll_state: 0,
+            of_state: 0,
+            ml_state: 0,
+            repeat_offsets: [16, 16, 16],
+            lit_pos: 0,
+            position: 0,
+            idx: 0,
+        };
+        assert_eq!(
+            run_fast_sequences_with_prefix(
+                &mut state,
+                &payload,
+                &ll,
+                &of,
+                &ml,
+                &literals,
+                16,
+                &prefix,
+                &mut tiny_dst,
+                1,
+            ),
+            SeqExecOutcome::Done
+        );
+
+        // Overflowing state.ptr or lit_limit must return Done safely.
+        let mut dst = [0u8; 128];
+        let mut bad_ptr = state;
+        bad_ptr.ptr = usize::MAX - 4;
+        assert_eq!(
+            run_fast_sequences_with_prefix(
+                &mut bad_ptr,
+                &payload,
+                &ll,
+                &of,
+                &ml,
+                &literals,
+                16,
+                &prefix,
+                &mut dst,
+                1,
+            ),
+            SeqExecOutcome::Done
+        );
+        assert_eq!(
+            run_fast_sequences_with_prefix(
+                &mut state,
+                &payload,
+                &ll,
+                &of,
+                &ml,
+                &literals,
+                usize::MAX - 4,
+                &prefix,
+                &mut dst,
+                1,
+            ),
+            SeqExecOutcome::Done
+        );
+
+        // Test prefix matches right up to prefix_end across all three copy arms (16, 17, 32, 64, 70, and prefix_dist < 16).
+        let prefix: Vec<u8> = (0u8..96).collect();
+        for &(match_len, prefix_dist) in &[
+            (10usize, 12usize),
+            (16, 16),
+            (17, 17),
+            (32, 32),
+            (63, 63),
+            (64, 64),
+            (70, 70),
+        ] {
+            assert!(ml
+                .rebuild::<()>(1, 9, 16, |d| {
+                    d[0] = SeqFseEntry {
+                        base: match_len as u32,
+                        next_state: 0,
+                        nb_add_bits: 0,
+                        nb_bits: 0,
+                    };
+                    Ok(1)
+                })
+                .unwrap());
+            let mut dst = vec![0u8; match_len + 32];
+            let mut st = SeqExecState {
+                ptr: 24,
+                container: 0,
+                bits_consumed: 0,
+                ll_state: 0,
+                of_state: 0,
+                ml_state: 0,
+                repeat_offsets: [prefix_dist as u32; 3],
+                lit_pos: 0,
+                position: 0,
+                idx: 0,
+            };
+            let outcome = run_fast_sequences_with_prefix(
+                &mut st, &payload, &ll, &of, &ml, &literals, 16, &prefix, &mut dst, 1,
+            );
+            assert_eq!(outcome, SeqExecOutcome::Done);
+            assert_eq!(st.idx, 1);
+            assert_eq!(st.position, match_len);
+            let start = prefix.len() - prefix_dist;
+            assert_eq!(&dst[..match_len], &prefix[start..start + match_len]);
+        }
+
+        // Cross-boundary prefix match (match_len > prefix_dist) must return Fallback cleanly.
+        assert!(ml
+            .rebuild::<()>(1, 9, 16, |d| {
+                d[0] = SeqFseEntry {
+                    base: 20,
+                    next_state: 0,
+                    nb_add_bits: 0,
+                    nb_bits: 0,
+                };
+                Ok(1)
+            })
+            .unwrap());
+        let mut dst = vec![0u8; 64];
+        let mut st = SeqExecState {
+            ptr: 24,
+            container: 0,
+            bits_consumed: 0,
+            ll_state: 0,
+            of_state: 0,
+            ml_state: 0,
+            repeat_offsets: [10, 10, 10],
+            lit_pos: 0,
+            position: 0,
+            idx: 0,
+        };
+        assert_eq!(
+            run_fast_sequences_with_prefix(
+                &mut st, &payload, &ll, &of, &ml, &literals, 16, &prefix, &mut dst, 1,
+            ),
+            SeqExecOutcome::Fallback {
+                lit_len: 0,
+                match_len: 20,
+                offset: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn encode_sequences_fast_validates_guards_and_high_bitwidth_flushes() {
+        let tr = [FlatSymbolTransform::default(); 64];
+        let states = [0u16; 512];
+        let mut dst = [0u8; 64];
+
+        // Empty input or short dst sets invalid.
+        let empty = encode_sequences_fast(
+            &mut dst,
+            &[],
+            &[],
+            &[],
+            &[],
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            0,
+            0,
+            0,
+        );
+        assert!(empty.invalid);
+
+        let seqs = [
+            RawSeq {
+                offset_base: 0x7FFF_FFFF,
+                literal_length: 0xFFFF,
+                match_length_base: 0xFFFF,
+            },
+            RawSeq {
+                offset_base: 0x7FFF_FFFF,
+                literal_length: 0xFFFF,
+                match_length_base: 0xFFFF,
+            },
+        ];
+        // Exercise worst-case bit widths (ll_b=16, ml_b=16, of_b=31 -> triggers intermediate flushes).
+        let ll_codes = [35u8, 35u8];
+        let ml_codes = [52u8, 52u8];
+        let of_codes = [31u8, 31u8];
+        let mut short_dst = [0u8; 31];
+        let short_out = encode_sequences_fast(
+            &mut short_dst,
+            &seqs,
+            &ll_codes,
+            &of_codes,
+            &ml_codes,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            0,
+            0,
+            0,
+        );
+        assert!(short_out.invalid);
+
+        let ok = encode_sequences_fast(
+            &mut dst,
+            &seqs,
+            &ll_codes,
+            &of_codes,
+            &ml_codes,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            0,
+            0,
+            0,
+        );
+        assert!(!ok.invalid);
+        assert_eq!(ok.remaining, 0);
+        assert!(ok.written > 0 && ok.written <= dst.len());
+
+        // Invalid code in interior sequence sets invalid without OOB access.
+        let bad_ll = [64u8, 35u8];
+        let bad = encode_sequences_fast(
+            &mut dst,
+            &seqs,
+            &bad_ll,
+            &of_codes,
+            &ml_codes,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            &tr,
+            &states,
+            u64::MAX,
+            0,
+            0,
+            0,
+        );
+        assert!(bad.invalid);
     }
 }
