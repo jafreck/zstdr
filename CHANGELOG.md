@@ -9,6 +9,18 @@ Zstandard reference version (`zstdr::VERSION_STRING`, currently `1.5.7`).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Zero-copy borrowed-slice streaming decode API (`zstdr`):** Added `Decoder::decode_step_borrowed`, `Decoder::pending_output`, `Decoder::consume_output`, and `BorrowedDecodeStep`, allowing callers to read decoded blocks directly from the decoder's internal ring buffer without an extra copy across modern, concatenated, dictionary, magicless, skippable, and legacy (`v0.5`–`v0.7`) frames.
+
+### Performance
+- **Accelerated 4-stream Huffman decode, prefix sequence execution, and entropy encoding (`zstdr-accel`, `zstdr`):** Added `huf_decompress_4x1_fast`, `huf_decompress_4x2_fast`, `run_fast_sequences_with_prefix`, `huf_compress_1x_fast`, and `encode_sequences_fast` kernels while keeping `zstdr` `#![forbid(unsafe_code)]`.
+- **O(1) sliding window trimming, incompressible zero-copy fast path, and `double_fast` acceleration (`zstdr`, `zstdr-accel`):** Replaced per-block window `Vec::drain` memmoves with lazy-compacting `WindowBuf`, added a zero-copy all-literals fast path for incompressible blocks, accelerated external-dictionary `double_fast` match finding (`compress_block_double_fast_ext_dict`), and added bounded multithreaded input pre-reservation.
+
+### Changed
+- Pinned GitHub Actions workflow actions to full commit SHAs.
+
 ## [0.2.1] - 2026-12-31
 
 ### Performance
@@ -47,7 +59,8 @@ Initial release tracking upstream **Zstandard `1.5.7`**.
 - Comprehensive C `zstd 1.5.7` differential parity and benchmark suite (`tools/parity/`), achieving bit-for-bit identical output across all positive levels `1..=22`, negative fast levels, multithreaded, LDM, and dictionary workloads, at ~83–92% of C `zstd` throughput across levels `-5..=12`.
 - Automated crates.io Trusted Publishing and GitHub Release workflow.
 
-[Unreleased]: https://github.com/jafreck/zstdr/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/jafreck/zstdr/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jafreck/zstdr/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/jafreck/zstdr/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jafreck/zstdr/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jafreck/zstdr/releases/tag/v0.1.0

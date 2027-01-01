@@ -1,6 +1,6 @@
 # Known issues and scope limits
 
-**Zstandard reference:** `1.5.7` · **Workspace version:** `0.2.1`
+**Zstandard reference:** `1.5.7` · **Workspace version:** `0.3.0`
 
 ## Observed gaps
 
