@@ -5198,5 +5198,70 @@ mod borrowed_streaming_tests {
             Err(CodecError::ChecksumMismatch)
         );
     }
+
+    #[test]
+    fn borrowed_multiblock_legacy_over_128k_and_frame_finished_handoff_to_decode_step() {
+        // 1) Multi-block legacy v0.7 frame > 128 KiB via decode_step_borrowed,
+        //    forcing multiple 128 KiB ring refills through PendingCompletion::Legacy.
+        let mut legacy_frame = Vec::new();
+        // v0.7 magic + descriptor (non-single-segment, no checksum/dict/fcs) + window byte (256 KiB).
+        legacy_frame.extend_from_slice(b"\x27\xb5\x2f\xfd\x00\x40");
+        let push_v07_raw = |buf: &mut Vec<u8>, payload: &[u8]| {
+            let len = payload.len();
+            buf.push(0x40 | ((len >> 16) & 7) as u8);
+            buf.push(((len >> 8) & 0xFF) as u8);
+            buf.push((len & 0xFF) as u8);
+            buf.extend_from_slice(payload);
+        };
+        let block_a = vec![b'A'; 90_000];
+        let block_b = vec![b'B'; 70_000];
+        let block_c = vec![b'C'; 30_000];
+        push_v07_raw(&mut legacy_frame, &block_a);
+        push_v07_raw(&mut legacy_frame, &block_b);
+        push_v07_raw(&mut legacy_frame, &block_c);
+        // End block.
+        legacy_frame.extend_from_slice(b"\xc0\x00\x00");
+
+        let expected = [block_a, block_b, block_c].concat();
+
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let (got, frames) =
+            decode_all_borrowed(&mut dec, &legacy_frame, legacy_frame.len(), 32 * 1024).unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(got, expected);
+
+        // Also test chunked input feeding with partial consumption across blocks.
+        let (got_chunked, frames_chunked) =
+            decode_all_borrowed(&mut dec, &legacy_frame, 4099, 17_000).unwrap();
+        assert_eq!(frames_chunked, 1);
+        assert_eq!(got_chunked, expected);
+
+        // 2) decode_step_borrowed finishes a frame -> consume_output(all) ->
+        //    decode_step(&[], &mut dst) must report FrameFinished with (0, 0).
+        let payload = b"borrowed-to-copy frame completion handoff payload";
+        let frame = encode_frame(payload, None, true, true);
+        let mut dec = Decoder::new(DecoderOptions::default()).unwrap();
+        let step = dec.decode_step_borrowed(&frame).unwrap();
+        assert_eq!(step.consumed, frame.len());
+        assert_eq!(step.output, payload);
+        assert_eq!(step.status, DecodeStatus::InProgress { next_input_hint: 0 });
+        let n = step.output.len();
+        dec.consume_output(n);
+        assert!(dec.pending_output().is_empty());
+
+        let mut dst = [0u8; 64];
+        let fin = dec.decode_step(&[], &mut dst).unwrap();
+        assert_eq!(fin.consumed, 0);
+        assert_eq!(fin.produced, 0);
+        assert_eq!(fin.status, DecodeStatus::FrameFinished);
+        assert!(!dec.stream_active);
+
+        // Confirm the decoder is cleanly idle for a subsequent frame.
+        let next = encode_frame(b"next frame", None, true, true);
+        let (got_next, next_frames) =
+            decode_all_borrowed(&mut dec, &next, next.len(), usize::MAX).unwrap();
+        assert_eq!(got_next, b"next frame");
+        assert_eq!(next_frames, 1);
+    }
 }
 pub mod block;
