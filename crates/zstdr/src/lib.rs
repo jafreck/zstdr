@@ -48,7 +48,7 @@ pub use api::{
     EncodeStatus, EndDirective, FrameParameters, NextInputType, ParameterSwitch, Parameters,
     RepeatCode, RepeatTable, ResetDirective, Sequence, Strategy, StreamProgress,
 };
-pub use decode::{decompress, Decoder, DecoderOptions};
+pub use decode::{decompress, BorrowedDecodeStep, Decoder, DecoderOptions};
 pub use dictionary::{CompressionDictionary, DecompressionDictionary};
 pub use encode::{compress, compress_bound, Encoder, EncoderOptions};
 pub use error::{CodecError, Result};
